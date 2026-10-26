@@ -1,5 +1,6 @@
 import { memoryStore, supabase, isSupabaseConfigured } from '../services/supabaseService.js';
 import { sendSuccess, sendPaginated, sendError } from '../utils/response.js';
+import { broadcastDatabaseUpdate } from '../websocket/testSocket.js';
 
 export const defaultClasses = [];
 export const defaultDepartments = [];
@@ -14,7 +15,7 @@ if (!memoryStore.deletedDepartmentIds) memoryStore.deletedDepartmentIds = new Se
 if (!memoryStore.deletedInstitutionIds) memoryStore.deletedInstitutionIds = new Set();
 
 
-function normalizeClassRow(c) {
+function normalizeClassRow(c, allStudents = null) {
   if (!c || typeof c !== 'object') return c;
   const inner = c.data && typeof c.data === 'object' ? { ...c.data, ...c } : c;
   const studentIds = Array.isArray(inner.studentIds)
@@ -32,6 +33,27 @@ function normalizeClassRow(c) {
     : Array.isArray(inner.faculty_ids)
     ? inner.faculty_ids
     : staffIds;
+
+  let assignedCount = studentIds.length;
+  if (Array.isArray(allStudents)) {
+    const clsId = String(inner.id || '').trim().toLowerCase();
+    const clsName = String(inner.name || inner.className || '').trim().toLowerCase();
+    const matched = allStudents.filter((stu) => {
+      if (!stu) return false;
+      const sClassIds = [
+        ...(Array.isArray(stu.classIds) ? stu.classIds : []),
+        ...(Array.isArray(stu.class_ids) ? stu.class_ids : []),
+      ].map((id) => String(id).trim().toLowerCase());
+      if (clsId && sClassIds.includes(clsId)) return true;
+      if (clsName && sClassIds.includes(clsName)) return true;
+      if (stu.id && studentIds.map((id) => String(id).trim().toLowerCase()).includes(String(stu.id).trim().toLowerCase())) return true;
+      const stuClass = String(stu.className || stu.class || '').trim().toLowerCase();
+      if (stuClass && (stuClass === clsId || stuClass === clsName)) return true;
+      return false;
+    });
+    assignedCount = Math.max(assignedCount, matched.length);
+  }
+
   return {
     ...inner,
     studentIds,
@@ -40,8 +62,33 @@ function normalizeClassRow(c) {
     staff_ids: staffIds,
     facultyIds,
     faculty_ids: facultyIds,
-    student_count: studentIds.length || Number(inner.student_count || inner.studentCount || 0),
-    studentCount: studentIds.length || Number(inner.student_count || inner.studentCount || 0),
+    student_count: assignedCount,
+    studentCount: assignedCount,
+  };
+}
+
+function normalizeDepartmentRow(row, allStudents = null, allFaculty = null) {
+  if (!row || typeof row !== 'object') return row;
+  const inner = row.data && typeof row.data === 'object' ? { ...row.data, ...row } : row;
+  const deptName = String(inner.name || inner.department || '').trim().toLowerCase();
+
+  let sCount = Number(inner.student_count || inner.studentCount || 0);
+  if (Array.isArray(allStudents) && deptName) {
+    const matched = allStudents.filter((s) => String(s.department || '').trim().toLowerCase() === deptName);
+    sCount = matched.length;
+  }
+  let fCount = Number(inner.faculty_count || inner.facultyCount || 0);
+  if (Array.isArray(allFaculty) && deptName) {
+    const matched = allFaculty.filter((f) => String(f.department || '').trim().toLowerCase() === deptName);
+    fCount = matched.length;
+  }
+
+  return {
+    ...inner,
+    student_count: sCount,
+    studentCount: sCount,
+    faculty_count: fCount,
+    facultyCount: fCount,
   };
 }
 
@@ -53,7 +100,11 @@ export class AcademicController {
       const p = Math.max(1, Number(page));
       const l = Math.max(1, Number(limit));
 
-      let list = (memoryStore.classes || []).map(normalizeClassRow).filter((c) => !memoryStore.deletedClassIds?.has(c.id));
+      const allStudents = (memoryStore.users || []).filter(
+        (u) => ['STUDENT', 'CANDIDATE'].includes(String(u.role).toUpperCase()) && !memoryStore.deletedUserIds?.has(u.id)
+      );
+
+      let list = (memoryStore.classes || []).map((c) => normalizeClassRow(c, allStudents)).filter((c) => !memoryStore.deletedClassIds?.has(c.id));
       if (department) list = list.filter((c) => c.department === department);
 
       if (isSupabaseConfigured && supabase) {
@@ -63,8 +114,8 @@ export class AcademicController {
           const from = (p - 1) * l;
           const to = from + l - 1;
           const { data, count, error } = await query.range(from, to);
-          if (!error && Array.isArray(data) && data.length > 0) {
-            const filteredData = data.map(normalizeClassRow).filter((c) => !memoryStore.deletedClassIds?.has(c.id));
+          if (!error && Array.isArray(data)) {
+            const filteredData = data.map((c) => normalizeClassRow(c, allStudents)).filter((c) => !memoryStore.deletedClassIds?.has(c.id));
             const total = count ?? filteredData.length;
             return sendPaginated(res, filteredData, { page: p, limit: l, total, hasMore: p * l < total }, 'Classes retrieved.');
           }
@@ -128,6 +179,7 @@ export class AcademicController {
           await supabase.from('classes').upsert(sbRow);
         } catch {}
       }
+      broadcastDatabaseUpdate({ table: 'classes', id: newClass.id, data: newClass, action: 'save' });
       return sendSuccess(res, newClass, 'Class created.', 201);
     } catch (err) {
       next(err);
@@ -169,6 +221,7 @@ export class AcademicController {
           await supabase.from('classes').update(sbRow).eq('id', classId);
         } catch {}
       }
+      broadcastDatabaseUpdate({ table: 'classes', id: classId, data: updated, action: 'save' });
       return sendSuccess(res, updated, 'Class updated successfully.');
     } catch (err) {
       next(err);
@@ -225,13 +278,20 @@ export class AcademicController {
       const p = Math.max(1, Number(page));
       const l = Math.max(1, Number(limit));
 
-      let list = (memoryStore.departments || []).filter((d) => !memoryStore.deletedDepartmentIds?.has(d.id));
+      const allStudents = (memoryStore.users || []).filter(
+        (u) => ['STUDENT', 'CANDIDATE'].includes(String(u.role).toUpperCase()) && !memoryStore.deletedUserIds?.has(u.id)
+      );
+      const allFaculty = (memoryStore.users || []).filter(
+        (u) => String(u.role).toUpperCase() === 'FACULTY' && !memoryStore.deletedUserIds?.has(u.id)
+      );
+
+      let list = (memoryStore.departments || []).map((d) => normalizeDepartmentRow(d, allStudents, allFaculty)).filter((d) => !memoryStore.deletedDepartmentIds?.has(d.id));
 
       if (isSupabaseConfigured && supabase) {
         try {
           const { data, count, error } = await supabase.from('departments').select('*', { count: 'exact' }).range((p - 1) * l, (p - 1) * l + l - 1);
-          if (!error && Array.isArray(data) && data.length > 0) {
-            const filteredData = data.filter((d) => !memoryStore.deletedDepartmentIds?.has(d.id));
+          if (!error && Array.isArray(data)) {
+            const filteredData = data.map((d) => normalizeDepartmentRow(d, allStudents, allFaculty)).filter((d) => !memoryStore.deletedDepartmentIds?.has(d.id));
             const total = count ?? filteredData.length;
             return sendPaginated(res, filteredData, { page: p, limit: l, total, hasMore: p * l < total }, 'Departments retrieved.');
           }
@@ -278,6 +338,7 @@ export class AcademicController {
           await supabase.from('departments').upsert(newDept);
         } catch {}
       }
+      broadcastDatabaseUpdate({ table: 'departments', id: newDept.id, data: newDept, action: 'save' });
       return sendSuccess(res, newDept, 'Department created.', 201);
     } catch (err) {
       next(err);
@@ -305,6 +366,7 @@ export class AcademicController {
           await supabase.from('departments').update(updated).eq('id', deptId);
         } catch {}
       }
+      broadcastDatabaseUpdate({ table: 'departments', id: deptId, data: updated, action: 'save' });
       return sendSuccess(res, updated, 'Department updated successfully.');
     } catch (err) {
       next(err);

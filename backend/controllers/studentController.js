@@ -1,6 +1,7 @@
 import { UserService } from '../services/userService.js';
 import { memoryStore, supabase, isSupabaseConfigured, savePersistentStore } from '../services/supabaseService.js';
 import { sendSuccess, sendPaginated, sendError } from '../utils/response.js';
+import { broadcastDatabaseUpdate } from '../websocket/testSocket.js';
 
 export class StudentController {
   static async getStudents(req, res, next) {
@@ -15,6 +16,15 @@ export class StudentController {
       return sendPaginated(res, result.data, result.pagination, 'Students retrieved successfully.');
     } catch (err) {
       return sendError(res, 'Unable to fetch data from the database.', 500, 'DATABASE_FETCH_FAILED', req.requestId);
+    }
+  }
+
+  static async getStudentStats(req, res, next) {
+    try {
+      const stats = await UserService.getStudentStats();
+      return sendSuccess(res, stats, 'Student statistics retrieved successfully.');
+    } catch (err) {
+      return sendError(res, 'Unable to retrieve student statistics.', 500, 'DATABASE_FETCH_FAILED', req.requestId);
     }
   }
 
@@ -51,6 +61,8 @@ export class StudentController {
           ...extra,
         },
       });
+      broadcastDatabaseUpdate({ table: 'users', id: created.id, data: created, action: 'save' });
+      broadcastDatabaseUpdate({ table: 'students', id: created.id, data: created, action: 'save' });
       return sendSuccess(res, created, 'Student created successfully.', 201);
     } catch (err) {
       if (err.errorCode === 'EMAIL_ALREADY_EXISTS') {
@@ -73,6 +85,10 @@ export class StudentController {
         return sendError(res, 'List of students is required for bulk import.', 400, 'MISSING_STUDENTS_LIST');
       }
       const result = await UserService.bulkImportStudents(studentsList);
+      if (result.imported && result.imported.length > 0) {
+        broadcastDatabaseUpdate({ table: 'users', data: result.imported, action: 'save' });
+        broadcastDatabaseUpdate({ table: 'students', data: result.imported, action: 'save' });
+      }
       return sendSuccess(res, result, 'Bulk student import processed.', 200);
     } catch (err) {
       next(err);
@@ -124,6 +140,8 @@ export class StudentController {
       savePersistentStore();
 
       const { password: _, ...safeStudent } = updated;
+      broadcastDatabaseUpdate({ table: 'users', id: req.params.id, data: safeStudent, action: 'save' });
+      broadcastDatabaseUpdate({ table: 'students', id: req.params.id, data: safeStudent, action: 'save' });
       return sendSuccess(res, safeStudent, 'Student updated successfully.');
     } catch (err) {
       next(err);

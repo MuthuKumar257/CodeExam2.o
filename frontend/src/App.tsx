@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { compressAvatarImage } from './utils/imageCompressor';
 import { Socket } from 'socket.io-client';
 import { createResilientSocket } from './services/socketClient';
-import { isStudentUser, isFacultyAssignedToClass } from './utils/classUtils';
+import { isStudentUser, isFacultyAssignedToClass, deduplicateUsers } from './utils/classUtils';
 
 import { Header } from './components/common/Header';
 import { Sidebar } from './components/common/Sidebar';
@@ -253,7 +253,7 @@ export default function App() {
 
       unsubs.push(
         subscribeUsers((data) => {
-          const unique = deduplicateById(data);
+          const unique = deduplicateUsers(data);
           setUsers(unique);
           setCurrentUser((prev) => {
             if (!prev) return null;
@@ -1405,7 +1405,7 @@ export default function App() {
           status: 'ACTIVE',
           classIds: [classId],
         };
-        setUsers((prev) => [...prev.filter((u) => u.id !== studentUser.id), studentUser]);
+        setUsers((prev) => deduplicateUsers([...prev.filter((u) => u.id !== studentUser.id && (u.email?.toLowerCase() !== studentUser.email?.toLowerCase())), studentUser]));
         await saveUserToFirestore(studentUser);
       } else {
         const resolvedReg = regUpper || existingUser.registerNumber || existingUser.registerNo || (existingUser as any).register_number;
@@ -1552,7 +1552,7 @@ export default function App() {
       }
 
       if (usersToSaveLocally.length > 0) {
-        setUsers((prev) => [...prev, ...usersToSaveLocally]);
+        setUsers((prev) => deduplicateUsers([...prev, ...usersToSaveLocally]));
       }
 
       // 4. Update class roster
@@ -3496,6 +3496,7 @@ export default function App() {
 
                 {activeNav === 'faculty_dashboard' && (
                   <FacultyDashboard
+                    currentUser={currentUser}
                     assessments={displayAssessments}
                     sessions={filteredSessions}
                     users={users}

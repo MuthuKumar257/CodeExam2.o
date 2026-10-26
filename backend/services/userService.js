@@ -653,7 +653,7 @@ export class UserService {
           }
         }
 
-        if (!error && Array.isArray(data) && data.length > 0) {
+        if (!error && Array.isArray(data)) {
           const safeData = data.map(normalizeUser);
           const total = count ?? safeData.length;
           return {
@@ -683,6 +683,126 @@ export class UserService {
         total,
         hasMore: p * l < total,
       },
+    };
+  }
+
+  /**
+   * Authoritative student statistics across the institution, departments, and classes.
+   * Leverages Supabase exact COUNT queries with memoryStore aggregation.
+   */
+  static async getStudentStats() {
+    let totalCount = 0;
+    let activeCount = 0;
+    let inactiveCount = 0;
+    const departmentCounts = {};
+    const classCounts = {};
+
+    // 1. If Supabase is configured, use exact COUNT queries
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const studentRoles = ['STUDENT', 'CANDIDATE', 'student', 'candidate'];
+
+        let { count: sbTotal, error: tErr } = await supabase
+          .from('users')
+          .select('*', { count: 'exact', head: true })
+          .in('role', studentRoles);
+
+        if (tErr && tErr.code === 'PGRST205') {
+          const pRes = await supabase.from('profiles').select('*', { count: 'exact', head: true }).in('role', studentRoles);
+          if (!pRes.error && typeof pRes.count === 'number') {
+            sbTotal = pRes.count;
+            tErr = null;
+          }
+        }
+
+        if (!tErr && typeof sbTotal === 'number') {
+          totalCount = sbTotal;
+        }
+
+        let { count: sbActive, error: aErr } = await supabase
+          .from('users')
+          .select('*', { count: 'exact', head: true })
+          .in('role', studentRoles)
+          .neq('status', 'INACTIVE');
+
+        if (aErr && aErr.code === 'PGRST205') {
+          const pActiveRes = await supabase.from('profiles').select('*', { count: 'exact', head: true }).in('role', studentRoles).neq('status', 'INACTIVE');
+          if (!pActiveRes.error && typeof pActiveRes.count === 'number') {
+            sbActive = pActiveRes.count;
+            aErr = null;
+          }
+        }
+
+        if (!aErr && typeof sbActive === 'number') {
+          activeCount = sbActive;
+          inactiveCount = Math.max(0, totalCount - activeCount);
+        }
+      } catch (err) {
+        logger.warn('[UserService] Supabase getStudentStats head count error:', err.message);
+      }
+    }
+
+    // 2. Aggregate department and class breakdowns from authoritative student records
+    const studentMap = new Map();
+    for (const u of memoryStore.users || []) {
+      if (memoryStore.deletedUserIds?.has(u.id)) continue;
+      const r = String(u.role || '').toUpperCase();
+      if (r !== 'STUDENT' && r !== 'CANDIDATE') continue;
+
+      const normEmail = this.normalizeEmail(u.email);
+      const key = u.id || normEmail;
+      if (!key) continue;
+      if (!studentMap.has(key)) {
+        studentMap.set(key, u);
+      }
+    }
+
+    const uniqueStudents = Array.from(studentMap.values());
+
+    if (totalCount === 0 && uniqueStudents.length > 0) {
+      totalCount = uniqueStudents.length;
+      activeCount = uniqueStudents.filter((s) => s.isActive !== false && s.status !== 'INACTIVE').length;
+      inactiveCount = totalCount - activeCount;
+    }
+
+    for (const s of uniqueStudents) {
+      const dept = (s.department || 'General').trim();
+      departmentCounts[dept] = (departmentCounts[dept] || 0) + 1;
+
+      const cIds = [
+        ...(Array.isArray(s.classIds) ? s.classIds : []),
+        ...(Array.isArray(s.class_ids) ? s.class_ids : []),
+      ].filter(Boolean);
+
+      for (const cid of cIds) {
+        const cKey = String(cid).trim();
+        classCounts[cKey] = (classCounts[cKey] || 0) + 1;
+      }
+    }
+
+    // Also include classes where class.studentIds contains students
+    for (const cls of memoryStore.classes || []) {
+      if (memoryStore.deletedClassIds?.has(cls.id)) continue;
+      const sIds = [
+        ...(Array.isArray(cls.studentIds) ? cls.studentIds : []),
+        ...(Array.isArray(cls.student_ids) ? cls.student_ids : []),
+      ];
+      const assignedCount = uniqueStudents.filter((stu) => {
+        const stuClassIds = [
+          ...(Array.isArray(stu.classIds) ? stu.classIds : []),
+          ...(Array.isArray(stu.class_ids) ? stu.class_ids : []),
+        ].map(String);
+        return stuClassIds.includes(cls.id) || sIds.map(String).includes(String(stu.id));
+      }).length;
+      classCounts[cls.id] = Math.max(classCounts[cls.id] || 0, assignedCount);
+    }
+
+    return {
+      total: totalCount,
+      active: activeCount,
+      inactive: inactiveCount,
+      byDepartment: departmentCounts,
+      byClass: classCounts,
     };
   }
 }

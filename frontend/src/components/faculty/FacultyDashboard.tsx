@@ -3,9 +3,10 @@ import { Video, PlusCircle, CheckCircle, Key, Unlock, Trash2, Loader2, PlayCircl
 import { Assessment, CandidateSession, Classroom, Question, Result, Submission, User } from '../../types';
 import { StudentRankingView } from '../common/StudentRankingView';
 import { ReassignAssessmentModal } from './ReassignAssessmentModal';
-import { isStudentUser, isStudentAssignedToClass } from '../../utils/classUtils';
+import { isStudentUser, isStudentAssignedToClass, isFacultyAssignedToClass, deduplicateUsers, getAssessmentEligibleStudents, getAssessmentEligibleStudentCount } from '../../utils/classUtils';
 
 interface FacultyDashboardProps {
+  currentUser?: User;
   assessments: Assessment[];
   sessions: CandidateSession[];
   users?: User[];
@@ -23,6 +24,7 @@ interface FacultyDashboardProps {
 }
 
 export const FacultyDashboard: React.FC<FacultyDashboardProps> = ({
+  currentUser,
   assessments,
   sessions,
   users = [],
@@ -133,48 +135,60 @@ export const FacultyDashboard: React.FC<FacultyDashboardProps> = ({
       assessments.some((a) => a.id === s.assessmentId)
   ).length;
 
-  const candidateCount = new Set([
-    ...users.filter(isStudentUser).map((u) => u.id),
-    ...sessions
-      .filter((s) => assessments.some((a) => a.id === s.assessmentId))
-      .map((s) => s.candidateId)
-      .filter(Boolean),
-  ]).size;
+  const facultyAssignedStudents = React.useMemo(() => {
+    const candidateUsers = deduplicateUsers(users.filter(isStudentUser));
+    if (!currentUser || currentUser.role !== 'FACULTY') {
+      return candidateUsers;
+    }
+    const myClasses = classes.filter((c) => isFacultyAssignedToClass(c, currentUser));
 
-  const getEnrolledCandidatesCount = (asm: Assessment) => {
-    const classIds = [
-      asm.classId,
-      ...((asm as any).class_id ? [(asm as any).class_id] : []),
-      ...(asm.assignedClassIds || []),
-      ...((asm as any).class_ids || []),
-    ].filter(Boolean);
-
-    if (classIds.length > 0) {
-      const enrolledStudentIds = new Set<string>();
-      classIds.forEach((cId) => {
-        const cls = classes.find((c) => c.id === cId);
-        if (cls) {
-          const clsStudents = users.filter((u) => isStudentUser(u) && isStudentAssignedToClass(cls, u));
-          clsStudents.forEach((s) => enrolledStudentIds.add(s.id));
-          const cStudentIds = [
-            ...(cls.studentIds || []),
-            ...((cls as any).student_ids || []),
-            ...((cls as any).data?.studentIds || []),
-            ...((cls as any).data?.student_ids || []),
-          ];
-          cStudentIds.forEach((id) => enrolledStudentIds.add(String(id)));
+    if (myClasses.length > 0) {
+      const studentMap = new Map<string, User>();
+      for (const cls of myClasses) {
+        for (const stu of candidateUsers) {
+          if (isStudentAssignedToClass(cls, stu)) {
+            studentMap.set(stu.id, stu);
+          }
         }
-      });
-      if (enrolledStudentIds.size > 0) return enrolledStudentIds.size;
+      }
+      for (const s of sessions) {
+        if (assessments.some((a) => a.id === s.assessmentId)) {
+          const userObj = candidateUsers.find((u) => u.id === s.candidateId);
+          if (userObj) studentMap.set(userObj.id, userObj);
+        }
+      }
+      return Array.from(studentMap.values());
     }
 
-    const explicitCandidates = [
-      ...(asm.candidateIds || []),
-      ...((asm as any).candidate_ids || []),
-      ...((asm as any).data?.candidateIds || []),
-    ];
-    if (explicitCandidates.length > 0) return new Set(explicitCandidates).size;
-    return users.filter(isStudentUser).length;
+    const facultyAssessmentIds = new Set(
+      assessments
+        .filter((a) => {
+          const fid = a.facultyId || (a as any).faculty_id || a.creatorId || (a as any).creator_id;
+          return !fid || fid === currentUser.id || fid === (currentUser as any).uid;
+        })
+        .map((a) => a.id)
+    );
+
+    if (facultyAssessmentIds.size > 0) {
+      const studentMap = new Map<string, User>();
+      for (const a of assessments) {
+        if (facultyAssessmentIds.has(a.id)) {
+          const eligible = getAssessmentEligibleStudents(a, users, classes);
+          eligible.forEach((stu) => studentMap.set(stu.id, stu));
+        }
+      }
+      if (studentMap.size > 0) {
+        return Array.from(studentMap.values());
+      }
+    }
+
+    return candidateUsers;
+  }, [currentUser, users, classes, assessments, sessions]);
+
+  const candidateCount = facultyAssignedStudents.length;
+
+  const getEnrolledCandidatesCount = (asm: Assessment) => {
+    return getAssessmentEligibleStudentCount(asm, users, classes);
   };
 
   return (

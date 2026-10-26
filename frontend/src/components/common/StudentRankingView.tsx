@@ -20,7 +20,7 @@ import {
   FilterX,
 } from 'lucide-react';
 import { Assessment, CandidateSession, Classroom, Question, Result, Submission, User } from '../../types';
-import { isStudentAssignedToClass, isStudentUser } from '../../utils/classUtils';
+import { isStudentAssignedToClass, isStudentUser, deduplicateUsers } from '../../utils/classUtils';
 import {
   getCandidateAliases,
   getCandidateSessionMetrics,
@@ -102,7 +102,7 @@ export const StudentRankingView: React.FC<StudentRankingViewProps> = ({
       }
     });
 
-    return [...fromUsers, ...synthesized];
+    return deduplicateUsers([...fromUsers, ...synthesized]);
   }, [users, sessions]);
 
   // Calculate real student rankings using centralized getCandidateSessionMetrics

@@ -117,5 +117,15 @@ test('Student Import and Data Persistence', async (t) => {
     const hasCandidate = studentsResult.data.some((u) => u.email === `cand.${runId}@university.edu`);
     assert.ok(hasCandidate, 'Should include CANDIDATE users in STUDENT queries');
   });
+
+  await t.test('getStudentStats aggregates total, active, department, and class counts correctly', async () => {
+    const stats = await UserService.getStudentStats();
+    assert.ok(typeof stats.total === 'number');
+    assert.ok(stats.total >= 3);
+    assert.ok(typeof stats.active === 'number');
+    assert.ok(stats.active <= stats.total);
+    assert.ok(typeof stats.byDepartment === 'object');
+    assert.ok(typeof stats.byClass === 'object');
+  });
 });
 

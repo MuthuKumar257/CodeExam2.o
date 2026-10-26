@@ -8,9 +8,12 @@ import { requireRole } from '../middleware/roleMiddleware.js';
 const router = Router();
 
 router.get('/', optionalAuthenticate, StudentController.getStudents);
+router.get('/stats', optionalAuthenticate, StudentController.getStudentStats);
+router.get('/count', optionalAuthenticate, StudentController.getStudentStats);
 router.post('/bulk-import', authenticate, requireRole('ADMIN', 'FACULTY'), StudentController.bulkImport);
 router.post('/import', authenticate, requireRole('ADMIN', 'FACULTY'), StudentController.bulkImport);
 router.post('/', authenticate, requireRole('ADMIN', 'FACULTY'), StudentController.createStudent);
+router.get('/:id', optionalAuthenticate, StudentController.getStudentById);
 router.put('/:id', authenticate, requireRole('ADMIN', 'FACULTY'), StudentController.updateStudent);
 router.delete('/:id', authenticate, requireRole('ADMIN', 'FACULTY'), StudentController.deleteStudent);
 

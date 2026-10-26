@@ -1,6 +1,7 @@
 import { SupabaseClient, User as SupabaseAuthUser } from '@supabase/supabase-js';
 import { io as createSocketClient } from 'socket.io-client';
 import { compressAvatarImage } from '../utils/imageCompressor';
+import { deduplicateUsers } from '../utils/classUtils';
 import {
   supabase,
   isSupabaseClientConfigured as isSupabaseConfigured,
@@ -461,11 +462,12 @@ try {
         return;
       }
 
-      if (table === 'users') {
+      if (table === 'users' || table === 'students' || table === 'faculty') {
         if (action === 'delete') localUsers = localUsers.filter((u) => u.id !== id);
         else if (action === 'clear_all' || action === 'clear') localUsers = localUsers.filter((u) => u.role === 'ADMIN');
         else if (data) {
-          localUsers = mergeArraySmart(localUsers, Array.isArray(data) ? data : [data]);
+          const incoming = Array.isArray(data) ? data : [data];
+          localUsers = deduplicateUsers([...localUsers, ...incoming.map(normalizeUserFields)]);
         }
         saveStorage(STORAGE_KEYS.USERS, localUsers);
         notify(listeners.users, localUsers);
@@ -747,7 +749,7 @@ export async function fetchModularStudents(): Promise<void> {
     if (json.success && Array.isArray(json.data)) {
       const serverStudents = json.data.map(normalizeUserFields);
       const nonStudents = localUsers.filter((u) => !isStudentUser(u));
-      localUsers = deduplicateById([...nonStudents, ...serverStudents]);
+      localUsers = deduplicateUsers([...nonStudents, ...serverStudents]);
       saveStorage(STORAGE_KEYS.USERS, localUsers);
       notify(listeners.users, localUsers);
     }
@@ -761,8 +763,28 @@ export async function fetchModularStudents(): Promise<void> {
 export async function refreshStudentsFromDatabase(): Promise<User[]> {
   isFetchingUsers = false;
   await fetchModularStudents();
-  return localUsers.filter(isStudentUser);
+  return deduplicateUsers(localUsers.filter(isStudentUser));
 }
+export async function fetchStudentStats(): Promise<{
+  total: number;
+  active: number;
+  inactive: number;
+  byDepartment: Record<string, number>;
+  byClass: Record<string, number>;
+} | null> {
+  try {
+    const res = await fetch(`${API_BASE}/api/students/stats`);
+    if (!res.ok) return null;
+    const json = await res.json();
+    if (json.success && json.data) {
+      return json.data;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 
 export async function fetchModularFaculty(): Promise<void> {
   if (isAssessmentActive()) return;
@@ -773,7 +795,7 @@ export async function fetchModularFaculty(): Promise<void> {
     if (json.success && Array.isArray(json.data)) {
       const serverFaculty = json.data.map(normalizeUserFields);
       const nonFaculty = localUsers.filter((u) => String(u.role).toUpperCase() !== 'FACULTY');
-      localUsers = deduplicateById([...nonFaculty, ...serverFaculty]);
+      localUsers = deduplicateUsers([...nonFaculty, ...serverFaculty]);
       saveStorage(STORAGE_KEYS.USERS, localUsers);
       notify(listeners.users, localUsers);
     }

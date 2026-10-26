@@ -40,7 +40,7 @@ import {
   Pause,
   Play,
 } from 'lucide-react';
-import { isStudentUser } from '../../utils/classUtils';
+import { isStudentUser, getAssessmentEligibleStudentCount } from '../../utils/classUtils';
 import {
   Assessment,
   CandidateSession,
@@ -103,25 +103,7 @@ export const FacultyAssessmentsPage: React.FC<FacultyAssessmentsPageProps> = ({
 
   // Helper to calculate enrolled students count for an assessment
   const getEnrolledCount = (asm: Assessment) => {
-    if (asm.classId) {
-      const cls = classes.find((c) => c.id === asm.classId);
-      if (cls) {
-        const cStudentIds = [
-          ...(cls.studentIds || []),
-          ...((cls as any).student_ids || []),
-          ...((cls as any).data?.studentIds || []),
-          ...((cls as any).data?.student_ids || []),
-        ];
-        if (cStudentIds.length > 0) return new Set(cStudentIds).size;
-      }
-    }
-    const explicitCandidates = [
-      ...(asm.candidateIds || []),
-      ...((asm as any).candidate_ids || []),
-      ...((asm as any).data?.candidateIds || []),
-    ];
-    if (explicitCandidates.length > 0) return new Set(explicitCandidates).size;
-    return users.filter(isStudentUser).length;
+    return getAssessmentEligibleStudentCount(asm, users, classes);
   };
 
   // Helper to get sessions for an assessment
