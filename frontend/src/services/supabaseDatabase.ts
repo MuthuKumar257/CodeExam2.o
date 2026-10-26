@@ -436,7 +436,20 @@ try {
   if (typeof window !== 'undefined') {
     const socketUrl = (import.meta.env.VITE_SOCKET_URL || window.location.origin).trim().replace(/\/$/, '');
     const syncSocket = createSocketClient(socketUrl, {
-      transports: ['websocket', 'polling'],
+      transports: ['polling', 'websocket'],
+      upgrade: true,
+      rememberUpgrade: false,
+      reconnection: true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 10000,
+      timeout: 20000,
+      auth: (callback) => {
+        const token = typeof window !== 'undefined'
+          ? window.localStorage.getItem('codeguard_auth_token')
+          : null;
+        callback({ token });
+      },
     });
 
     syncSocket.on('db_sync_event', (event: { table: string; id?: string; data?: any; action: 'save' | 'delete' | 'clear_all' | 'clear' }) => {
@@ -874,6 +887,11 @@ export async function fetchModularSessions(): Promise<void> {
   isFetchingSessions = true;
   try {
     const cur = getLocalStoredUser();
+    if (!cur) return;
+    const token = await ensureAuthToken().catch(() => null);
+    if (!token && (typeof window === "undefined" || !localStorage.getItem("codeguard_auth_token"))) {
+      return;
+    }
     const isStudent = isStudentUser(cur);
     const endpoint = isStudent && cur?.id
       ? `${API_BASE}/api/attempts?student_id=${encodeURIComponent(cur.id)}&limit=500`
@@ -913,6 +931,11 @@ export async function fetchModularSubmissions(): Promise<void> {
   isFetchingSubmissions = true;
   try {
     const cur = getLocalStoredUser();
+    if (!cur) return;
+    const token = await ensureAuthToken().catch(() => null);
+    if (!token && (typeof window === "undefined" || !localStorage.getItem("codeguard_auth_token"))) {
+      return;
+    }
     const isStudent = isStudentUser(cur);
     const endpoint = isStudent && cur?.id
       ? `${API_BASE}/api/submissions?student_id=${encodeURIComponent(cur.id)}&limit=500`
@@ -1471,15 +1494,19 @@ export async function registerWithEmailPassword(
 }
 
 export async function logoutUser(): Promise<void> {
+  const headers = getAuthHeaders();
+  setLocalStoredUser(null);
+  if (typeof window !== "undefined") {
+    localStorage.removeItem("codeguard_auth_token");
+  }
   if (supabase) {
     try {
       await supabase.auth.signOut();
     } catch {}
   }
   try {
-    await fetch(`${API_BASE}/api/auth/logout`, { method: 'POST', headers: getAuthHeaders() }).catch(() => {});
+    await fetch(`${API_BASE}/api/auth/logout`, { method: "POST", headers }).catch(() => {});
   } catch {}
-  setLocalStoredUser(null);
 }
 
 
