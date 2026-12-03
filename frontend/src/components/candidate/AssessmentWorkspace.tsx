@@ -286,32 +286,21 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
               assessmentTitle: assessment.title,
             }).catch((err) => console.warn('[AssessmentWorkspace] Error saving video to storage:', err));
 
-            // 2. Upload recording directly to Google Drive via Backend API
+            // 2. Upload recording via authenticated backend API -> private Google Drive
             try {
-              const fileName = `ASSESSMENT${assessment.id}_STUDENT${session.candidateId}_${Date.now()}.webm`;
-              const formData = new FormData();
-              formData.append('recording', blob, fileName);
-              formData.append('assessmentId', assessment.id);
-              formData.append('sessionId', session.id);
-              formData.append('candidateId', session.candidateId);
-              formData.append('duration', String(assessment.durationMinutes * 60 - timeLeftSec));
-
-              const res = await fetch('/api/recordings/upload', {
-                method: 'POST',
-                headers: {
-                  Authorization: `Bearer token`,
-                  'X-User-Id': session.candidateId,
-                },
-                body: formData,
+              const durationSecs = Math.max(0, (assessment.durationMinutes * 60) - timeLeftSec);
+              const uploadRes = await uploadRecordingApi(blob, {
+                assessmentId: assessment.id,
+                sessionId: session.id,
+                candidateId: session.candidateId,
+                recordingType: 'camera',
+                duration: durationSecs,
               });
 
-              if (res.ok) {
-                const data = await res.json();
-                if (data.streamUrl) {
-                  videoBlobUrlRef.current = data.streamUrl;
-                  resolve(data.streamUrl);
-                  return;
-                }
+              if (uploadRes?.streamUrl) {
+                videoBlobUrlRef.current = uploadRes.streamUrl;
+                resolve(uploadRes.streamUrl);
+                return;
               }
             } catch (uploadErr) {
               console.warn('[AssessmentWorkspace] Error uploading recording to Google Drive:', uploadErr);
@@ -366,7 +355,7 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     }).catch(() => {});
   };
 
-  // Progressive chunk upload queue worker
+  // Progressive chunk upload queue worker with automatic transient retry & backoff
   const processChunkUploadQueue = async () => {
     if (isUploadingChunkRef.current) return;
     if (chunkUploadQueueRef.current.length === 0) return;
@@ -374,17 +363,31 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     if (!recId) return;
 
     isUploadingChunkRef.current = true;
-    while (chunkUploadQueueRef.current.length > 0) {
-      const item = chunkUploadQueueRef.current[0];
-      try {
-        await uploadScreenChunkApi(recId, item.blob, item.index, item.duration);
-        chunkUploadQueueRef.current.shift();
-      } catch (err) {
-        console.warn(`[ScreenRecording] Upload chunk ${item.index} failed:`, err);
-        break;
+    try {
+      while (chunkUploadQueueRef.current.length > 0) {
+        const item = chunkUploadQueueRef.current[0] as {
+          blob: Blob;
+          index: number;
+          duration: number;
+          retries?: number;
+        };
+        try {
+          await uploadScreenChunkApi(recId, item.blob, item.index, item.duration);
+          chunkUploadQueueRef.current.shift();
+        } catch (err) {
+          item.retries = (item.retries || 0) + 1;
+          console.warn(`[ScreenRecording] Upload chunk ${item.index} failed (attempt ${item.retries}):`, err);
+          if (item.retries <= 3) {
+            setTimeout(() => {
+              processChunkUploadQueue().catch(() => {});
+            }, Math.min(5000, item.retries * 1500));
+          }
+          break;
+        }
       }
+    } finally {
+      isUploadingChunkRef.current = false;
     }
-    isUploadingChunkRef.current = false;
   };
 
   // Attaches and begins recording for any valid screen stream (native or sandbox monitor)
@@ -1160,7 +1163,7 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     }
   };
 
-  // Process questions list based on individual attempt's questionOrder, equal marks, and candidate randomization
+  // Process questions list strictly from backend-allocated session questions (fallback to questionOrder)
   const [candidateQuestions] = useState<Question[]>(() => {
     return getCandidateAssignedQuestions(safeAssessment, session);
   });

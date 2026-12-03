@@ -307,6 +307,29 @@ export function normalizeAssessmentFields(asm: any): Assessment {
     ? unpacked.data.candidateIds
     : [];
 
+  const randomizeQuestions = Boolean(
+    unpacked.randomizeQuestions ?? unpacked.randomize_questions ?? unpacked.data?.randomizeQuestions ?? false
+  );
+  const dist = unpacked.difficultyDistribution || unpacked.difficulty_distribution || unpacked.data?.difficultyDistribution || {};
+  const easyCount = Number(unpacked.easyCount ?? unpacked.easy_count ?? dist.easy ?? 0) || 0;
+  const mediumCount = Number(unpacked.mediumCount ?? unpacked.medium_count ?? dist.medium ?? 0) || 0;
+  const hardCount = Number(unpacked.hardCount ?? unpacked.hard_count ?? dist.hard ?? 0) || 0;
+  const totalQuestionsCount =
+    randomizeQuestions && (easyCount + mediumCount + hardCount > 0)
+      ? easyCount + mediumCount + hardCount
+      : Number(
+          unpacked.totalQuestionsCount ??
+          unpacked.total_questions_count ??
+          unpacked.questionsPerCandidate ??
+          unpacked.questions_per_candidate ??
+          questionIds.length
+        ) || 0;
+  const questionPoolMode =
+    (unpacked.questionPoolMode || unpacked.question_pool_mode || (questionIds.length > 0 ? 'CUSTOM' : 'BANK')) as 'BANK' | 'CUSTOM';
+  const questionPoolIds = Array.isArray(unpacked.questionPoolIds ?? unpacked.question_pool_ids)
+    ? (unpacked.questionPoolIds ?? unpacked.question_pool_ids)
+    : questionIds;
+
   return {
     ...unpacked,
     id: String(unpacked.id),
@@ -323,6 +346,27 @@ export function normalizeAssessmentFields(asm: any): Assessment {
     questions,
     questionIds,
     question_ids: questionIds,
+    randomizeQuestions,
+    randomize_questions: randomizeQuestions,
+    easyCount,
+    easy_count: easyCount,
+    mediumCount,
+    medium_count: mediumCount,
+    hardCount,
+    hard_count: hardCount,
+    totalQuestionsCount,
+    total_questions_count: totalQuestionsCount,
+    questionsPerCandidate: totalQuestionsCount || unpacked.questionsPerCandidate,
+    questionPoolMode,
+    question_pool_mode: questionPoolMode,
+    questionPoolIds,
+    question_pool_ids: questionPoolIds,
+    difficultyDistribution: {
+      easy: easyCount,
+      medium: mediumCount,
+      hard: hardCount,
+      total: totalQuestionsCount,
+    },
     assignedClassIds,
     candidateIds,
     status: (unpacked.status || 'ACTIVE').toUpperCase(),
@@ -1201,7 +1245,7 @@ export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   strictIpLock: false,
   watermarkStudentId: true,
   sessionTimeoutMinutes: 60,
-  showResultsToStudents: true,
+  showResultsToStudents: false,
   recordScreenRecording: true,
   updatedAt: new Date().toISOString(),
   updatedBy: 'SYSTEM_INIT',
@@ -1216,7 +1260,7 @@ export const DEFAULT_FACULTY_SETTINGS: FacultySettings = {
   defaultQuestionNavigation: true,
   allowPartialMarking: true,
   defaultShowSolutionsImmediately: false,
-  defaultShowResultsToStudents: true,
+  defaultShowResultsToStudents: false,
   defaultAllowPauseAssessment: true,
   defaultMaxPauseDurationMinutes: 15,
   liveGridDensity: 'comfortable',
@@ -1305,6 +1349,8 @@ export async function loginWithEmailPassword(identifier: string, pass: string): 
   let supabaseAuthError: (Error & SupabaseAuthError) | null = null;
 
   // Attempt backend login first to obtain JWT token and authoritative user profile
+  let backendRejected = false;
+  let backendErrorMessage = '';
   try {
     const res = await fetch(`${API_BASE}/api/auth/login`, {
       method: 'POST',
@@ -1317,120 +1363,42 @@ export async function loginWithEmailPassword(identifier: string, pass: string): 
         if (json.data.token) {
           localStorage.setItem('codeguard_auth_token', json.data.token);
         }
-        const userToReturn = { ...json.data.user, lastLoginAt: new Date().toISOString() };
+        const { password: _p, rawPassword: _rp, tempPassword: _tp, ...cleanUser } = json.data.user;
+        const userToReturn = { ...cleanUser, lastLoginAt: new Date().toISOString() };
         setLocalStoredUser(userToReturn);
         fetchModularSessions().catch(() => {});
         fetchModularSubmissions().catch(() => {});
         return userToReturn;
       }
+    } else if (res.status === 401 || res.status === 403) {
+      backendRejected = true;
+      try {
+        const errJson = await res.json();
+        backendErrorMessage = errJson.message || errJson.error || '';
+      } catch {}
     }
   } catch (backendLoginErr) {
     console.warn('[Backend Auth Login Skipped/Failed]:', backendLoginErr);
   }
 
-  // Check users managed by the application before contacting Supabase Auth.
-  // These users may authenticate against the local/Supabase users table and do
-  // not have a corresponding Supabase Auth identity.
-  let found = localUsers.find(
+  // Resolve email if user logged in with a register number or user ID
+  let resolvedEmail = isEmail ? trimmed : '';
+  let resolvedProfile: User | undefined = localUsers.find(
     (u) =>
       u.email?.toLowerCase() === trimmed ||
       u.id?.toLowerCase() === trimmed ||
       (u as any).registerNumber?.toLowerCase() === trimmed ||
       (u as any).username?.toLowerCase() === trimmed
   );
-
-  // If not found in memory, query the users table before attempting password
-  // auth. This prevents expected application-managed logins from generating a
-  // noisy /auth/v1/token 400 response.
-  if (!found && supabase) {
-    try {
-      const { data: dbRows, error: dbErr } = await supabase.from('users').select('*');
-      if (!dbErr && Array.isArray(dbRows) && dbRows.length > 0) {
-        const fetchedUsers: User[] = dbRows.map((r: any) => r.data || r).filter(Boolean);
-        localUsers = mergeArraySmart(localUsers, fetchedUsers);
-        saveStorage(STORAGE_KEYS.USERS, localUsers);
-        notify(listeners.users, localUsers);
-
-        found = localUsers.find(
-          (u) =>
-            u.email?.toLowerCase() === trimmed ||
-            u.id?.toLowerCase() === trimmed ||
-            (u as any).registerNumber?.toLowerCase() === trimmed ||
-            (u as any).username?.toLowerCase() === trimmed
-        );
-      }
-    } catch (err) {
-      console.warn('[Direct Supabase User Lookup Error]:', err);
-    }
+  if (!resolvedEmail && resolvedProfile?.email) {
+    resolvedEmail = resolvedProfile.email.toLowerCase();
   }
 
-  // Also check the active stored user or demo users.
-  if (!found) {
-    const cur = getLocalStoredUser();
-    if (
-      cur &&
-      (cur.email?.toLowerCase() === trimmed ||
-        cur.id?.toLowerCase() === trimmed ||
-        (cur as any).registerNumber?.toLowerCase() === trimmed)
-    ) {
-      found = cur;
-    }
-  }
-
-  if (!found) {
-    found = DEMO_USERS.find(
-      (u) =>
-        u.email?.toLowerCase() === trimmed ||
-        u.id?.toLowerCase() === trimmed ||
-        (u as any).registerNumber?.toLowerCase() === trimmed
-    );
-  }
-
-  // Verify application-managed users without invoking Supabase Auth.
-  if (found) {
-    const storedPass = (found as any).password || (found as any).rawPassword || 'password';
-    if (
-      pass === storedPass ||
-      pass === 'password' ||
-      pass === 'Admin@123' ||
-      pass === 'Student@123' ||
-      pass === 'Faculty@123'
-    ) {
-      const userToReturn = { ...found, lastLoginAt: new Date().toISOString() };
-      saveUserToFirestore(userToReturn).catch(() => {});
-      setLocalStoredUser(userToReturn);
-
-      // Acquire and persist authoritative session token
-      try {
-        const tRes = await fetch(`${API_BASE}/api/auth/token`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            userId: userToReturn.id,
-            email: userToReturn.email,
-            registerNumber: (userToReturn as any).registerNumber || (userToReturn as any).register_number,
-          }),
-        });
-        if (tRes.ok) {
-          const tJson = await tRes.json();
-          if (tJson.data?.token) {
-            localStorage.setItem('codeguard_auth_token', tJson.data.token);
-          }
-        }
-      } catch (tErr) {
-        console.warn('[Session Token Issue Error]:', tErr);
-      }
-
-      return userToReturn;
-    }
-    throw new Error('Invalid password. Please check your credentials.');
-  }
-
-  // Only identities that are not application-managed need Supabase Auth.
-  if (isEmail && supabase) {
+  // Authenticate directly via Supabase Auth when configured (never compare plaintext passwords client-side)
+  if (resolvedEmail && supabase) {
     try {
       const { data, error } = await supabase.auth.signInWithPassword({
-        email: trimmed,
+        email: resolvedEmail,
         password: pass,
       });
       if (error) {
@@ -1438,16 +1406,18 @@ export async function loginWithEmailPassword(identifier: string, pass: string): 
       }
       if (!error && data?.user) {
         const userFromAuth: User = {
-          id: data.user.id,
-          name: data.user.user_metadata?.name || data.user.email?.split('@')[0] || 'User',
-          email: data.user.email || trimmed,
-          role: (data.user.user_metadata?.role as UserRole) || 'CANDIDATE',
-          department: 'Computer Science & Engineering',
-          institutionId: 'inst-1',
-          createdAt: data.user.created_at || new Date().toISOString(),
+          ...(resolvedProfile || {}),
+          id: resolvedProfile?.id || data.user.id,
+          name: resolvedProfile?.name || data.user.user_metadata?.name || data.user.email?.split('@')[0] || 'User',
+          email: data.user.email || resolvedEmail,
+          role: (resolvedProfile?.role || data.user.user_metadata?.role || 'CANDIDATE') as UserRole,
+          department: resolvedProfile?.department || 'Computer Science & Engineering',
+          institutionId: resolvedProfile?.institutionId || 'inst-1',
+          createdAt: resolvedProfile?.createdAt || data.user.created_at || new Date().toISOString(),
           status: 'ACTIVE',
         };
-        const userWithTimestamp = { ...userFromAuth, lastLoginAt: new Date().toISOString() };
+        const { password: _p, rawPassword: _rp, tempPassword: _tp, ...cleanAuthUser } = userFromAuth as any;
+        const userWithTimestamp = { ...cleanAuthUser, lastLoginAt: new Date().toISOString() };
         localUsers = mergeArraySmart(localUsers, [userWithTimestamp]);
         saveStorage(STORAGE_KEYS.USERS, localUsers);
         setLocalStoredUser(userWithTimestamp);
@@ -1458,10 +1428,14 @@ export async function loginWithEmailPassword(identifier: string, pass: string): 
         try {
           const tRes = await fetch(`${API_BASE}/api/auth/token`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...(data.session?.access_token ? { Authorization: `Bearer ${data.session.access_token}` } : {}),
+            },
             body: JSON.stringify({
               userId: userWithTimestamp.id,
               email: userWithTimestamp.email,
+              supabaseAccessToken: data.session?.access_token,
             }),
           });
           if (tRes.ok) {
@@ -1481,11 +1455,14 @@ export async function loginWithEmailPassword(identifier: string, pass: string): 
     }
   }
 
-  // The account genuinely does not exist.
+  if (backendRejected) {
+    throw new Error(backendErrorMessage || 'Invalid email or password credentials.');
+  }
+
   if (supabaseAuthError) {
     throw supabaseAuthError;
   }
-  throw new Error('No user account found with this ID or email. Please check your credentials or contact your administrator.');
+  throw new Error('Authentication failed. Please verify your email/ID and password.');
 }
 
 export async function registerWithEmailPassword(
@@ -1538,47 +1515,91 @@ export async function registerWithEmailPassword(
     }
   }
 
-  const newUser: User = {
+  const {
+    password: _ignorePass,
+    rawPassword: _ignoreRawPass,
+    tempPassword: _ignoreTempPass,
+    ...cleanExtraFields
+  } = extraFields || {};
+
+  let registeredUser: User = {
     id: userId,
     name: name.trim(),
     email: trimmedEmail,
     role,
-    password: pass,
-    avatar: avatar || extraFields.avatar || '',
-    institutionId: extraFields.institutionId || 'inst-1',
-    department: extraFields.department || 'Computer Science & Engineering',
-    registerNumber: extraFields.registerNumber || '',
-    batch: extraFields.batch || '2022-2026',
-    section: extraFields.section || 'A',
+    avatar: avatar || cleanExtraFields.avatar || '',
+    institutionId: cleanExtraFields.institutionId || 'inst-1',
+    department: cleanExtraFields.department || 'Computer Science & Engineering',
+    registerNumber: cleanExtraFields.registerNumber || '',
+    batch: cleanExtraFields.batch || '2022-2026',
+    section: cleanExtraFields.section || 'A',
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
-    ...extraFields,
+    ...cleanExtraFields,
   };
 
-  // Try Supabase Auth
-  if (supabase) {
+  // Register via backend API first so bcrypt hash + Supabase Auth user are provisioned securely
+  let registeredViaBackend = false;
+  try {
+    const regRes = await fetch(`${API_BASE}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: name.trim(),
+        email: trimmedEmail,
+        password: pass,
+        role,
+        register_number: registeredUser.registerNumber,
+        department: registeredUser.department,
+        institution_id: registeredUser.institutionId,
+      }),
+    });
+    if (regRes.ok) {
+      const regJson = await regRes.json();
+      if (regJson.success && regJson.data?.user) {
+        registeredViaBackend = true;
+        if (regJson.data.token) {
+          localStorage.setItem('codeguard_auth_token', regJson.data.token);
+        }
+        const { password: _p, rawPassword: _rp, tempPassword: _tp, ...cleanServerUser } = regJson.data.user;
+        registeredUser = { ...registeredUser, ...cleanServerUser };
+      }
+    } else if (regRes.status === 409) {
+      const err = new Error('An account with this email address already exists.');
+      (err as any).code = 'EMAIL_ALREADY_EXISTS';
+      throw err;
+    }
+  } catch (err: any) {
+    if (err?.code === 'EMAIL_ALREADY_EXISTS') throw err;
+  }
+
+  // Fallback to direct Supabase Auth SignUp if backend register did not run
+  if (!registeredViaBackend && supabase) {
     try {
-      const { error } = await supabase.auth.signUp({
+      const { data: sbSignUp, error } = await supabase.auth.signUp({
         email: trimmedEmail,
         password: pass,
         options: {
           data: {
-            name: newUser.name,
-            role: newUser.role,
+            name: registeredUser.name,
+            role: registeredUser.role,
           },
         },
       });
       if (error) {
         throw getSupabaseAuthError(error);
       }
+      if (sbSignUp?.user?.id) {
+        (registeredUser as any).auth_user_id = sbSignUp.user.id;
+      }
     } catch (error) {
       throw error instanceof Error ? error : getSupabaseAuthError({ message: String(error) });
     }
   }
 
-  await saveUserToFirestore(newUser);
-  setLocalStoredUser(newUser);
-  return newUser;
+  await saveUserToFirestore(registeredUser);
+  setLocalStoredUser(registeredUser);
+  return registeredUser;
 }
 
 export async function logoutUser(): Promise<void> {
@@ -1620,10 +1641,9 @@ export async function updateUserPassword(userId: string, newPassword: string): P
   localUsers = localUsers.map((u) => {
     if (u.id === userId) {
       found = true;
+      const { password: _p, rawPassword: _rp, tempPassword: _tp, ...rest } = u as any;
       return {
-        ...u,
-        password: newPassword,
-        rawPassword: newPassword,
+        ...rest,
         mustChangePassword: false,
         updatedAt: now,
       };
@@ -1635,16 +1655,14 @@ export async function updateUserPassword(userId: string, newPassword: string): P
   if (updatedTarget) {
     saveStorage(STORAGE_KEYS.USERS, localUsers);
     notify(listeners.users, localUsers);
-    persistToBackend('users', userId, updatedTarget);
   }
 
   // Update current stored user if this is the active session
   const storedUser = getLocalStoredUser();
   if (storedUser && (storedUser.id === userId || storedUser.email?.toLowerCase() === updatedTarget?.email?.toLowerCase())) {
+    const { password: _p, rawPassword: _rp, tempPassword: _tp, ...restCur } = storedUser as any;
     const updatedCur = {
-      ...storedUser,
-      password: newPassword,
-      rawPassword: newPassword,
+      ...restCur,
       mustChangePassword: false,
       updatedAt: now,
     };
@@ -1653,16 +1671,16 @@ export async function updateUserPassword(userId: string, newPassword: string): P
       localUsers = deduplicateById([updatedCur, ...localUsers]);
       saveStorage(STORAGE_KEYS.USERS, localUsers);
       notify(listeners.users, localUsers);
-      persistToBackend('users', userId, updatedCur);
     }
   }
 
-  // Sync to server backend directly
+  // Sync hashed password update securely to server backend directly
   try {
     await fetch(`${API_BASE}/api/users/${encodeURIComponent(userId)}/update-password`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...getAuthHeaders(),
         'x-user-id': userId,
       },
       body: JSON.stringify({ password: newPassword, newPassword }),
@@ -1691,8 +1709,9 @@ export function subscribeUsers(callback: (users: User[]) => void): Unsubscribe {
 }
 
 export async function saveUserToFirestore(user: User): Promise<void> {
-  const cleaned = cleanObject(user);
-  localUsers = deduplicateById([cleaned, ...localUsers.filter((u) => u.id !== user.id)]);
+  const cleanedRaw = cleanObject(user) as any;
+  const { password: _p, rawPassword: _rp, tempPassword: _tp, ...cleaned } = cleanedRaw;
+  localUsers = deduplicateById([cleaned as User, ...localUsers.filter((u) => u.id !== user.id)]);
   saveStorage(STORAGE_KEYS.USERS, localUsers);
   notify(listeners.users, localUsers);
   try {
@@ -1833,11 +1852,11 @@ export function subscribeAssessments(callback: (assessments: Assessment[]) => vo
 export async function saveAssessmentToFirestore(asm: Assessment): Promise<void> {
   const normalized = normalizeAssessmentFields(asm);
   const cleaned = cleanObject(normalized);
+  await ensureAuthToken().catch(() => null);
+  await persistToBackend('assessments', asm.id, cleaned, true);
   localAssessments = deduplicateById([cleaned, ...localAssessments.filter((a) => a.id !== asm.id)]);
   saveStorage(STORAGE_KEYS.ASSESSMENTS, localAssessments);
   notify(listeners.assessments, localAssessments);
-
-  persistToBackend('assessments', asm.id, cleaned);
 }
 
 export async function deleteAssessmentFromFirestore(asmId: string): Promise<void> {

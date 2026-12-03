@@ -1,13 +1,19 @@
 import { QuestionService } from '../services/questionService.js';
+import { getEligibleQuestionsForAssessment, getStudentAllocatedQuestionIds } from '../services/allocationService.js';
 import { memoryStore } from '../services/supabaseService.js';
 import { sendSuccess, sendPaginated, sendError } from '../utils/response.js';
+
+function isPrivileged(role) {
+  const upper = String(role || 'STUDENT').toUpperCase();
+  return upper === 'ADMIN' || upper === 'FACULTY';
+}
 
 export class QuestionController {
   static async getQuestions(req, res, next) {
     try {
       const role = req.user?.role || 'STUDENT';
       const { page = 1, limit = 50, difficulty } = req.query;
-      const result = await QuestionService.listQuestions(role, { page, limit, difficulty });
+      const result = await QuestionService.listQuestions(role, { page, limit, difficulty, user: req.user });
       return sendPaginated(res, result.data, result.pagination, 'Questions retrieved successfully.');
     } catch (err) {
       return sendError(res, 'Unable to fetch data from the database.', 500, 'DATABASE_FETCH_FAILED', req.requestId);
@@ -23,14 +29,54 @@ export class QuestionController {
       }
 
       const role = req.user?.role || 'STUDENT';
-      const questionIds = Array.isArray(test.question_ids) ? test.question_ids : [];
-      const questions = [];
+      if (isPrivileged(role)) {
+        const eligible = getEligibleQuestionsForAssessment(test, memoryStore.questions);
+        const questions = [];
+        for (const eq of eligible) {
+          const q = await QuestionService.getQuestionById(eq.id, role);
+          if (q) questions.push(q);
+        }
+        return sendSuccess(res, questions);
+      }
 
-      for (const qId of questionIds) {
+      const studentId = req.user?.id;
+      const studentEmail = (req.user?.email || '').toLowerCase();
+      const matchingSession = [...memoryStore.sessions]
+        .filter((s) =>
+          String(s.test_id || s.assessmentId) === String(testId) &&
+          (
+            (studentId && (s.student_id === studentId || s.candidateId === studentId)) ||
+            (studentEmail && (s.student_email?.toLowerCase() === studentEmail || s.candidateEmail?.toLowerCase() === studentEmail))
+          )
+        )
+        .sort((a, b) => new Date(b.updated_at || b.started_at || 0).getTime() - new Date(a.updated_at || a.started_at || 0).getTime())[0];
+
+      const matchingAllocation = (memoryStore.allocations || []).find((a) =>
+        String(a.assessment_id) === String(testId) &&
+        ((studentId && String(a.student_id) === String(studentId)) ||
+         (studentEmail && a.student_email?.toLowerCase() === studentEmail))
+      );
+
+      const allocatedIds =
+        matchingSession?.allocated_question_ids ||
+        matchingSession?.questionOrder ||
+        matchingAllocation?.allocated_question_ids;
+
+      if (!Array.isArray(allocatedIds) || allocatedIds.length === 0) {
+        return sendError(
+          res,
+          'No allocated questions found for your assessment session. Start the assessment first.',
+          403,
+          'ALLOCATION_REQUIRED',
+          req.requestId
+        );
+      }
+
+      const questions = [];
+      for (const qId of allocatedIds) {
         const q = await QuestionService.getQuestionById(qId, role);
         if (q) questions.push(q);
       }
-
       return sendSuccess(res, questions);
     } catch (err) {
       next(err);
@@ -40,6 +86,18 @@ export class QuestionController {
   static async getQuestionById(req, res, next) {
     try {
       const role = req.user?.role || 'STUDENT';
+      if (!isPrivileged(role)) {
+        const allocatedIds = getStudentAllocatedQuestionIds(req.user?.id, req.user?.email);
+        if (!allocatedIds.has(String(req.params.id))) {
+          return sendError(
+            res,
+            'Access denied. You can only access questions allocated to your assessment.',
+            403,
+            'FORBIDDEN',
+            req.requestId
+          );
+        }
+      }
       const question = await QuestionService.getQuestionById(req.params.id, role);
       if (!question) {
         return sendError(res, 'Question not found.', 404, 'QUESTION_NOT_FOUND');
@@ -178,6 +236,18 @@ export class QuestionController {
   static async getTestcases(req, res, next) {
     try {
       const role = req.user?.role || 'STUDENT';
+      if (!isPrivileged(role)) {
+        const allocatedIds = getStudentAllocatedQuestionIds(req.user?.id, req.user?.email);
+        if (!allocatedIds.has(String(req.params.id))) {
+          return sendError(
+            res,
+            'Access denied. You can only view test cases for your allocated questions.',
+            403,
+            'FORBIDDEN',
+            req.requestId
+          );
+        }
+      }
       const testcases = await QuestionService.getTestcases(req.params.id, role);
       return sendSuccess(res, testcases);
     } catch (err) {

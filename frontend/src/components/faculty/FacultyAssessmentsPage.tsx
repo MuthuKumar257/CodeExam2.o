@@ -51,11 +51,13 @@ import {
 } from '../../types';
 import { ReassignAssessmentModal } from './ReassignAssessmentModal';
 import { QuestionDetailModal } from '../common/QuestionDetailModal';
+import { fetchAssessmentAllocationsApi } from '../../services/api';
 
 interface FacultyAssessmentsPageProps {
   assessments: Assessment[];
   sessions: CandidateSession[];
   submissions?: Submission[];
+  questions?: Question[];
   classes?: Classroom[];
   users?: User[];
   onCreateAssessmentTrigger: () => void;
@@ -71,6 +73,7 @@ export const FacultyAssessmentsPage: React.FC<FacultyAssessmentsPageProps> = ({
   assessments = [],
   sessions = [],
   submissions = [],
+  questions = [],
   classes = [],
   users = [],
   onCreateAssessmentTrigger,
@@ -91,6 +94,23 @@ export const FacultyAssessmentsPage: React.FC<FacultyAssessmentsPageProps> = ({
   const [deletingAsmId, setDeletingAsmId] = useState<string | null>(null);
   const [copiedPasscodeId, setCopiedPasscodeId] = useState<string | null>(null);
   const [activeDetailTab, setActiveDetailTab] = useState<'OVERVIEW' | 'QUESTIONS' | 'SECURITY' | 'PARTICIPANTS'>('OVERVIEW');
+  const [allocationsMap, setAllocationsMap] = useState<Record<string, any>>({});
+
+  React.useEffect(() => {
+    if (!selectedAsmForDetails?.id || activeDetailTab !== 'PARTICIPANTS') return;
+    fetchAssessmentAllocationsApi(selectedAsmForDetails.id)
+      .then((res) => {
+        if (res?.data?.allocations && Array.isArray(res.data.allocations)) {
+          const map: Record<string, any> = {};
+          res.data.allocations.forEach((row) => {
+            if (row.sessionId) map[row.sessionId] = row;
+            map[`${row.studentId}:${row.attemptNumber}`] = row;
+          });
+          setAllocationsMap(map);
+        }
+      })
+      .catch(() => {});
+  }, [selectedAsmForDetails?.id, activeDetailTab]);
 
   // Candidate users map
   const candidateUsers = useMemo(() => users.filter(isStudentUser), [users]);
@@ -1230,45 +1250,86 @@ export const FacultyAssessmentsPage: React.FC<FacultyAssessmentsPageProps> = ({
                       No candidate sessions have been initiated for this assessment yet.
                     </div>
                   ) : (
-                    <div className="bg-slate-950 border border-slate-800 rounded-xl overflow-hidden">
+                    <div className="bg-slate-950 border border-slate-800 rounded-xl overflow-x-auto">
                       <table className="w-full text-left text-xs">
                         <thead className="bg-slate-900 text-slate-400 font-semibold border-b border-slate-800">
                           <tr>
-                            <th className="p-3">Candidate</th>
+                            <th className="p-3">Student & Reg No.</th>
+                            <th className="p-3">Difficulty Mix</th>
+                            <th className="p-3">Allocated Questions</th>
+                            <th className="p-3">Allocation Status</th>
                             <th className="p-3">Score</th>
-                            <th className="p-3">Warnings</th>
                             <th className="p-3">Session State</th>
                             <th className="p-3 text-right">Action</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800/60 text-slate-300">
                           {getAssessmentSessions(selectedAsmForDetails.id).map((sess) => {
-                            const studentUser = candidateUsers.find((u) => u.id === sess.candidateId);
+                            const studentUser = candidateUsers.find((u) => u.id === sess.candidateId || u.id === (sess as any).studentId);
+                            const serverAlloc =
+                              allocationsMap[sess.id] ||
+                              allocationsMap[`${sess.candidateId}:${sess.attemptNumber || 1}`];
+                            const pool = [...questions, ...(selectedAsmForDetails.questions || []), ...(sess.allocatedQuestions || [])];
+                            const qMap = new Map(pool.map((q) => [q.id, q]));
+                            const allocIds =
+                              serverAlloc?.allocatedQuestionIds ||
+                              sess.allocatedQuestionIds ||
+                              sess.allocated_question_ids ||
+                              sess.questionOrder ||
+                              [];
+                            const allocList = serverAlloc?.allocatedQuestions || allocIds.map((qId: string) => {
+                              const foundQ = qMap.get(qId);
+                              const diff = String(foundQ?.difficulty || 'EASY').toUpperCase();
+                              return { id: qId, title: foundQ?.title || qId, difficulty: diff };
+                            });
+                            const easyC = serverAlloc?.easyCount ?? sess.allocatedEasyCount ?? allocList.filter((q: any) => q.difficulty === 'EASY').length;
+                            const medC = serverAlloc?.mediumCount ?? sess.allocatedMediumCount ?? allocList.filter((q: any) => q.difficulty === 'MEDIUM').length;
+                            const hardC = serverAlloc?.hardCount ?? sess.allocatedHardCount ?? allocList.filter((q: any) => q.difficulty === 'HARD').length;
+                            const allocSt = serverAlloc?.allocationStatus || sess.allocationStatus || (allocList.length > 0 ? 'ALLOCATED' : 'PENDING');
+
                             return (
                               <tr key={sess.id} className="hover:bg-slate-900/50">
-                                <td className="p-3">
+                                <td className="p-3 align-top">
                                   <div className="font-bold text-white">
-                                    {sess.candidateName || studentUser?.name || 'Unknown Candidate'}
+                                    {serverAlloc?.studentName || sess.candidateName || studentUser?.name || 'Unknown Candidate'}
                                   </div>
-                                  <div className="text-[11px] text-slate-500 font-mono">
-                                    {studentUser?.registerNumber || studentUser?.email || sess.candidateId}
+                                  <div className="text-[11px] text-slate-400 font-mono">
+                                    Reg: {serverAlloc?.registerNumber || sess.candidateRegisterNo || studentUser?.registerNumber || studentUser?.email || sess.candidateId}
                                   </div>
                                 </td>
-                                <td className="p-3 font-mono font-bold text-slate-200">
-                                  {sess.score !== undefined ? `${sess.score} pts` : '-'}
+                                <td className="p-3 align-top">
+                                  <div className="flex flex-wrap gap-1 font-mono text-[10px]">
+                                    <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">E:{easyC}</span>
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-400 border border-amber-500/20">M:{medC}</span>
+                                    <span className="px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-400 border border-rose-500/20">H:{hardC}</span>
+                                  </div>
                                 </td>
-                                <td className="p-3">
-                                  <span
-                                    className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold ${
-                                      sess.warningsCount >= 3
-                                        ? 'bg-rose-500/20 text-rose-400 border border-rose-500/30'
-                                        : 'bg-slate-800 text-slate-300'
-                                    }`}
-                                  >
-                                    {sess.warningsCount || 0}
+                                <td className="p-3 align-top max-w-xs">
+                                  {allocList.length === 0 ? (
+                                    <span className="text-slate-500 text-[11px]">-</span>
+                                  ) : (
+                                    <div className="flex flex-wrap gap-1">
+                                      {allocList.map((aq: any, idx: number) => (
+                                        <span key={`${sess.id}-${aq.id}-${idx}`} className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-200">
+                                          {aq.title} ({aq.difficulty})
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="p-3 align-top">
+                                  <span className={`px-2 py-0.5 rounded text-[10px] font-bold font-mono ${
+                                    allocSt === 'ALLOCATED'
+                                      ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                                      : 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
+                                  }`}>
+                                    {allocSt}
                                   </span>
                                 </td>
-                                <td className="p-3">
+                                <td className="p-3 align-top font-mono font-bold text-slate-200">
+                                  {sess.score !== undefined ? `${sess.score} pts` : '-'}
+                                </td>
+                                <td className="p-3 align-top">
                                   <span
                                     className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                                       sess.state === 'SUBMITTED'
@@ -1283,7 +1344,7 @@ export const FacultyAssessmentsPage: React.FC<FacultyAssessmentsPageProps> = ({
                                     {sess.state}
                                   </span>
                                 </td>
-                                <td className="p-3 text-right">
+                                <td className="p-3 align-top text-right">
                                   <button
                                     onClick={() => {
                                       setSelectedAsmForDetails(null);

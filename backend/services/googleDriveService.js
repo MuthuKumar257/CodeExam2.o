@@ -103,9 +103,121 @@ export function isDriveConfigured() {
   return getDriveConfig().configured;
 }
 
+const DRIVE_ROOT_FOLDER_NAME = 'CodeExam Recordings';
+const folderCache = new Map();
+
+function sanitizeDriveFolderSegment(segment, fallback = 'unknown') {
+  const cleaned = String(segment || '').trim().replace(/[/\\:*?"<>|]/g, '_');
+  return cleaned || fallback;
+}
+
+function escapeDriveQueryValue(val) {
+  return String(val || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
 export function setGoogleDriveClientForTesting(client) {
   cachedDrive = client;
   cachedConfigKey = client ? 'test-override' : null;
+  folderCache.clear();
+}
+
+async function findOrCreateDriveFolder(drive, folderName, parentId = null) {
+  if (!drive || typeof drive.files?.list !== 'function' || typeof drive.files?.create !== 'function') {
+    return parentId || null;
+  }
+
+  const safeName = sanitizeDriveFolderSegment(folderName);
+  const cacheKey = `${parentId || 'root'}::${safeName}`;
+  if (folderCache.has(cacheKey)) {
+    return folderCache.get(cacheKey);
+  }
+
+  const parentClause = parentId ? ` and '${escapeDriveQueryValue(parentId)}' in parents` : '';
+  const query = `mimeType = 'application/vnd.google-apps.folder' and trashed = false and name = '${escapeDriveQueryValue(safeName)}'${parentClause}`;
+
+  const listRes = await drive.files.list({
+    q: query,
+    fields: 'files(id, name)',
+    pageSize: 1,
+    supportsAllDrives: true,
+    includeItemsFromAllDrives: true,
+  });
+
+  const existingFolder = Array.isArray(listRes?.data?.files) ? listRes.data.files[0] : null;
+  if (existingFolder?.id) {
+    folderCache.set(cacheKey, existingFolder.id);
+    return existingFolder.id;
+  }
+
+  const requestBody = {
+    name: safeName,
+    mimeType: 'application/vnd.google-apps.folder',
+  };
+  if (parentId) {
+    requestBody.parents = [parentId];
+  }
+
+  const created = await drive.files.create({
+    requestBody,
+    fields: 'id, name',
+    supportsAllDrives: true,
+  });
+
+  const createdId = created?.data?.id || null;
+  if (createdId) {
+    folderCache.set(cacheKey, createdId);
+  }
+  return createdId;
+}
+
+/**
+ * Resolves/creates private hierarchical folder path:
+ *   CodeExam Recordings / <Assessment_ID> / <Student_ID>
+ */
+export async function ensureDriveFolderHierarchy({ drive, rootFolderId = null, assessmentId = 'unknown', studentId = 'unknown' }) {
+  if (!drive || typeof drive.files?.list !== 'function' || typeof drive.files?.create !== 'function') {
+    return {
+      folderId: rootFolderId || null,
+      rootRecordingsFolderId: rootFolderId || null,
+      assessmentFolderId: null,
+      studentFolderId: null,
+      folderPath: `${DRIVE_ROOT_FOLDER_NAME}/${sanitizeDriveFolderSegment(assessmentId)}/${sanitizeDriveFolderSegment(studentId)}`,
+    };
+  }
+
+  let baseFolderId = rootFolderId || null;
+  let shouldCreateCodeExamRoot = true;
+
+  if (rootFolderId && typeof drive.files?.get === 'function') {
+    try {
+      const rootMeta = await drive.files.get({
+        fileId: rootFolderId,
+        fields: 'id, name',
+        supportsAllDrives: true,
+      });
+      if (rootMeta?.data?.name === DRIVE_ROOT_FOLDER_NAME) {
+        shouldCreateCodeExamRoot = false;
+      }
+    } catch {}
+  }
+
+  const codeExamRootId = shouldCreateCodeExamRoot
+    ? await findOrCreateDriveFolder(drive, DRIVE_ROOT_FOLDER_NAME, baseFolderId)
+    : baseFolderId;
+
+  const assessmentSegment = sanitizeDriveFolderSegment(assessmentId, 'unknown-assessment');
+  const studentSegment = sanitizeDriveFolderSegment(studentId, 'unknown-student');
+
+  const assessmentFolderId = await findOrCreateDriveFolder(drive, assessmentSegment, codeExamRootId);
+  const studentFolderId = await findOrCreateDriveFolder(drive, studentSegment, assessmentFolderId);
+
+  return {
+    folderId: studentFolderId || assessmentFolderId || codeExamRootId || baseFolderId,
+    rootRecordingsFolderId: codeExamRootId,
+    assessmentFolderId,
+    studentFolderId,
+    folderPath: `${DRIVE_ROOT_FOLDER_NAME}/${assessmentSegment}/${studentSegment}`,
+  };
 }
 
 /**
@@ -223,28 +335,49 @@ export async function uploadVideoToDrive({
   }
 
   const resolvedFileName = fileName || `ASSESSMENT_${assessmentId}_STUDENT_${candidateId}_${Date.now()}.webm`;
-  const folderId = config.folderId;
+  const stat = fs.statSync(filePath);
+  let folderId = config.folderId;
+  let folderPath = `${DRIVE_ROOT_FOLDER_NAME}/${sanitizeDriveFolderSegment(assessmentId)}/${sanitizeDriveFolderSegment(candidateId)}`;
+
+  try {
+    const hierarchy = await ensureDriveFolderHierarchy({
+      drive,
+      rootFolderId: config.folderId,
+      assessmentId,
+      studentId: candidateId,
+    });
+    if (hierarchy?.folderId) {
+      folderId = hierarchy.folderId;
+    }
+    if (hierarchy?.folderPath) {
+      folderPath = hierarchy.folderPath;
+    }
+  } catch (folderErr) {
+    logger.warn(`[GoogleDrive] Folder hierarchy setup notice (${folderPath}): ${folderErr.message}`);
+  }
 
   let lastError = null;
   for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
     try {
       logger.info(
-        `[GoogleDrive] Starting upload for recording ${recordingId} (${resolvedFileName}) to Drive folder ${folderId || 'root'} (Attempt ${attempt}/${maxRetries + 1})...`
+        `[GoogleDrive] Starting private resumable upload for recording ${recordingId} (${resolvedFileName}) -> ${folderPath} (${folderId || 'root'}) (Attempt ${attempt}/${maxRetries + 1})...`
       );
 
-      // Create readable stream for large file upload
+      // Create readable stream for large file resumable upload
       const fileStream = fs.createReadStream(filePath);
 
       const requestBody = {
         name: resolvedFileName,
         mimeType,
-        description: `CodeExam Proctoring Recording: Assessment ${assessmentId}, Student ${candidateId}`,
+        description: `CodeExam Private Proctoring Recording: Assessment ${assessmentId}, Student ${candidateId}`,
         properties: {
           recordingId: String(recordingId || ''),
           assessmentId: String(assessmentId || ''),
           candidateId: String(candidateId || ''),
           durationSeconds: String(duration || 0),
           uploadedAt: new Date().toISOString(),
+          folderPath,
+          visibility: 'PRIVATE',
           system: 'CodeExam',
         },
       };
@@ -253,26 +386,35 @@ export async function uploadVideoToDrive({
         requestBody.parents = [folderId];
       }
 
-      const uploadResponse = await drive.files.create({
-        requestBody,
-        media: {
-          mimeType,
-          body: fileStream,
+      const uploadResponse = await drive.files.create(
+        {
+          requestBody,
+          media: {
+            mimeType,
+            body: fileStream,
+          },
+          fields: 'id, name, mimeType, webViewLink, size, parents',
+          supportsAllDrives: true,
         },
-        fields: 'id, name, mimeType, webViewLink, webContentLink, size, parents',
-        supportsAllDrives: true,
-      });
+        {
+          onUploadProgress: (evt) => {
+            if (evt?.bytesRead) {
+              logger.debug?.(`[GoogleDrive] Upload progress ${recordingId}: ${evt.bytesRead}/${stat.size}`);
+            }
+          },
+        }
+      );
 
       const fileData = uploadResponse.data;
       if (!fileData || !fileData.id) {
         throw new Error('Google Drive API returned empty response without file ID.');
       }
 
-      // Verification Step: Confirm file is retrievable and accessible
-      logger.info(`[GoogleDrive] Upload complete. Verifying access for file ID: ${fileData.id}...`);
+      // Verification Step: Confirm private file exists on Google Drive with expected metadata
+      logger.info(`[GoogleDrive] Upload complete. Verifying private file ID: ${fileData.id}...`);
       const verifyResponse = await drive.files.get({
         fileId: fileData.id,
-        fields: 'id, name, size, webViewLink, webContentLink',
+        fields: 'id, name, size, mimeType, parents, webViewLink',
         supportsAllDrives: true,
       });
 
@@ -281,31 +423,26 @@ export async function uploadVideoToDrive({
         throw new Error(`Google Drive verification failed for file ${fileData.id}`);
       }
 
-      // Optional: Set reader permission if GOOGLE_DRIVE_MAKE_PUBLIC is requested
-      if (process.env.GOOGLE_DRIVE_MAKE_PUBLIC === 'true') {
-        try {
-          await drive.permissions.create({
-            fileId: fileData.id,
-            requestBody: { role: 'reader', type: 'anyone' },
-            supportsAllDrives: true,
-          });
-        } catch (permErr) {
-          logger.warn('[GoogleDrive] Note on permissions:', permErr.message);
-        }
+      const verifiedSize = Number(verifiedData.size || fileData.size || stat.size || 0);
+      if (stat.size > 0 && verifiedSize <= 0) {
+        throw new Error(`Google Drive verified file ${fileData.id} has empty byte length.`);
       }
 
       logger.info(
-        `[GoogleDrive] Successfully verified recording ${recordingId} on Google Drive. File ID: ${fileData.id}, View URL: ${verifiedData.webViewLink}`
+        `[GoogleDrive] Successfully verified private recording ${recordingId} in ${folderPath}. File ID: ${fileData.id}`
       );
 
       return {
         success: true,
         driveFileId: fileData.id,
-        driveFolderId: folderId,
+        driveFolderId: folderId || null,
+        driveFolderPath: folderPath,
         driveViewUrl: verifiedData.webViewLink || `https://drive.google.com/file/d/${fileData.id}/view`,
-        driveDownloadUrl: verifiedData.webContentLink || null,
-        sizeBytes: Number(verifiedData.size || fileData.size || 0),
+        driveDownloadUrl: null,
+        sizeBytes: verifiedSize,
+        bytesUploaded: verifiedSize,
         verified: true,
+        isPrivate: true,
         localPreserved: true,
       };
     } catch (err) {
@@ -328,6 +465,55 @@ export async function uploadVideoToDrive({
     localPreserved: true,
     verified: false,
   };
+}
+
+/**
+ * Streams a private recording directly from Google Drive API (server-side proxy only).
+ * Returns null if Drive is unconfigured or the Drive file no longer exists.
+ */
+export async function getDriveFileStream({ driveFileId, range } = {}) {
+  if (!driveFileId) return null;
+  const drive = getGoogleDriveClient();
+  if (!drive) return null;
+
+  try {
+    const metaRes = await drive.files.get({
+      fileId: driveFileId,
+      fields: 'id, name, size, mimeType, trashed',
+      supportsAllDrives: true,
+    });
+    const meta = metaRes?.data;
+    if (!meta?.id || meta.trashed) {
+      return null;
+    }
+
+    const totalSize = Number(meta.size || 0);
+    const headers = range ? { Range: range } : undefined;
+    const mediaRes = await drive.files.get(
+      {
+        fileId: driveFileId,
+        alt: 'media',
+        supportsAllDrives: true,
+      },
+      {
+        responseType: 'stream',
+        ...(headers ? { headers } : {}),
+      }
+    );
+
+    return {
+      stream: mediaRes.data,
+      size: totalSize,
+      mimeType: meta.mimeType || 'video/webm',
+      fileName: meta.name || `${driveFileId}.webm`,
+      contentRange: mediaRes.headers?.['content-range'] || null,
+      contentLength: Number(mediaRes.headers?.['content-length'] || totalSize || 0),
+      isPartial: Boolean(mediaRes.status === 206 || mediaRes.headers?.['content-range']),
+    };
+  } catch (err) {
+    logger.warn(`[GoogleDrive] Private stream fetch failed for ${driveFileId}: ${err.message}`);
+    return null;
+  }
 }
 
 /**

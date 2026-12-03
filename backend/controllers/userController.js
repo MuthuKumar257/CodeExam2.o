@@ -293,16 +293,21 @@ export class UserController {
       const newPassword = req.body.password || req.body.newPassword || defaultPass;
       const hashedPassword = await bcrypt.hash(newPassword, 10);
 
+      delete memoryStore.users[index].rawPassword;
+      delete memoryStore.users[index].tempPassword;
       memoryStore.users[index].password = hashedPassword;
       memoryStore.users[index].updated_at = new Date().toISOString();
 
       if (isSupabaseConfigured && supabase) {
         try {
+          if (user.auth_user_id && supabase.auth?.admin?.updateUserById) {
+            await supabase.auth.admin.updateUserById(user.auth_user_id, { password: newPassword });
+          }
           await supabase.from('users').update({ password: hashedPassword, updated_at: new Date().toISOString() }).eq('id', userId);
         } catch {}
       }
 
-      return sendSuccess(res, { id: userId, newPassword }, 'Password reset successfully.');
+      return sendSuccess(res, { id: userId, reset: true }, 'Password reset successfully.');
     } catch (err) {
       next(err);
     }
@@ -325,11 +330,17 @@ export class UserController {
       }
 
       const hashedPassword = await bcrypt.hash(newPassword, 10);
+      delete memoryStore.users[index].rawPassword;
+      delete memoryStore.users[index].tempPassword;
       memoryStore.users[index].password = hashedPassword;
       memoryStore.users[index].updated_at = new Date().toISOString();
 
       if (isSupabaseConfigured && supabase) {
         try {
+          const authUid = memoryStore.users[index].auth_user_id;
+          if (authUid && supabase.auth?.admin?.updateUserById) {
+            await supabase.auth.admin.updateUserById(authUid, { password: newPassword });
+          }
           await supabase.from('users').update({ password: hashedPassword, updated_at: new Date().toISOString() }).eq('id', userId);
         } catch {}
       }

@@ -5,6 +5,11 @@ import { executeCodeBatchInSandbox } from '../services/codeRunnerService.js';
 import { getLanguageConfig } from '../services/codeRunnerService.js';
 import { SessionService } from '../services/sessionService.js';
 import { evaluateOutput, isHiddenTestCase } from '../services/scoringService.js';
+import {
+  isAssessmentResultsPublished,
+  redactUnpublishedSessionForStudent,
+  redactUnpublishedSubmissionForStudent,
+} from '../services/resultPrivacyService.js';
 import { memoryStore } from '../services/supabaseService.js';
 import { randomUUID } from 'crypto';
 import { isStudentUser } from '../middleware/authMiddleware.js';
@@ -13,6 +18,41 @@ import { sendSuccess, sendPaginated, sendError } from '../utils/response.js';
 function isPrivilegedViewer(user) {
   const role = String(user?.role || '').toUpperCase();
   return role === 'ADMIN' || role === 'FACULTY';
+}
+
+function hasPublishedAssessmentForQuestion(user, questionId) {
+  const userIds = new Set(
+    [user?.id, user?.supabase_uid, user?.auth_user_id].filter(Boolean).map(String)
+  );
+  const userEmail = String(user?.email || '').trim().toLowerCase();
+  return (memoryStore.sessions || []).some((session) => {
+    const ownerIds = [session.student_id, session.candidateId, session.studentId]
+      .filter(Boolean)
+      .map(String);
+    const ownerEmails = [session.student_email, session.candidateEmail]
+      .filter(Boolean)
+      .map((email) => String(email).trim().toLowerCase());
+    const ownsSession =
+      ownerIds.some((ownerId) => userIds.has(ownerId) || (userEmail && ownerId.toLowerCase() === userEmail)) ||
+      (userEmail && ownerEmails.includes(userEmail));
+    if (!ownsSession) return false;
+
+    const assessmentId = session.test_id || session.assessmentId || session.assessment_id;
+    const assessment = memoryStore.tests.find((item) => String(item.id) === String(assessmentId));
+    if (!assessment || !isAssessmentResultsPublished(assessment)) return false;
+
+    const storedAllocation = session.allocated_question_ids || session.questionOrder;
+    const assessmentQuestionIds =
+      assessment.question_ids ||
+      assessment.questionIds ||
+      (Array.isArray(assessment.questions)
+        ? assessment.questions.map((question) => (typeof question === 'string' ? question : question?.id))
+        : []);
+    const questionIds = Array.isArray(storedAllocation) && storedAllocation.length > 0
+      ? storedAllocation
+      : assessmentQuestionIds;
+    return Array.isArray(questionIds) && questionIds.map(String).includes(String(questionId));
+  });
 }
 
 function sanitizeTestCaseResultForViewer(result, privileged) {
@@ -66,6 +106,9 @@ export class SubmissionController {
       const targetTest = test_id || testId;
       const requestedStudent = student_id || studentId;
       const isStudent = isStudentUser(req.user);
+      if (!isStudent && !isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
+      }
 
       let targetStudent = requestedStudent;
       if (isStudent) {
@@ -85,7 +128,10 @@ export class SubmissionController {
       const total = list.length;
       const paginated = list
         .slice((p - 1) * l, (p - 1) * l + l)
-        .map((sub) => sanitizeSubmissionForViewer(sub, req.user));
+        .map((sub) => {
+          const sanitized = sanitizeSubmissionForViewer(sub, req.user);
+          return isStudent ? redactUnpublishedSubmissionForStudent(sanitized) : sanitized;
+        });
       return sendPaginated(res, paginated, { page: p, limit: l, total, hasMore: p * l < total }, 'Submissions retrieved.');
     } catch (err) {
       return sendError(res, 'Unable to fetch data from the database.', 500, 'DATABASE_FETCH_FAILED', req.requestId);
@@ -103,6 +149,10 @@ export class SubmissionController {
       const targetQuestionId = questionId || question_id;
       let resolvedCases = Array.isArray(testCases) ? testCases : null;
       let effectiveComparisonMode = comparisonMode;
+      const maskUnpublishedAssessmentResults =
+        isStudentUser(req.user) &&
+        targetQuestionId &&
+        !hasPublishedAssessmentForQuestion(req.user, targetQuestionId);
 
       if (targetQuestionId) {
         const dbCases = await QuestionService.getAllTestcasesForEvaluation(targetQuestionId);
@@ -136,21 +186,29 @@ export class SubmissionController {
             executionTime: result.executionTime,
           };
         });
-        const passed = results.filter((result) => result.passed).length;
+        const visibleResults = maskUnpublishedAssessmentResults
+          ? results.filter((result) => result.isPublic)
+          : results;
+        const passed = visibleResults.filter((result) => result.passed).length;
         const isToolchainUnavailable = batch.results.some((result) => result.status === 'compiler_unavailable');
         const hasCompilationError = batch.results.some((result) => result.status === 'compilation_error');
-        const hasTimeLimitExceeded = batch.results.some((result) => result.status === 'time_limit_exceeded');
-        const hasRuntimeError = batch.results.some((result) =>
+        const visibleExecutionResults = maskUnpublishedAssessmentResults
+          ? visibleResults.map((result) =>
+              batch.results[results.indexOf(result)] || {}
+            )
+          : batch.results;
+        const hasTimeLimitExceeded = visibleExecutionResults.some((result) => result.status === 'time_limit_exceeded');
+        const hasRuntimeError = visibleExecutionResults.some((result) =>
           result.status === 'runtime_error' || result.status === 'output_limit_exceeded'
         );
-        const firstRuntimeError = batch.results.find((result) =>
+        const firstRuntimeError = visibleExecutionResults.find((result) =>
           result.status === 'runtime_error' || result.status === 'output_limit_exceeded'
         )?.stderr;
         const firstCompilationError = batch.results.find((result) =>
           result.status === 'compilation_error'
         )?.stderr;
         const passedCount = (hasCompilationError || isToolchainUnavailable) ? 0 : passed;
-        const totalCount = results.length;
+        const totalCount = visibleResults.length;
         const statusLabel = isToolchainUnavailable
           ? 'Compiler Unavailable'
           : hasCompilationError
@@ -159,7 +217,9 @@ export class SubmissionController {
               ? 'Time Limit Exceeded'
               : hasRuntimeError
                 ? 'Runtime Error'
-                : (passedCount === totalCount && totalCount > 0 ? 'Accepted' : 'Wrong Answer');
+                : maskUnpublishedAssessmentResults && totalCount === 0
+                  ? 'Executed'
+                  : (passedCount === totalCount && totalCount > 0 ? 'Accepted' : 'Wrong Answer');
         return sendSuccess(res, {
           status: statusLabel,
           compilationStatus: isToolchainUnavailable
@@ -182,7 +242,7 @@ export class SubmissionController {
           language: batch.language,
           testCasesPassed: passedCount,
           totalTestCases: totalCount,
-          testCaseResults: results,
+          testCaseResults: visibleResults,
           executionTimeMs: batch.metrics.executionTime,
           metrics: batch.metrics,
           toolchainError: batch.toolchainError || undefined,
@@ -234,6 +294,9 @@ export class SubmissionController {
       const targetSessionId = session_id || sessionId;
       const requestedStudentId = student_id || studentId;
       const isStudent = isStudentUser(req.user);
+      if (!isStudent && !isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
+      }
 
       let targetStudentId = requestedStudentId || req.user?.id;
       let studentName = req.user?.name || req.body.student_name || 'Student';
@@ -265,6 +328,12 @@ export class SubmissionController {
           }
           if (sessTestId && sessTestId !== targetTestId) {
             return sendError(res, 'Assessment attempt does not match this assessment.', 409, 'INVALID_ATTEMPT');
+          }
+          if (isStudent) {
+            const allocatedList = session.allocated_question_ids || session.questionOrder;
+            if (Array.isArray(allocatedList) && allocatedList.length > 0 && !allocatedList.map(String).includes(String(targetQuestionId))) {
+              return sendError(res, 'Access denied. This question was not allocated to your session.', 403, 'FORBIDDEN', req.requestId);
+            }
           }
           const sessionEndTime = session.end_time || session.endTime;
           if (sessionEndTime && Date.now() >= new Date(sessionEndTime).getTime()) {
@@ -305,6 +374,9 @@ export class SubmissionController {
       const updatedSession = targetSessionId
         ? memoryStore.sessions.find((s) => s.id === targetSessionId) || null
         : null;
+      const resultsPublished = isAssessmentResultsPublished(
+        memoryStore.tests.find((test) => String(test.id) === String(targetTestId))
+      );
 
       try {
         const { broadcastDatabaseUpdate } = await import('../websocket/testSocket.js');
@@ -353,10 +425,27 @@ export class SubmissionController {
           return base;
         }),
       };
+      if (isStudent && !resultsPublished) {
+        return sendSuccess(res, {
+          submissionId: submission.submission_id,
+          status: 'Submitted',
+          resultStatus: 'PENDING_PUBLICATION',
+          resultsPublished: false,
+          submission: redactUnpublishedSubmissionForStudent(sanitizedSubmission),
+          session: updatedSession ? redactUnpublishedSessionForStudent(updatedSession) : null,
+          execResult: {
+            status: 'Submitted',
+            resultsPublished: false,
+            message: 'Results will be available after publication.',
+          },
+        }, 'Submission recorded. Results are pending publication.', 201);
+      }
+
       return sendSuccess(res, {
         submissionId: submission.submission_id,
         status: statusLabel,
         resultStatus: submission.resultStatus,
+        resultsPublished,
         passedTestCases: submission.passed_count,
         totalTestCases: submission.total_testcases,
         hiddenTestCasesPassed: submission.hidden_passed_count,
@@ -383,6 +472,9 @@ export class SubmissionController {
         return sendError(res, 'Submission not found.', 404, 'NOT_FOUND');
       }
       const isStudent = isStudentUser(req.user);
+      if (!isStudent && !isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
+      }
       if (isStudent) {
         const ownerId = sub.student_id || sub.candidateId;
         const ownerEmail = sub.student_email || sub.candidateEmail;
@@ -390,7 +482,8 @@ export class SubmissionController {
           return sendError(res, 'Access denied. You can only view your own submission.', 403, 'FORBIDDEN', req.requestId);
         }
       }
-      return sendSuccess(res, sanitizeSubmissionForViewer(sub, req.user));
+      const sanitized = sanitizeSubmissionForViewer(sub, req.user);
+      return sendSuccess(res, isStudent ? redactUnpublishedSubmissionForStudent(sanitized) : sanitized);
     } catch (err) {
       next(err);
     }
@@ -400,10 +493,19 @@ export class SubmissionController {
     try {
       let list = await SubmissionService.getTestSubmissions(req.params.testId);
       const isStudent = isStudentUser(req.user);
+      if (!isStudent && !isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
+      }
       if (isStudent) {
         list = list.filter((s) => s.student_id === req.user.id || s.candidateId === req.user.id);
       }
-      return sendSuccess(res, list.map((sub) => sanitizeSubmissionForViewer(sub, req.user)));
+      return sendSuccess(
+        res,
+        list.map((sub) => {
+          const sanitized = sanitizeSubmissionForViewer(sub, req.user);
+          return isStudent ? redactUnpublishedSubmissionForStudent(sanitized) : sanitized;
+        })
+      );
     } catch (err) {
       next(err);
     }
@@ -412,11 +514,20 @@ export class SubmissionController {
   static async getStudentSubmissions(req, res, next) {
     try {
       const isStudent = isStudentUser(req.user);
+      if (!isStudent && !isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
+      }
       if (isStudent && req.params.studentId !== req.user.id && req.params.studentId !== req.user.email) {
         return sendError(res, 'Access denied. You can only view your own submissions.', 403, 'FORBIDDEN', req.requestId);
       }
       const list = await SubmissionService.getStudentSubmissions(req.params.studentId, req.query.testId);
-      return sendSuccess(res, list.map((sub) => sanitizeSubmissionForViewer(sub, req.user)));
+      return sendSuccess(
+        res,
+        list.map((sub) => {
+          const sanitized = sanitizeSubmissionForViewer(sub, req.user);
+          return isStudent ? redactUnpublishedSubmissionForStudent(sanitized) : sanitized;
+        })
+      );
     } catch (err) {
       next(err);
     }

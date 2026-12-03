@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Lock,
   CheckCircle2,
@@ -17,9 +17,16 @@ import {
   AlertCircle,
   Bug,
   RotateCcw,
+  BarChart3,
 } from 'lucide-react';
 import { Assessment, CandidateSession, Submission } from '../../types';
-import { getLatestCandidateSubmissions, calculateQuestionScore } from '../../utils/submissionUtils';
+import { getLatestCandidateSubmissions } from '../../utils/submissionUtils';
+import {
+  AssessmentAggregateStatistics,
+  StudentAssessmentResult,
+  fetchMyAssessmentResultApi,
+  fetchAssessmentStatisticsApi,
+} from '../../services/api';
 
 interface AssessmentCompletedLockViewProps {
   assessment: Assessment;
@@ -27,6 +34,8 @@ interface AssessmentCompletedLockViewProps {
   submissions: Submission[];
   onReturnToDashboard: () => void;
   onStartRestartedAssessment?: (assessmentId: string) => void;
+  disableAutoFetch?: boolean;
+  initialStatistics?: AssessmentAggregateStatistics | null;
 }
 
 export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewProps> = ({
@@ -35,6 +44,8 @@ export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewPr
   submissions,
   onReturnToDashboard,
   onStartRestartedAssessment,
+  disableAutoFetch = false,
+  initialStatistics = null,
 }) => {
   const safeAssessment = assessment || {
     id: 'default-asm',
@@ -48,11 +59,6 @@ export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewPr
     questions[0]?.id || null
   );
   const [copiedCodeId, setCopiedCodeId] = useState<string | null>(null);
-
-  // Compute overall score
-  const totalPointsPossible = safeAssessment.isEqualMarks && safeAssessment.marksPerQuestion
-    ? ((safeAssessment.questionsPerCandidate || questions.length || 1) * Number(safeAssessment.marksPerQuestion))
-    : (session.totalPoints || questions.reduce((acc, q) => acc + (q.points || 0), 0) || 100);
 
   // Strictly isolate candidate submissions to this specific assessment attempt session and take latest attempt per question
   const latestCandidateSubs = getLatestCandidateSubmissions(
@@ -97,53 +103,76 @@ export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewPr
       return [...sampleCases, ...hiddenCases];
     })(q);
 
-    const qsFallback = session.questionStatuses?.[q.id];
     const qMax = safeAssessment.isEqualMarks && safeAssessment.marksPerQuestion
       ? Number(safeAssessment.marksPerQuestion)
       : (q.points || 10);
-
-    const testCasesPassed = latestSub
-      ? (latestSub.testCasesPassed ?? (latestSub.testCaseResults ? latestSub.testCaseResults.filter((tc: any) => tc.passed).length : 0))
-      : (qsFallback?.testCasesPassed ?? 0);
-    const totalTestCases = latestSub
-      ? (latestSub.totalTestCases || (latestSub.testCaseResults ? latestSub.testCaseResults.length : 0) || resolvedTC.length || 1)
-      : (qsFallback?.totalTestCases || resolvedTC.length || 1);
-
-    const isAccepted = testCasesPassed === totalTestCases && totalTestCases > 0;
-    const scoreEarned = latestSub && latestSub.score !== undefined && latestSub.score !== null
-      ? Number(latestSub.score)
-      : (qsFallback && qsFallback.score !== undefined && qsFallback.score !== null
-        ? Number(qsFallback.score)
-        : calculateQuestionScore({ passedTestCases: testCasesPassed, totalTestCases, maxMarks: qMax }));
 
     return {
       question: q,
       resolvedTestCases: resolvedTC,
       latestSub,
-      isAccepted,
-      scoreEarned,
-      testCasesPassed,
-      totalTestCases,
       qMax,
     };
   });
 
-  // Sum of all marks from code submitted across all questions
-  const sumFromQuestionResults = questionResults.reduce(
-    (acc, r) => acc + (r.scoreEarned !== undefined && r.scoreEarned !== null ? Number(r.scoreEarned) : 0),
-    0
+  const canShowResults = Boolean(
+    safeAssessment.resultsPublished ??
+    safeAssessment.results_published ??
+    safeAssessment.showResultsToStudents ??
+    safeAssessment.securitySettings?.showResultsToStudents ??
+    false
   );
 
-  const totalScoreEarned = sumFromQuestionResults > 0
-    ? sumFromQuestionResults
-    : (session.score !== undefined && session.score !== null ? Number(session.score) : 0);
+  const [serverResult, setServerResult] = useState<StudentAssessmentResult | null>(null);
+  const [aggregateStats, setAggregateStats] = useState<AssessmentAggregateStatistics | null>(initialStatistics);
+  const [resultLoadError, setResultLoadError] = useState<string | null>(null);
 
-  const percentage = totalPointsPossible > 0
-    ? Math.round((totalScoreEarned / totalPointsPossible) * 100)
-    : 0;
+  useEffect(() => {
+    setServerResult(null);
+    setAggregateStats(initialStatistics);
+    setResultLoadError(null);
+    if (disableAutoFetch || !canShowResults || !safeAssessment.id || safeAssessment.id === 'default-asm') {
+      return;
+    }
+    let cancelled = false;
+    fetchMyAssessmentResultApi(safeAssessment.id)
+      .then((res) => {
+        if (!cancelled && res?.data) {
+          setServerResult(res.data);
+          if (res.data.statistics) {
+            setAggregateStats(res.data.statistics);
+          }
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) {
+          setResultLoadError(error instanceof Error ? error.message : 'Unable to load your published result.');
+        }
+      });
+    fetchAssessmentStatisticsApi(safeAssessment.id)
+      .then((res) => {
+        if (!cancelled && res?.data) {
+          setAggregateStats(res.data);
+        }
+      })
+      .catch((error) => {
+        if (!cancelled) console.warn('Unable to load published assessment statistics:', error);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [canShowResults, disableAutoFetch, initialStatistics, safeAssessment.id]);
 
-  const isPassed = percentage >= (safeAssessment.passingScore || 60);
-  const canShowResults = safeAssessment.showResultsToStudents ?? safeAssessment.securitySettings?.showResultsToStudents ?? true;
+  const canRevealResults = Boolean(
+    canShowResults && serverResult?.resultsPublished && serverResult.eligible
+  );
+  const effectiveScoreEarned = serverResult?.marksObtained ?? 0;
+  const effectiveMaxMarks = serverResult?.maxMarks ?? 0;
+  const effectivePercentage =
+    effectiveMaxMarks > 0
+      ? (serverResult?.percentage ?? 0)
+      : 0;
+  const effectiveIsPassed = effectivePercentage >= (safeAssessment.passingScore || 60);
 
   const handleCopyCode = (code: string, id: string) => {
     navigator.clipboard.writeText(code);
@@ -339,135 +368,177 @@ export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewPr
         return null;
       })()}
 
-      {/* SCORE CARDS & INTEGRITY METRICS */}
+      {/* SCORE CARDS, AGGREGATE STATISTICS & INTEGRITY METRICS */}
       {canShowResults ? (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {/* OVERALL SCORE CARD */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3 shadow-lg relative overflow-hidden">
-            <div className="flex items-center justify-between text-xs font-bold text-slate-400">
-              <span className="flex items-center gap-1.5">
-                <Award className="w-4 h-4 text-amber-400" /> Evaluation Score
-              </span>
-              <span
-                className={`px-2.5 py-0.5 rounded text-[11px] font-bold border ${
-                  isPassed
-                    ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
-                    : 'bg-rose-500/20 text-rose-400 border-rose-500/30'
-                }`}
-              >
-                {isPassed ? 'PASSED' : 'NEEDS IMPROVEMENT'}
-              </span>
-            </div>
-
-            <div className="flex items-baseline space-x-2">
-              <span className="text-4xl font-black text-white tracking-tight">{totalScoreEarned}</span>
-              <span className="text-sm font-semibold text-slate-400">/ {totalPointsPossible} Pts</span>
-              <span className="ml-auto text-lg font-bold font-mono text-indigo-400">({percentage}%)</span>
-            </div>
-
-            <div className="w-full bg-slate-950 rounded-full h-2.5 overflow-hidden border border-slate-800">
-              <div
-                className={`h-full rounded-full transition-all duration-1000 ${
-                  percentage === 100
-                    ? 'bg-gradient-to-r from-emerald-500 to-indigo-500'
-                    : isPassed
-                    ? 'bg-emerald-500'
-                    : 'bg-amber-500'
-                }`}
-                style={{ width: `${Math.min(100, percentage)}%` }}
-              />
-            </div>
-
-            <p className="text-[11px] text-slate-400">
-              Passing criteria: <strong className="text-slate-200">{safeAssessment.passingScore || 60}%</strong>
-            </p>
-          </div>
-
-          {/* QUESTIONS SOLVED CARD */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3 shadow-lg">
-            <div className="flex items-center justify-between text-xs font-bold text-slate-400">
-              <span className="flex items-center gap-1.5">
-                <FileCode2 className="w-4 h-4 text-indigo-400" /> Questions Pass Rate
-              </span>
-              <span className="text-slate-400 font-mono text-[11px]">
-                {questionResults.filter((r) => r.isAccepted).length} / {questions?.length || 0} Accepted
-              </span>
-            </div>
-
-            <div className="space-y-1.5 pt-1">
-              {questionResults.map(({ question, isAccepted, scoreEarned }, idx) => (
-                <div
-                  key={question?.id || idx}
-                  className="flex items-center justify-between text-xs py-1 border-b border-slate-800/60 last:border-none"
+        <div className="space-y-4">
+          {canRevealResults ? (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {/* OVERALL SCORE CARD */}
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3 shadow-lg relative overflow-hidden">
+              <div className="flex items-center justify-between text-xs font-bold text-slate-400">
+                <span className="flex items-center gap-1.5">
+                  <Award className="w-4 h-4 text-amber-400" /> Evaluation Score
+                </span>
+                <span
+                  className={`px-2.5 py-0.5 rounded text-[11px] font-bold border ${
+                    effectiveIsPassed
+                      ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
+                      : 'bg-rose-500/20 text-rose-400 border-rose-500/30'
+                  }`}
                 >
-                  <span className="text-slate-300 truncate max-w-[180px] font-medium">
-                    Q{idx + 1}. {question?.title || 'Question'}
-                  </span>
-                  <span className="flex items-center space-x-1.5">
-                    <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded ${
-                        isAccepted
-                          ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                          : scoreEarned > 0
-                          ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
-                          : 'bg-slate-800 text-slate-400'
-                      }`}
-                    >
-                      {scoreEarned} / {question?.points || 0} Pts
+                  {effectiveIsPassed ? 'PASSED' : 'NEEDS IMPROVEMENT'}
+                </span>
+              </div>
+
+              <div className="flex items-baseline space-x-2">
+                <span className="text-4xl font-black text-white tracking-tight">{effectiveScoreEarned}</span>
+                <span className="text-sm font-semibold text-slate-400">/ {effectiveMaxMarks} Pts</span>
+                <span className="ml-auto text-lg font-bold font-mono text-indigo-400">({effectivePercentage}%)</span>
+              </div>
+
+              <div className="w-full bg-slate-950 rounded-full h-2.5 overflow-hidden border border-slate-800">
+                <div
+                  className={`h-full rounded-full transition-all duration-1000 ${
+                    effectivePercentage === 100
+                      ? 'bg-gradient-to-r from-emerald-500 to-indigo-500'
+                      : effectiveIsPassed
+                      ? 'bg-emerald-500'
+                      : 'bg-amber-500'
+                  }`}
+                  style={{ width: `${Math.min(100, effectivePercentage)}%` }}
+                />
+              </div>
+
+              <p className="text-[11px] text-slate-400">
+                Passing criteria: <strong className="text-slate-200">{safeAssessment.passingScore || 60}%</strong>
+              </p>
+            </div>
+
+            {/* QUESTIONS SOLVED CARD */}
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3 shadow-lg">
+              <div className="flex items-center justify-between text-xs font-bold text-slate-400">
+                <span className="flex items-center gap-1.5">
+                  <FileCode2 className="w-4 h-4 text-indigo-400" /> Question-Wise Marks
+                </span>
+                <span className="text-slate-400 font-mono text-[11px]">
+                  {serverResult.questionResults?.filter((result) => result.passedCount > 0 && result.passedCount === result.totalTestCases).length || 0} / {serverResult.questionResults?.length || 0} Evaluated
+                </span>
+              </div>
+
+              <div className="space-y-1.5 pt-1">
+                {(serverResult.questionResults || []).map((result, idx) => (
+                  <div
+                    key={result.questionId || idx}
+                    className="flex items-center justify-between text-xs py-1 border-b border-slate-800/60 last:border-none"
+                  >
+                    <span className="text-slate-300 truncate max-w-[180px] font-medium">
+                      Q{idx + 1}. {result.title || 'Question'}
                     </span>
+                    <span className="flex items-center space-x-1.5">
+                      <span
+                        className={`text-[10px] font-bold px-2 py-0.5 rounded ${
+                          result.passedCount > 0 && result.passedCount === result.totalTestCases
+                            ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                            : result.marksObtained > 0
+                            ? 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                            : 'bg-slate-800 text-slate-400'
+                        }`}
+                      >
+                        {result.marksObtained} / {result.maxMarks} Pts
+                      </span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* PROCTORING INTEGRITY CARD */}
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3 shadow-lg">
+              <div className="flex items-center justify-between text-xs font-bold text-slate-400">
+                <span className="flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-emerald-400" /> Proctoring Integrity
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                    session.warningsCount === 0
+                      ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
+                      : 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
+                  }`}
+                >
+                  Status: {session.warningsCount === 0 ? 'VERIFIED' : 'FLAGGED'}
+                </span>
+              </div>
+
+              <div className="space-y-2 pt-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-400">Security Warnings:</span>
+                  <span className="font-bold text-slate-200 font-mono">{session.warningsCount}</span>
+                </div>
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-slate-400">Proctoring Telemetry:</span>
+                  <span className="font-bold text-emerald-400 text-[11px]">Logged & Verified</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          ) : (
+            <div className="bg-slate-900 border border-amber-500/30 rounded-2xl p-5 space-y-2 shadow-lg">
+              <span className="text-xs font-bold text-amber-400">
+                {serverResult?.resultsPublished
+                  ? serverResult.message || 'This attempt is not eligible for a published result.'
+                  : resultLoadError || (disableAutoFetch ? 'Your published result is not available in this view.' : 'Loading your published result...')}
+              </span>
+            </div>
+          )}
+
+          {/* PUBLISHED AGGREGATE STATISTICS (Lowest / Average / Highest ONLY — Anonymous) */}
+          {serverResult?.resultsPublished && aggregateStats && (
+            <div className="bg-slate-900 border border-indigo-500/20 rounded-2xl p-5 space-y-3 shadow-lg">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
+                  <BarChart3 className="w-4 h-4 text-indigo-400" />
+                  <span>Assessment Score Statistics</span>
+                </span>
+                <span className="text-[10px] font-mono text-slate-500 uppercase">Anonymous Summary</span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800">
+                  <span className="text-[11px] font-mono uppercase text-slate-400 block">Lowest Score</span>
+                  <span className="text-xl font-extrabold text-slate-200 font-mono mt-0.5 block">
+                    {aggregateStats.lowestScore ?? '—'}
                   </span>
                 </div>
-              ))}
-            </div>
-          </div>
-
-          {/* PROCTORING INTEGRITY CARD */}
-          <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-3 shadow-lg">
-            <div className="flex items-center justify-between text-xs font-bold text-slate-400">
-              <span className="flex items-center gap-1.5">
-                <ShieldCheck className="w-4 h-4 text-emerald-400" /> Proctoring Integrity
-              </span>
-              <span
-                className={`px-2 py-0.5 rounded text-[10px] font-bold ${
-                  session.warningsCount === 0
-                    ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                    : 'bg-amber-500/20 text-amber-400 border border-amber-500/30'
-                }`}
-              >
-                Status: {session.warningsCount === 0 ? 'VERIFIED' : 'FLAGGED'}
-              </span>
-            </div>
-
-            <div className="space-y-2 pt-1">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-400">Security Warnings:</span>
-                <span className="font-bold text-slate-200 font-mono">{session.warningsCount}</span>
-              </div>
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-400">Proctoring Telemetry:</span>
-                <span className="font-bold text-emerald-400 text-[11px]">Logged & Verified</span>
+                <div className="p-3.5 rounded-xl bg-slate-950 border border-indigo-500/20">
+                  <span className="text-[11px] font-mono uppercase text-indigo-400 block">Average Score</span>
+                  <span className="text-xl font-extrabold text-indigo-300 font-mono mt-0.5 block">
+                    {aggregateStats.averageScore ?? '—'}
+                  </span>
+                </div>
+                <div className="p-3.5 rounded-xl bg-slate-950 border border-emerald-500/20">
+                  <span className="text-[11px] font-mono uppercase text-emerald-400 block">Highest Score</span>
+                  <span className="text-xl font-extrabold text-emerald-300 font-mono mt-0.5 block">
+                    {aggregateStats.highestScore ?? '—'}
+                  </span>
+                </div>
               </div>
             </div>
-          </div>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {/* UNDER REVIEW CARD */}
+          {/* RESULTS NOT YET PUBLISHED CARD */}
           <div className="bg-slate-900 border border-amber-500/30 rounded-2xl p-5 space-y-3 shadow-lg">
             <div className="flex items-center justify-between text-xs font-bold text-slate-400">
               <span className="flex items-center gap-1.5 text-amber-400">
-                <Award className="w-4 h-4" /> Evaluation & Scores
+                <Award className="w-4 h-4" /> Results not yet published
               </span>
               <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30">
-                UNDER FACULTY REVIEW
+                PENDING PUBLICATION
               </span>
             </div>
             <p className="text-xs text-slate-300 leading-relaxed">
-              Assessment marks and final evaluation results are currently hidden for this assessment. Once faculty reviews and publishes the grades, your score will be available.
+              Results not yet published. Assessment marks, test-case scores, and aggregate statistics will become visible here once published by your administrator.
             </p>
-            <div className="text-[11px] text-slate-400 font-mono">
-              Total questions submitted: {questionResults.filter(r => r.latestSub).length} / {questions?.length || 0}
-            </div>
           </div>
 
           {/* PROCTORING INTEGRITY CARD */}
@@ -503,7 +574,7 @@ export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewPr
           <strong className="text-amber-200 block font-bold mb-0.5">
             Assessment Session Permanently Locked
           </strong>
-          All submitted source code, test case outputs, and error diagnostics are recorded below. Retakes or code modifications are disabled.
+          Submitted code remains available below. Assessment scores and test-case evaluation details are shown only after publication. Retakes or code modifications are disabled.
         </div>
       </div>
 
@@ -511,12 +582,20 @@ export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewPr
       <div className="space-y-4 pt-2">
         <h3 className="text-sm font-bold text-white flex items-center gap-2">
           <FileCode2 className="w-4 h-4 text-indigo-400" />
-          Submitted Code, Output & Diagnostics
+          {canRevealResults ? 'Submitted Code, Output & Diagnostics' : 'Submitted Code'}
         </h3>
 
         <div className="space-y-4">
-          {questionResults.map(({ question, resolvedTestCases, latestSub, isAccepted, scoreEarned, testCasesPassed, totalTestCases, qMax }, idx) => {
+          {questionResults.map(({ question, resolvedTestCases, latestSub, qMax }, idx) => {
             const isExpanded = expandedQuestionId === (question?.id || null);
+            const publishedQuestionResult = serverResult?.questionResults?.find(
+              (result) => String(result.questionId) === String(question?.id)
+            );
+            const testCasesPassed = publishedQuestionResult?.passedCount ?? 0;
+            const totalTestCases = publishedQuestionResult?.totalTestCases ?? 0;
+            const scoreEarned = publishedQuestionResult?.marksObtained ?? 0;
+            const publishedMaxMarks = publishedQuestionResult?.maxMarks ?? qMax;
+            const isAccepted = totalTestCases > 0 && testCasesPassed === totalTestCases;
             const qLang = latestSub?.language ||
               session.languageMap?.[question.id] ||
               session.questionStatuses?.[question.id]?.selectedLanguage ||
@@ -548,32 +627,39 @@ export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewPr
                         )}
                       </div>
                       <p className="text-[11px] text-slate-400">
-                        {question?.difficulty || 'EASY'} • Max {qMax} Points
+                        {question?.difficulty || 'EASY'}
+                        {canRevealResults ? ` • Max ${publishedMaxMarks} Points` : ''}
                       </p>
                     </div>
                   </div>
 
                   <div className="flex items-center space-x-3 shrink-0">
-                    <div className="text-right">
-                      <div className="flex items-center space-x-1.5 justify-end">
-                        {isAccepted ? (
-                          <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
-                            <CheckCircle2 className="w-3.5 h-3.5" /> Accepted
-                          </span>
-                        ) : latestSub ? (
-                          <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-rose-500/20 text-rose-400 border border-rose-500/30 flex items-center gap-1">
-                            <XCircle className="w-3.5 h-3.5 text-rose-400" /> {latestSub.status === 'Accepted' ? 'Wrong Answer' : (latestSub.status || 'Wrong Answer')}
-                          </span>
-                        ) : (
-                          <span className="px-2.5 py-0.5 rounded text-[11px] font-semibold bg-slate-800 text-slate-500">
-                            Unattempted
-                          </span>
-                        )}
+                    {canRevealResults ? (
+                      <div className="text-right">
+                        <div className="flex items-center space-x-1.5 justify-end">
+                          {isAccepted ? (
+                            <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
+                              <CheckCircle2 className="w-3.5 h-3.5" /> Accepted
+                            </span>
+                          ) : latestSub ? (
+                            <span className="px-2.5 py-0.5 rounded text-[11px] font-bold bg-rose-500/20 text-rose-400 border border-rose-500/30 flex items-center gap-1">
+                              <XCircle className="w-3.5 h-3.5 text-rose-400" /> {latestSub.status === 'Accepted' ? 'Wrong Answer' : (latestSub.status || 'Wrong Answer')}
+                            </span>
+                          ) : (
+                            <span className="px-2.5 py-0.5 rounded text-[11px] font-semibold bg-slate-800 text-slate-500">
+                              Unattempted
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] font-mono text-slate-400">
+                          Score: <strong className="text-slate-200">{scoreEarned} / {publishedMaxMarks}</strong> pts ({testCasesPassed}/{totalTestCases} test cases)
+                        </span>
                       </div>
-                      <span className="text-[11px] font-mono text-slate-400">
-                        Score: <strong className="text-slate-200">{scoreEarned} / {qMax}</strong> pts ({testCasesPassed}/{totalTestCases} test cases)
+                    ) : (
+                      <span className="px-2.5 py-0.5 rounded text-[11px] font-semibold bg-slate-800 text-amber-300 border border-amber-500/20">
+                        {latestSub ? 'Submitted • Pending Result' : 'Unattempted'}
                       </span>
-                    </div>
+                    )}
 
                     {isExpanded ? (
                       <ChevronUp className="w-4 h-4 text-slate-400" />
@@ -646,8 +732,8 @@ export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewPr
                       )}
                     </div>
 
-                    {/* CODE EXECUTION SUMMARY & CONSOLE OUTPUT & ERROR LOGS */}
-                    {latestSub && (
+                    {/* CODE EXECUTION SUMMARY & TEST CASE RESULTS — SHOWN ONLY WHEN PUBLISHED */}
+                    {canRevealResults && latestSub && (
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         {/* CONSOLE OUTPUT (stdout) */}
                         <div className="space-y-1.5">
@@ -697,12 +783,13 @@ export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewPr
                       </div>
                     )}
 
-                    {/* INDIVIDUAL TEST CASES DETAILED OUTPUT & INPUT/EXPECTED BREAKDOWN */}
+                    {/* INDIVIDUAL TEST CASES DETAILED OUTPUT & INPUT/EXPECTED BREAKDOWN (PUBLISHED ONLY) */}
+                    {canRevealResults && (
                     <div className="space-y-2 pt-1">
                       <div className="flex items-center justify-between text-[11px] font-bold text-slate-400 uppercase tracking-wider">
                         <span>Test Case Evaluation Details ({resolvedTestCases.length} Test Cases)</span>
                         <span className="text-emerald-400 font-mono">
-                          {testCasesPassed} / {totalTestCases} Passed • Marks: {scoreEarned} / {question.points || 0} Pts
+                          {testCasesPassed} / {totalTestCases} Passed • Marks: {scoreEarned} / {qMax} Pts
                         </span>
                       </div>
 
@@ -787,6 +874,7 @@ export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewPr
                         })}
                       </div>
                     </div>
+                    )}
                   </div>
                 )}
               </div>

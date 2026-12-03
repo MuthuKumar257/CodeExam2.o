@@ -7,6 +7,16 @@ import { requireRole } from '../middleware/roleMiddleware.js';
 import { logger } from '../utils/logger.js';
 import { validateQuestionTestCaseMarks } from '../services/scoringService.js';
 import { sanitizeQuestionForRole } from '../services/questionService.js';
+import {
+  normalizeDifficulty,
+  validateAssessmentAllocationConfig,
+  getStudentAllocatedQuestionIds,
+} from '../services/allocationService.js';
+import {
+  matchesStudentIdentity,
+  redactUnpublishedSessionForStudent,
+  redactUnpublishedSubmissionForStudent,
+} from '../services/resultPrivacyService.js';
 import { TestService } from '../services/testService.js';
 
 const router = Router();
@@ -78,6 +88,15 @@ function buildSupabaseRow(table, id, data) {
       assessment_id: data.assessment_id || data.assessmentId || null,
       drive_file_id: data.drive_file_id || data.driveFileId || null,
       drive_folder_id: data.drive_folder_id || data.driveFolderId || null,
+      recording_type: data.recording_type || data.recordingType || 'screen',
+      file_name: data.file_name || data.fileName || null,
+      mime_type: data.mime_type || data.mimeType || 'video/webm',
+      duration_seconds: Number(data.duration_seconds || data.durationSeconds || data.duration || 0),
+      upload_status: data.upload_status || data.uploadStatus || 'PENDING',
+      storage_provider: data.storage_provider || data.storageProvider || 'LOCAL_PENDING',
+      is_drive_verified: Boolean(data.is_drive_verified ?? data.isDriveVerified ?? false),
+      resumable_upload_uri: data.resumable_upload_uri || data.resumableUploadUri || null,
+      bytes_uploaded: Number(data.bytes_uploaded || data.bytesUploaded || 0),
       status: data.status || 'PENDING',
       started_at: data.started_at || data.startedAt || null,
       ended_at: data.ended_at || data.endedAt || null,
@@ -118,17 +137,19 @@ function buildSupabaseRow(table, id, data) {
     };
   }
   if (table === 'users' || table === 'students' || table === 'faculty') {
+    const { password: rawPass, rawPassword: _rp, tempPassword: _tp, ...sanitizedData } = data || {};
     return {
       id,
-      name: data.name || '',
-      email: data.email || '',
-      role: (data.role || 'STUDENT').toUpperCase(),
-      register_number: data.register_number || data.registerNumber || data.registrationNumber || null,
-      department: data.department || 'Computer Science & Engineering',
-      institution_id: data.institution_id || data.institutionId || 'inst-01',
-      avatar: data.avatar || null,
-      class_ids: Array.isArray(data.class_ids || data.classIds) ? (data.class_ids || data.classIds) : [],
-      data,
+      auth_user_id: sanitizedData.auth_user_id || sanitizedData.authUserId || null,
+      name: sanitizedData.name || '',
+      email: sanitizedData.email || '',
+      role: (sanitizedData.role || 'STUDENT').toUpperCase(),
+      register_number: sanitizedData.register_number || sanitizedData.registerNumber || sanitizedData.registrationNumber || null,
+      department: sanitizedData.department || 'Computer Science & Engineering',
+      institution_id: sanitizedData.institution_id || sanitizedData.institutionId || 'inst-01',
+      avatar: sanitizedData.avatar || null,
+      class_ids: Array.isArray(sanitizedData.class_ids || sanitizedData.classIds) ? (sanitizedData.class_ids || sanitizedData.classIds) : [],
+      data: sanitizedData,
       updated_at: new Date().toISOString(),
     };
   }
@@ -172,6 +193,19 @@ function buildSupabaseRow(table, id, data) {
     };
   }
   if (table === 'assessments' || table === 'tests') {
+    const randomizeQuestions = Boolean(data.randomize_questions ?? data.randomizeQuestions ?? false);
+    const easyCount = Number(data.easy_count ?? data.easyCount ?? data.difficultyDistribution?.easy ?? 0) || 0;
+    const mediumCount = Number(data.medium_count ?? data.mediumCount ?? data.difficultyDistribution?.medium ?? 0) || 0;
+    const hardCount = Number(data.hard_count ?? data.hardCount ?? data.difficultyDistribution?.hard ?? 0) || 0;
+    const totalQuestionsCount = randomizeQuestions && (easyCount + mediumCount + hardCount > 0)
+      ? easyCount + mediumCount + hardCount
+      : Number(data.total_questions_count ?? data.totalQuestionsCount ?? data.questions_per_candidate ?? data.questionsPerCandidate ?? 0) || 0;
+    const questionPoolIds = Array.isArray(data.question_pool_ids ?? data.questionPoolIds)
+      ? (data.question_pool_ids ?? data.questionPoolIds)
+      : Array.isArray(data.questionIds ?? data.question_ids)
+      ? (data.questionIds ?? data.question_ids)
+      : [];
+
     return {
       id,
       title: data.title || '',
@@ -185,6 +219,20 @@ function buildSupabaseRow(table, id, data) {
       maximum_marks: Number(data.maximum_marks || data.maximumMarks || data.totalMarks || 100),
       status: (data.status || 'ACTIVE').toUpperCase(),
       faculty_id: data.faculty_id || data.facultyId || data.authorId || '',
+      results_published: Boolean(
+        data.resultsPublished ??
+        data.results_published ??
+        data.showResultsToStudents ??
+        data.securitySettings?.showResultsToStudents ??
+        false
+      ),
+      randomize_questions: randomizeQuestions,
+      easy_count: easyCount,
+      medium_count: mediumCount,
+      hard_count: hardCount,
+      total_questions_count: totalQuestionsCount,
+      questions_per_candidate: totalQuestionsCount || null,
+      question_pool_ids: questionPoolIds,
       allowed_languages: Array.isArray(data.allowed_languages || data.allowedLanguages) ? (data.allowed_languages || data.allowedLanguages) : ['python', 'javascript', 'java', 'cpp', 'c'],
       security_settings: data.security_settings || data.securitySettings || {},
       risk_weights: data.risk_weights || data.riskWeights || {},
@@ -323,7 +371,8 @@ function unpackRow(row) {
 
 router.get('/all', optionalAuthenticate, async (req, res, next) => {
   try {
-    const role = req.user?.role || 'STUDENT';
+    const role = String(req.user?.role || 'STUDENT').toUpperCase();
+    const isPrivileged = role === 'ADMIN' || role === 'FACULTY';
     const [
       usersRows,
       assessments,
@@ -351,15 +400,73 @@ router.get('/all', optionalAuthenticate, async (req, res, next) => {
       readTable('faculty_settings'),
       readTable('student_settings'),
     ]);
-    const users = usersRows.map(unpackRow).map(({ password: _password, ...user }) => user);
+    const rawUsers = usersRows.map(unpackRow).map(({ password: _password, rawPassword: _rp, tempPassword: _tp, ...user }) => user);
+    // Students must never receive peer students' records or scores
+    const visibleUsers = isPrivileged
+      ? rawUsers
+      : req.user
+      ? rawUsers.filter((u) => {
+          const uRole = String(u.role || '').toUpperCase();
+          if (uRole === 'ADMIN' || uRole === 'FACULTY') return true;
+          return String(u.id) === String(req.user.id) || (req.user.email && String(u.email || '').toLowerCase() === String(req.user.email).toLowerCase());
+        })
+      : [];
+
+    const allocatedIdsForViewer = isPrivileged
+      ? null
+      : getStudentAllocatedQuestionIds(req.user?.id, req.user?.email);
+
+    const visibleQuestions = isPrivileged
+      ? questions.map(unpackRow)
+      : req.user
+      ? questions
+          .map(unpackRow)
+          .filter((q) => allocatedIdsForViewer.has(String(q.id)))
+          .map((q) => sanitizeQuestionForRole(q, role))
+      : [];
+
+    const unpackedAssessments = assessments.map(unpackRow);
+    const assessmentMap = new Map(unpackedAssessments.map((a) => [String(a.id), a]));
+
+    const unpackedAttempts = attempts.map(unpackRow);
+    const visibleAttempts = isPrivileged
+      ? unpackedAttempts
+      : req.user
+      ? unpackedAttempts
+          .filter((a) => {
+            const ownerId = a.student_id || a.candidateId || a.studentId;
+            const ownerEmail = (a.student_email || a.candidateEmail || '').toLowerCase();
+            return (
+              (ownerId && String(ownerId) === String(req.user.id)) ||
+              (req.user.email && ownerEmail === String(req.user.email).toLowerCase())
+            );
+          })
+          .map((a) => redactUnpublishedSessionForStudent(a, assessmentMap.get(String(a.test_id || a.assessmentId))))
+      : [];
+
+    const unpackedSubmissions = submissions.map(unpackRow);
+    const visibleSubmissions = isPrivileged
+      ? unpackedSubmissions
+      : req.user
+      ? unpackedSubmissions
+          .filter((s) => {
+            const ownerId = s.student_id || s.candidateId || s.studentId;
+            const ownerEmail = (s.student_email || s.candidateEmail || '').toLowerCase();
+            return (
+              (ownerId && String(ownerId) === String(req.user.id)) ||
+              (req.user.email && ownerEmail === String(req.user.email).toLowerCase())
+            );
+          })
+          .map((s) => redactUnpublishedSubmissionForStudent(s, assessmentMap.get(String(s.test_id || s.assessmentId))))
+      : [];
 
     return sendSuccess(res, {
-      users,
-      assessments: assessments.map(unpackRow).map((asm) => TestService.sanitizeTestForRole(asm, role)),
-      questions: questions.map(unpackRow).map((q) => sanitizeQuestionForRole(q, role)),
-      attempts: attempts.map(unpackRow),
-      sessions: attempts.map(unpackRow),
-      submissions: submissions.map(unpackRow),
+      users: visibleUsers,
+      assessments: unpackedAssessments.map((asm) => TestService.sanitizeTestForRole(asm, role, req.user)),
+      questions: visibleQuestions,
+      attempts: visibleAttempts,
+      sessions: visibleAttempts,
+      submissions: visibleSubmissions,
       results: [],
       classes: classes.map(unpackRow),
       departments: departments.map(unpackRow),
@@ -390,8 +497,45 @@ router.post('/save', authenticate, async (req, res, next) => {
 
     const role = String(req.user?.role || '').toUpperCase();
     const isPrivileged = role === 'ADMIN' || role === 'FACULTY';
+    const isStudent = role === 'STUDENT' || role === 'CANDIDATE';
     if (!isPrivileged && (table === 'questions' || table === 'testcases' || data.deleted === true)) {
       return sendError(res, 'This account cannot modify or delete the requested record.', 403, 'FORBIDDEN');
+    }
+
+    if (isStudent && table === 'results') {
+      return sendError(res, 'Assessment results are generated by the scoring service.', 403, 'FORBIDDEN');
+    }
+
+    if (isStudent && ['attempts', 'sessions', 'submissions'].includes(table)) {
+      const records = table === 'submissions' ? memoryStore.submissions : memoryStore.sessions;
+      const existingRecord = records.find((record) => String(record.id) === String(id));
+      const hasOwnerIdentity = [
+        'student_id',
+        'studentId',
+        'candidateId',
+        'student_email',
+        'studentEmail',
+        'candidateEmail',
+      ].some((key) => data[key] !== undefined && data[key] !== null && String(data[key]).trim() !== '');
+      const ownsRecord = existingRecord
+        ? matchesStudentIdentity(existingRecord, req.user)
+        : matchesStudentIdentity(data, req.user);
+      if (!ownsRecord || (existingRecord && hasOwnerIdentity && !matchesStudentIdentity(data, req.user))) {
+        return sendError(res, 'This account cannot modify the requested record.', 403, 'FORBIDDEN');
+      }
+
+      if (table === 'submissions') {
+        if (!existingRecord) {
+          return sendError(res, 'Submissions must be created by the code evaluation service.', 403, 'FORBIDDEN');
+        }
+
+        return sendSuccess(res, {
+          saved: redactUnpublishedSubmissionForStudent(existingRecord),
+          resolvedTable: config.supabaseTable,
+          supabaseStatus: null,
+          supabaseWarning: null,
+        });
+      }
     }
 
     if (production) {
@@ -406,7 +550,7 @@ router.post('/save', authenticate, async (req, res, next) => {
         ].filter(Boolean).map(String);
 
         const isOwner =
-          ownerIdentifiers.length === 0 ||
+          ownerIdentifiers.length > 0 &&
           ownerIdentifiers.some(
             (ownerId) =>
               ownerId === String(req.user?.id) ||
@@ -431,8 +575,13 @@ router.post('/save', authenticate, async (req, res, next) => {
       return sendSuccess(res, { id, deleted: true, resolvedTable: config.supabaseTable });
     }
 
-    // Validate question test case mark sums before saving
+    // Validate question test case mark sums & difficulty classification before saving
     if (table === 'questions' && data.deleted !== true) {
+      try {
+        data.difficulty = normalizeDifficulty(data.difficulty, { strict: true, fallback: 'EASY' });
+      } catch (diffErr) {
+        return sendError(res, diffErr.message, diffErr.statusCode || 400, diffErr.errorCode || 'INVALID_DIFFICULTY');
+      }
       const qMaxMarks = Number(data.points ?? data.marks ?? 20);
       const rawCases = Array.isArray(data.testcases)
         ? data.testcases
@@ -451,12 +600,45 @@ router.post('/save', authenticate, async (req, res, next) => {
       }
     }
 
-    // Never trust student-submitted scores via /api/db/save on attempts/sessions
+    // Validate randomized difficulty question counts before saving/publishing assessments
+    if ((table === 'assessments' || table === 'tests') && data.deleted !== true && String(data.status || 'ACTIVE').toUpperCase() !== 'DRAFT') {
+      try {
+        validateAssessmentAllocationConfig({ ...data, id }, memoryStore.questions);
+      } catch (allocErr) {
+        return sendError(res, allocErr.message, allocErr.statusCode || 400, allocErr.errorCode || 'INVALID_ALLOCATION_CONFIG');
+      }
+    }
+
+    // Never trust student-submitted scores or allocated questions via /api/db/save on attempts/sessions
     const isNonPrivileged = String(req.user?.role || '').toUpperCase() !== 'ADMIN' && String(req.user?.role || '').toUpperCase() !== 'FACULTY';
     let payloadToSave = data;
     if (isNonPrivileged && (table === 'attempts' || table === 'sessions')) {
       const existingSession = memoryStore.sessions.find((s) => String(s.id) === String(id));
-      const { score: _s, final_score: _fs, total_points: _tp, total_marks: _tm, totalPoints: _tP, percentage: _pct, ...safeRest } = data;
+      const {
+        score: _s,
+        final_score: _fs,
+        total_points: _tp,
+        total_marks: _tm,
+        totalPoints: _tP,
+        percentage: _pct,
+        allocated_question_ids: _aqids,
+        allocatedQuestionIds: _aQids,
+        questionOrder: _qo,
+        question_order: _q_o,
+        allocated_easy_count: _aec,
+        allocatedEasyCount: _aEc,
+        allocated_medium_count: _amc,
+        allocatedMediumCount: _aMc,
+        allocated_hard_count: _ahc,
+        allocatedHardCount: _aHc,
+        allocation_status: _as,
+        allocationStatus: _aS,
+        allocated_at: _aa,
+        allocatedAt: _aA,
+        allocatedQuestions: _aQs,
+        allocated_questions: _a_qs,
+        ...safeRest
+      } = data;
       payloadToSave = {
         ...safeRest,
         ...(existingSession ? {
@@ -464,6 +646,17 @@ router.post('/save', authenticate, async (req, res, next) => {
           total_marks: existingSession.total_marks,
           totalPoints: existingSession.total_marks ?? existingSession.totalPoints,
           percentage: existingSession.percentage ?? 0,
+          ...(Array.isArray(existingSession.allocated_question_ids || existingSession.questionOrder)
+            ? {
+                allocated_question_ids: existingSession.allocated_question_ids || existingSession.questionOrder,
+                allocatedQuestionIds: existingSession.allocated_question_ids || existingSession.questionOrder,
+                questionOrder: existingSession.allocated_question_ids || existingSession.questionOrder,
+                allocated_easy_count: existingSession.allocated_easy_count ?? existingSession.allocatedEasyCount ?? 0,
+                allocated_medium_count: existingSession.allocated_medium_count ?? existingSession.allocatedMediumCount ?? 0,
+                allocated_hard_count: existingSession.allocated_hard_count ?? existingSession.allocatedHardCount ?? 0,
+                allocation_status: existingSession.allocation_status ?? existingSession.allocationStatus ?? 'ALLOCATED',
+              }
+            : {}),
         } : { score: 0 }),
       };
     }
@@ -493,8 +686,12 @@ router.post('/save', authenticate, async (req, res, next) => {
     const saved = saveInMemory(table, id, payloadToSave, config);
 
     broadcastDatabaseUpdate({ table, id: String(id), data: saved, action: 'save' });
+    const safeSaved = sanitizeSavedRecord(table, saved);
+    const visibleSaved = isStudent && (table === 'attempts' || table === 'sessions')
+      ? redactUnpublishedSessionForStudent(safeSaved)
+      : safeSaved;
     return sendSuccess(res, {
-      saved: sanitizeSavedRecord(table, saved),
+      saved: visibleSaved,
       resolvedTable: config.supabaseTable,
       supabaseStatus,
       supabaseWarning,

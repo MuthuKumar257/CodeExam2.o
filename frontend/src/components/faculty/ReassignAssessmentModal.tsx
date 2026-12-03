@@ -91,9 +91,12 @@ export const ReassignAssessmentModal: React.FC<ReassignAssessmentModalProps> = (
   const [maxAttempts, setMaxAttempts] = useState<number>(1);
   const [allowRetake, setAllowRetake] = useState<boolean>(assessment?.allowRetake ?? false);
   const [passingScore, setPassingScore] = useState<number>(60);
-  const [randomizeQuestions, setRandomizeQuestions] = useState<boolean>(true);
+  const [randomizeQuestions, setRandomizeQuestions] = useState<boolean>(assessment?.randomizeQuestions ?? false);
+  const [easyCount, setEasyCount] = useState<number>(assessment?.easyCount ?? assessment?.difficultyDistribution?.easy ?? 1);
+  const [mediumCount, setMediumCount] = useState<number>(assessment?.mediumCount ?? assessment?.difficultyDistribution?.medium ?? 1);
+  const [hardCount, setHardCount] = useState<number>(assessment?.hardCount ?? assessment?.difficultyDistribution?.hard ?? 0);
   const [questionsPerCandidate, setQuestionsPerCandidate] = useState<number>(assessment?.questionsPerCandidate ?? (assessment?.questions?.length || 2));
-  const [isEqualMarks, setIsEqualMarks] = useState<boolean>(true);
+  const [isEqualMarks, setIsEqualMarks] = useState<boolean>(assessment?.isEqualMarks ?? false);
   const [marksPerQuestion, setMarksPerQuestion] = useState<number>(20);
   const [isPasswordProtected, setIsPasswordProtected] = useState<boolean>(true);
   const [passcode, setPasscode] = useState<string>('');
@@ -224,9 +227,12 @@ export const ReassignAssessmentModal: React.FC<ReassignAssessmentModalProps> = (
       setMaxAttempts(assessment.maxAttempts || 1);
       setAllowRetake(assessment.allowRetake ?? false);
       setPassingScore(assessment.passingScore ?? 60);
-      setRandomizeQuestions(assessment.randomizeQuestions ?? true);
+      setRandomizeQuestions(assessment.randomizeQuestions ?? false);
+      setEasyCount(assessment.easyCount ?? assessment.difficultyDistribution?.easy ?? 1);
+      setMediumCount(assessment.mediumCount ?? assessment.difficultyDistribution?.medium ?? 1);
+      setHardCount(assessment.hardCount ?? assessment.difficultyDistribution?.hard ?? 0);
       setQuestionsPerCandidate(assessment.questionsPerCandidate ?? (assessment.questions?.length || 2));
-      setIsEqualMarks(assessment.isEqualMarks ?? true);
+      setIsEqualMarks(assessment.isEqualMarks ?? !(assessment.randomizeQuestions ?? false));
       setMarksPerQuestion(assessment.marksPerQuestion ?? 20);
       setIsPasswordProtected(assessment.isPasswordProtected ?? (assessment.password ? true : false));
       setPasscode(assessment.password || '');
@@ -319,6 +325,10 @@ export const ReassignAssessmentModal: React.FC<ReassignAssessmentModalProps> = (
         ? `asm-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`
         : assessment.id;
 
+      const effectiveTotal = randomizeQuestions
+        ? easyCount + mediumCount + hardCount
+        : Math.min(questionsPerCandidate || finalQuestions.length, finalQuestions.length);
+
       const updatedAssessmentData: Assessment = {
         ...assessment,
         id: targetId,
@@ -333,7 +343,17 @@ export const ReassignAssessmentModal: React.FC<ReassignAssessmentModalProps> = (
         allowRetake,
         passingScore: Number(passingScore) || 60,
         randomizeQuestions,
-        questionsPerCandidate: Math.min(questionsPerCandidate || finalQuestions.length, finalQuestions.length),
+        easyCount: randomizeQuestions ? easyCount : 0,
+        mediumCount: randomizeQuestions ? mediumCount : 0,
+        hardCount: randomizeQuestions ? hardCount : 0,
+        totalQuestionsCount: effectiveTotal,
+        questionsPerCandidate: effectiveTotal,
+        difficultyDistribution: {
+          easy: randomizeQuestions ? easyCount : 0,
+          medium: randomizeQuestions ? mediumCount : 0,
+          hard: randomizeQuestions ? hardCount : 0,
+          total: effectiveTotal,
+        },
         isEqualMarks,
         marksPerQuestion,
         startTime: resolvedStartTime,
@@ -1144,6 +1164,59 @@ export const ReassignAssessmentModal: React.FC<ReassignAssessmentModalProps> = (
                     <Edit3 className="w-3.5 h-3.5" />
                     <span>Manage in Full Editor</span>
                   </button>
+                )}
+              </div>
+
+              {/* Randomization by Difficulty Summary / Controls */}
+              <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-white">Randomized Questions by Difficulty</span>
+                  <input
+                    type="checkbox"
+                    checked={randomizeQuestions}
+                    onChange={(e) => setRandomizeQuestions(e.target.checked)}
+                    className="rounded border-slate-700 text-indigo-600 focus:ring-0 cursor-pointer"
+                  />
+                </div>
+                {randomizeQuestions && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+                    <div>
+                      <label className="text-[10px] text-emerald-300 font-bold block mb-1">Easy Count</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={easyCount}
+                        onChange={(e) => setEasyCount(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+                        className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-amber-300 font-bold block mb-1">Medium Count</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={mediumCount}
+                        onChange={(e) => setMediumCount(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+                        className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[10px] text-rose-300 font-bold block mb-1">Hard Count</label>
+                      <input
+                        type="number"
+                        min={0}
+                        value={hardCount}
+                        onChange={(e) => setHardCount(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+                        className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-mono"
+                      />
+                    </div>
+                    <div className="bg-indigo-950/30 border border-indigo-500/30 rounded-lg px-2.5 py-1.5 flex flex-col justify-center">
+                      <span className="text-[10px] text-indigo-300 font-bold">Total Count</span>
+                      <span className="text-sm font-black font-mono text-white">
+                        {easyCount + mediumCount + hardCount}
+                      </span>
+                    </div>
+                  </div>
                 )}
               </div>
 

@@ -141,13 +141,30 @@ export function generateCandidateQuestionOrder(
 
 /**
  * Resolves the final hydrated Question objects for a candidate attempt.
- * Preserves equal marks weightage if enabled.
+ * Preserves backend-allocated questions & order when available, and applies
+ * equal marks weightage only if enabled.
  */
 export function getCandidateAssignedQuestions(
   assessment: Partial<Assessment> | null | undefined,
   session: Partial<CandidateSession> | null | undefined,
   questionsPool?: Question[]
 ): Question[] {
+  const sessionAllocated =
+    (Array.isArray(session?.allocatedQuestions) && session.allocatedQuestions.length > 0
+      ? session.allocatedQuestions
+      : null) ||
+    (Array.isArray((session as any)?.allocated_questions) && (session as any).allocated_questions.length > 0
+      ? (session as any).allocated_questions
+      : null);
+
+  if (sessionAllocated && sessionAllocated.length > 0) {
+    if (assessment?.isEqualMarks && assessment?.marksPerQuestion) {
+      const pts = Math.max(1, Number(assessment.marksPerQuestion) || 10);
+      return sessionAllocated.map((q: Question) => ({ ...q, points: pts }));
+    }
+    return sessionAllocated;
+  }
+
   const allQuestions = (questionsPool && Array.isArray(questionsPool) && questionsPool.length > 0)
     ? questionsPool
     : (assessment?.questions && Array.isArray(assessment.questions) ? assessment.questions : []);
@@ -156,12 +173,22 @@ export function getCandidateAssignedQuestions(
   const qMap = new Map(allQuestions.map((q) => [q.id, q]));
   let assignedIds: string[] = [];
 
+  const backendAllocatedIds =
+    (Array.isArray(session?.allocatedQuestionIds) && session.allocatedQuestionIds.length > 0
+      ? session.allocatedQuestionIds
+      : null) ||
+    (Array.isArray((session as any)?.allocated_question_ids) && (session as any).allocated_question_ids.length > 0
+      ? (session as any).allocated_question_ids
+      : null);
+
   const targetCount = assessment?.questionsPerCandidate && assessment.questionsPerCandidate > 0
     ? Math.min(assessment.questionsPerCandidate, allQuestions.length)
     : allQuestions.length;
 
-  // 1. If session already has a valid stored questionOrder that matches count constraints
-  if (
+  // 1. Prefer backend-persisted allocated IDs or existing session.questionOrder
+  if (backendAllocatedIds && backendAllocatedIds.length > 0) {
+    assignedIds = backendAllocatedIds;
+  } else if (
     session?.questionOrder &&
     Array.isArray(session.questionOrder) &&
     session.questionOrder.length > 0 &&
@@ -169,7 +196,7 @@ export function getCandidateAssignedQuestions(
   ) {
     assignedIds = session.questionOrder;
   } else {
-    // 2. Otherwise generate questionOrder based on candidate seed and assessment settings
+    // 2. Otherwise fallback to deterministic order
     assignedIds = generateCandidateQuestionOrder(assessment, session, allQuestions);
   }
 
@@ -250,17 +277,43 @@ export function getAssessmentTotalMaxMarks(
     ? Math.max(1, Number(assessment.marksPerQuestion) || 10)
     : null;
 
-  // 1. If session has specific questionOrder
-  if (session?.questionOrder && Array.isArray(session.questionOrder) && session.questionOrder.length > 0) {
+  // 1. If session has allocatedQuestions / allocatedQuestionIds / questionOrder
+  const sessionAllocatedQuestions =
+    (Array.isArray(session?.allocatedQuestions) && session.allocatedQuestions.length > 0
+      ? session.allocatedQuestions
+      : null) ||
+    (Array.isArray((session as any)?.allocated_questions) && (session as any).allocated_questions.length > 0
+      ? (session as any).allocated_questions
+      : null);
+  const sessionOrderIds =
+    (Array.isArray(session?.allocatedQuestionIds) && session.allocatedQuestionIds.length > 0
+      ? session.allocatedQuestionIds
+      : null) ||
+    (Array.isArray((session as any)?.allocated_question_ids) && (session as any).allocated_question_ids.length > 0
+      ? (session as any).allocated_question_ids
+      : null) ||
+    (Array.isArray(session?.questionOrder) && session.questionOrder.length > 0
+      ? session.questionOrder
+      : null);
+
+  if (sessionAllocatedQuestions && sessionAllocatedQuestions.length > 0) {
     if (marksPerQ !== null) {
-      return session.questionOrder.length * marksPerQ;
+      return roundMarks(sessionAllocatedQuestions.length * marksPerQ);
+    }
+    const sum = sessionAllocatedQuestions.reduce((acc: number, q: Question) => acc + getQuestionMaxMarks(q, assessment), 0);
+    if (sum > 0) return roundMarks(sum);
+  }
+
+  if (sessionOrderIds && sessionOrderIds.length > 0) {
+    if (marksPerQ !== null) {
+      return roundMarks(sessionOrderIds.length * marksPerQ);
     }
     const qMap = new Map(allQuestions.map((q) => [q.id, q]));
-    const sum = session.questionOrder.reduce((acc, qid) => {
+    const sum = sessionOrderIds.reduce((acc: number, qid: string) => {
       const q = qMap.get(qid);
       return acc + (q ? getQuestionMaxMarks(q, assessment) : 10);
     }, 0);
-    if (sum > 0) return Math.round((sum + Number.EPSILON) * 100) / 100;
+    if (sum > 0) return roundMarks(sum);
   }
 
   // 2. If assessment specifies questionsPerCandidate

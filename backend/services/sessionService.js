@@ -1,21 +1,31 @@
 import { memoryStore, supabase, isSupabaseConfigured } from './supabaseService.js';
 import { logger } from '../utils/logger.js';
 import { getAuthoritativeAssessmentMaxMarks, getAuthoritativeQuestionMaxMarks, roundMarks } from './scoringService.js';
+import { allocateQuestionsForStudent } from './allocationService.js';
+import { sanitizeQuestionForRole } from './questionService.js';
 
 const GRACE_PERIOD_MS = 0;
 
 function computeAuthoritativeSessionScore(session, test) {
+  const allocatedIds =
+    Array.isArray(session.allocated_question_ids) && session.allocated_question_ids.length > 0
+      ? new Set(session.allocated_question_ids.map(String))
+      : Array.isArray(session.questionOrder) && session.questionOrder.length > 0
+      ? new Set(session.questionOrder.map(String))
+      : null;
+
   const studentTestSubs = memoryStore.submissions.filter(
     (s) =>
       (s.student_id === session.student_id || s.candidateId === session.student_id) &&
       (s.test_id === session.test_id || s.assessmentId === session.test_id)
   );
 
-  // Pick the latest backend-evaluated submission per question
+  // Pick the latest backend-evaluated submission per allocated question
   const latestByQuestion = new Map();
   for (const sub of studentTestSubs) {
     const qId = sub.question_id || sub.questionId;
     if (!qId) continue;
+    if (allocatedIds && !allocatedIds.has(String(qId))) continue;
     const prev = latestByQuestion.get(qId);
     const subTime = new Date(sub.submitted_at || sub.submittedAt || 0).getTime();
     const prevTime = prev ? new Date(prev.submitted_at || prev.submittedAt || 0).getTime() : -1;
@@ -32,8 +42,9 @@ function computeAuthoritativeSessionScore(session, test) {
     totalScore += Math.max(0, Math.min(Number(sub.score || 0), qMax));
   }
 
+  const allocatedList = allocatedIds ? Array.from(allocatedIds) : null;
   const totalMarks = test
-    ? getAuthoritativeAssessmentMaxMarks(test, memoryStore.questions, memoryStore.testcases)
+    ? getAuthoritativeAssessmentMaxMarks(test, memoryStore.questions, memoryStore.testcases, allocatedList)
     : roundMarks(session.total_marks || 100);
   const clampedScore = Math.max(0, Math.min(roundMarks(totalScore), totalMarks));
   const percentage = totalMarks > 0 ? roundMarks((clampedScore / totalMarks) * 100) : 0;
@@ -175,6 +186,33 @@ export class SessionService {
         throw error;
       }
 
+      const attemptNum = Number(existingActive.attempt_number || existingActive.attemptNumber || 1);
+      const allocResult = await allocateQuestionsForStudent({
+        test,
+        studentId: existingActive.student_id || studentId,
+        studentEmail: existingActive.student_email || studentEmail,
+        sessionId: existingActive.id,
+        attemptNumber: attemptNum,
+      });
+
+      const sanitizedAllocated = allocResult.allocatedQuestions.map((q) => sanitizeQuestionForRole(q, 'STUDENT'));
+      existingActive.allocated_question_ids = allocResult.allocatedQuestionIds;
+      existingActive.allocatedQuestionIds = allocResult.allocatedQuestionIds;
+      existingActive.questionOrder = allocResult.allocatedQuestionIds;
+      existingActive.question_order = allocResult.allocatedQuestionIds;
+      existingActive.allocated_easy_count = allocResult.counts.easy;
+      existingActive.allocatedEasyCount = allocResult.counts.easy;
+      existingActive.allocated_medium_count = allocResult.counts.medium;
+      existingActive.allocatedMediumCount = allocResult.counts.medium;
+      existingActive.allocated_hard_count = allocResult.counts.hard;
+      existingActive.allocatedHardCount = allocResult.counts.hard;
+      existingActive.allocation_status = allocResult.allocation.allocation_status;
+      existingActive.allocationStatus = allocResult.allocation.allocation_status;
+      existingActive.allocated_at = allocResult.allocation.allocated_at;
+      existingActive.allocatedAt = allocResult.allocation.allocated_at;
+      existingActive.total_marks = allocResult.totalMarks;
+      existingActive.totalPoints = allocResult.totalMarks;
+
       existingActive.connection_status = 'connected';
       existingActive.last_heartbeat = now.toISOString();
       existingActive.last_seen_at = now.toISOString();
@@ -186,9 +224,12 @@ export class SessionService {
       return {
         session: {
           ...existingActive,
+          allocatedQuestions: sanitizedAllocated,
+          allocated_questions: sanitizedAllocated,
           remaining_seconds: remainingTime,
           remainingSec: remainingTime,
         },
+        allocatedQuestions: sanitizedAllocated,
         isRestored: true,
         serverTime: now.toISOString(),
       };
@@ -217,17 +258,36 @@ export class SessionService {
       throw error;
     }
 
-    // 3. Compute absolute server end time based on test duration
+    // 3. Compute attempt number & perform transactional randomized question allocation BEFORE session creation
+    const priorSessions = memoryStore.sessions.filter(
+      (s) =>
+        (s.test_id === testId || s.assessmentId === testId) &&
+        (s.student_id === studentId || s.candidateId === studentId || (normalizedEmail && (s.student_email?.toLowerCase() === normalizedEmail || s.candidateEmail?.toLowerCase() === normalizedEmail)))
+    );
+    const attemptNumber = priorSessions.length + 1;
     const durationMinutes = Number(test.duration_minutes || test.durationMinutes || test.duration || 60);
     const startedAt = now.toISOString();
     const endTime = new Date(now.getTime() + durationMinutes * 60000).toISOString();
     const sessionId = `sess-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
 
-    const calculatedTotalMarks = getAuthoritativeAssessmentMaxMarks(
+    const allocResult = await allocateQuestionsForStudent({
       test,
-      memoryStore.questions,
-      memoryStore.testcases
+      studentId,
+      studentEmail,
+      sessionId,
+      attemptNumber,
+    });
+    const sanitizedAllocated = allocResult.allocatedQuestions.map((q) => sanitizeQuestionForRole(q, 'STUDENT'));
+    const calculatedTotalMarks = allocResult.totalMarks;
+
+    const studentUser = memoryStore.users.find(
+      (u) => u.id === studentId || (normalizedEmail && (u.email || '').toLowerCase() === normalizedEmail)
     );
+    const registerNo =
+      studentUser?.register_number ||
+      studentUser?.registerNumber ||
+      studentUser?.registerNo ||
+      '';
 
     const newSession = {
       id: sessionId,
@@ -237,9 +297,12 @@ export class SessionService {
       candidateId: studentId,
       candidateName: studentName,
       candidateEmail: studentEmail,
+      candidateRegisterNo: registerNo,
       test_id: testId,
       assessmentId: testId,
       test_title: test.title,
+      attempt_number: attemptNumber,
+      attemptNumber,
       status: 'ACTIVE',
       attempt_status: 'IN_PROGRESS',
       assessment_status: String(test.status || 'ACTIVE').toUpperCase(),
@@ -250,8 +313,23 @@ export class SessionService {
       connection_status: 'connected',
       last_heartbeat: startedAt,
       last_seen_at: startedAt,
+      allocated_question_ids: allocResult.allocatedQuestionIds,
+      allocatedQuestionIds: allocResult.allocatedQuestionIds,
+      question_order: allocResult.allocatedQuestionIds,
+      questionOrder: allocResult.allocatedQuestionIds,
+      allocated_easy_count: allocResult.counts.easy,
+      allocatedEasyCount: allocResult.counts.easy,
+      allocated_medium_count: allocResult.counts.medium,
+      allocatedMediumCount: allocResult.counts.medium,
+      allocated_hard_count: allocResult.counts.hard,
+      allocatedHardCount: allocResult.counts.hard,
+      allocation_status: allocResult.allocation.allocation_status,
+      allocationStatus: allocResult.allocation.allocation_status,
+      allocated_at: allocResult.allocation.allocated_at,
+      allocatedAt: allocResult.allocation.allocated_at,
       score: 0,
       total_marks: calculatedTotalMarks,
+      totalPoints: calculatedTotalMarks,
       percentage: 0,
       warnings_count: 0,
       created_at: startedAt,
@@ -271,11 +349,18 @@ export class SessionService {
           candidate_id: newSession.student_id,
           candidate_email: newSession.student_email,
           candidate_name: newSession.student_name,
+          candidate_register_no: registerNo || null,
           status: newSession.status,
           attempt_status: newSession.attempt_status,
           started_at: newSession.started_at,
           last_heartbeat: newSession.last_heartbeat,
           last_seen_at: newSession.last_seen_at,
+          allocated_question_ids: newSession.allocated_question_ids,
+          allocated_easy_count: newSession.allocated_easy_count,
+          allocated_medium_count: newSession.allocated_medium_count,
+          allocated_hard_count: newSession.allocated_hard_count,
+          allocation_status: newSession.allocation_status,
+          allocated_at: newSession.allocated_at,
           final_score: newSession.score,
           total_points: newSession.total_marks,
           data: newSession,
@@ -289,14 +374,17 @@ export class SessionService {
       }
     }
 
-    logger.info(`Created active session ${sessionId} for student ${studentId} on test ${testId}. End time: ${endTime}`);
+    logger.info(`Created active session ${sessionId} for student ${studentId} on test ${testId} with ${allocResult.allocatedQuestionIds.length} allocated questions.`);
 
     return {
       session: {
         ...newSession,
+        allocatedQuestions: sanitizedAllocated,
+        allocated_questions: sanitizedAllocated,
         remaining_seconds: durationMinutes * 60,
         remainingSec: durationMinutes * 60,
       },
+      allocatedQuestions: sanitizedAllocated,
       isRestored: false,
       serverTime: startedAt,
     };

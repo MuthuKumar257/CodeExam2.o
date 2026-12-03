@@ -1,10 +1,16 @@
 import { RankingService } from '../services/rankingService.js';
-import { isStudentUser } from '../middleware/authMiddleware.js';
 import { sendSuccess, sendPaginated, sendError } from '../utils/response.js';
+
+function isPrivilegedViewer(user) {
+  return ['ADMIN', 'FACULTY'].includes(String(user?.role || '').toUpperCase());
+}
 
 export class RankingController {
   static async getRankings(req, res, next) {
     try {
+      if (!isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied. Leaderboards and rankings are disabled for students.', 403, 'FORBIDDEN', req.requestId);
+      }
       const { page = 1, limit = 50 } = req.query;
       const p = Math.max(1, Number(page));
       const l = Math.max(1, Number(limit));
@@ -19,6 +25,9 @@ export class RankingController {
 
   static async getTestRankings(req, res, next) {
     try {
+      if (!isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied. Leaderboards and rankings are disabled for students.', 403, 'FORBIDDEN', req.requestId);
+      }
       const { page = 1, limit = 50 } = req.query;
       const p = Math.max(1, Number(page));
       const l = Math.max(1, Number(limit));
@@ -33,9 +42,8 @@ export class RankingController {
 
   static async getStudentRank(req, res, next) {
     try {
-      const isStudent = isStudentUser(req.user);
-      if (isStudent && req.params.studentId !== req.user.id && req.params.studentId !== req.user.email) {
-        return sendError(res, 'Access denied. You can only view your own ranking.', 403, 'FORBIDDEN', req.requestId);
+      if (!isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied. Rankings are disabled for students.', 403, 'FORBIDDEN', req.requestId);
       }
       const rank = await RankingService.getStudentRank(req.params.studentId);
       if (!rank) {

@@ -155,21 +155,33 @@ export function getAuthoritativeQuestionMaxMarks(question, testcases = [], test 
   return 20;
 }
 
-export function getAuthoritativeAssessmentMaxMarks(test, questions = [], testcases = []) {
+export function getAuthoritativeAssessmentMaxMarks(test, questions = [], testcases = [], allocatedQuestionIds = null) {
   if (!test) return 100;
-  const testQuestionIds = Array.isArray(test.question_ids) ? test.question_ids : [];
-  const isEqualMarks = Boolean(test.is_equal_marks ?? test.isEqualMarks ?? true);
+  const allocatedList = Array.isArray(allocatedQuestionIds) && allocatedQuestionIds.length > 0
+    ? allocatedQuestionIds
+    : null;
+  const testQuestionIds = allocatedList
+    || (Array.isArray(test.question_ids) && test.question_ids.length > 0
+      ? test.question_ids
+      : Array.isArray(test.questionIds) && test.questionIds.length > 0
+      ? test.questionIds
+      : Array.isArray(test.questions)
+      ? test.questions.map((q) => (typeof q === 'string' ? q : q?.id)).filter(Boolean)
+      : []);
+  const isEqualMarks = Boolean(test.is_equal_marks ?? test.isEqualMarks ?? false);
   if (isEqualMarks) {
     const marksPerQ = Number(test.marks_per_question ?? test.marksPerQuestion);
-    if (Number.isFinite(marksPerQ) && marksPerQ > 0 && testQuestionIds.length > 0) {
-      return roundMarks(testQuestionIds.length * marksPerQ);
+    const questionCount = testQuestionIds.length || Number(test.total_questions_count ?? test.totalQuestionsCount ?? test.questions_per_candidate ?? test.questionsPerCandidate ?? 0);
+    if (Number.isFinite(marksPerQ) && marksPerQ > 0 && questionCount > 0) {
+      return roundMarks(questionCount * marksPerQ);
     }
   }
 
   if (testQuestionIds.length > 0) {
     let sum = 0;
     for (const qId of testQuestionIds) {
-      const qObj = questions.find((x) => x.id === qId);
+      const qObj = questions.find((x) => x.id === qId)
+        || (Array.isArray(test.questions) ? test.questions.find((x) => typeof x === 'object' && x?.id === qId) : null);
       const qTcs = testcases.filter((tc) => tc.question_id === qId);
       sum += getAuthoritativeQuestionMaxMarks(qObj, qTcs, test);
     }

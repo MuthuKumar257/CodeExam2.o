@@ -34,6 +34,8 @@ import { logger } from './utils/logger.js';
 import { SessionService } from './services/sessionService.js';
 import { sendError, sendSuccess } from './utils/response.js';
 import { logStartupDiagnostics, auditToolchains } from './services/compilerRegistry.js';
+import { isDriveConfigured } from './services/googleDriveService.js';
+import { resumePendingUploads } from './services/recordingService.js';
 
 dotenv.config();
 
@@ -294,6 +296,12 @@ async function startServer() {
   // aborts startup instead of returning an empty in-memory view as success.
   await syncFromSupabaseOnStartup();
   await logStartupDiagnostics();
+
+  if (isDriveConfigured()) {
+    resumePendingUploads().catch((resumeErr) => {
+      logger.warn(`[RecordingService] Startup pending upload resume warning: ${resumeErr.message}`);
+    });
+  }
 
   return new Promise((resolve) => {
     server.listen(PORT, () => {

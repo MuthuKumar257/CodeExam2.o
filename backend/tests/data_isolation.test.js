@@ -63,6 +63,13 @@ test('Student Results and History Data Isolation Suite', async (t) => {
       total_marks: 100,
       status: 'PUBLISHED',
       is_deleted: false,
+      leaderboard: [{ student_name: 'PEER_NAME_SECRET', score: 98 }],
+      results: [{ student_id: studentB.id, score: 98 }],
+      statistics: { highestScore: 98 },
+      data: {
+        candidate_results: [{ student_id: studentB.id, score: 98 }],
+        aggregate_statistics: { highestScore: 98 },
+      },
     });
   }
 
@@ -80,6 +87,12 @@ test('Student Results and History Data Isolation Suite', async (t) => {
     state: 'SUBMITTED',
     score: 85,
     total_marks: 100,
+    data: {
+      score: 85,
+      final_score: 85,
+      question_results: [{ question_id: 'q-iso-1', score: 40 }],
+      result: { score: 85 },
+    },
     started_at: '2026-10-01T10:00:00.000Z',
     end_time: '2026-10-01T11:00:00.000Z',
     submitted_at: '2026-10-01T10:45:00.000Z',
@@ -109,7 +122,10 @@ test('Student Results and History Data Isolation Suite', async (t) => {
   };
 
   memoryStore.sessions = memoryStore.sessions.filter(
-    (s) => s.id !== sessionA.id && s.id !== sessionB.id
+    (s) =>
+      s.id !== sessionA.id &&
+      s.id !== sessionB.id &&
+      String(s.test_id || s.assessmentId || '') !== testId
   );
   memoryStore.sessions.push(sessionA, sessionB);
 
@@ -125,6 +141,11 @@ test('Student Results and History Data Isolation Suite', async (t) => {
     score: 40,
     max_score: 50,
     status: 'ACCEPTED',
+    data: {
+      score: 40,
+      test_case_results: [{ passed: true, marks_awarded: 40 }],
+      results: [{ score: 40 }],
+    },
     submitted_at: '2026-10-01T10:20:00.000Z',
   };
 
@@ -143,7 +164,10 @@ test('Student Results and History Data Isolation Suite', async (t) => {
   };
 
   memoryStore.submissions = memoryStore.submissions.filter(
-    (s) => s.id !== submissionA.id && s.id !== submissionB.id
+    (s) =>
+      s.id !== submissionA.id &&
+      s.id !== submissionB.id &&
+      String(s.test_id || s.assessmentId || '') !== testId
   );
   memoryStore.submissions.push(submissionA, submissionB);
 
@@ -183,6 +207,11 @@ test('Student Results and History Data Isolation Suite', async (t) => {
     assert.ok(Array.isArray(json.data));
     assert.ok(json.data.some((s) => s.id === sessionA.id));
     assert.ok(!json.data.some((s) => s.id === sessionB.id), 'Must not contain Student B session');
+    const ownSession = json.data.find((s) => s.id === sessionA.id);
+    assert.equal(ownSession.score, null);
+    assert.equal(ownSession.data.score, null);
+    assert.equal(ownSession.data.result, undefined);
+    assert.equal(ownSession.data.question_results, undefined);
   });
 
   await t.test('3. Student B querying their own history receives only their own records', async () => {
@@ -299,6 +328,166 @@ test('Student Results and History Data Isolation Suite', async (t) => {
       headers: { Authorization: `Bearer ${tokenFaculty}` },
     });
     assert.equal(resFacSess.status, 200);
+  });
+
+  await t.test('15. Students cannot read result data before publication', async () => {
+    const assessmentRes = await fetch(`${baseUrl}/api/tests/${testId}`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(assessmentRes.status, 200);
+    const assessmentText = JSON.stringify(await assessmentRes.json());
+    assert.equal(assessmentText.includes('PEER_NAME_SECRET'), false);
+    assert.equal(assessmentText.includes('aggregate_statistics'), false);
+
+    const resultRes = await fetch(`${baseUrl}/api/tests/${testId}/my-result`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(resultRes.status, 200);
+    const result = await resultRes.json();
+    assert.equal(result.data.resultsPublished, false);
+    assert.equal(result.data.message, 'Results not yet published');
+    assert.equal('score' in result.data, false);
+    assert.equal('statistics' in result.data, false);
+
+    const submissionRes = await fetch(`${baseUrl}/api/submissions/${submissionA.id}`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    const submission = (await submissionRes.json()).data;
+    assert.equal(submission.data.score, null);
+    assert.equal(submission.data.test_case_results, undefined);
+    assert.equal(submission.data.results, undefined);
+
+    const statsRes = await fetch(`${baseUrl}/api/tests/${testId}/statistics`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(statsRes.status, 403);
+    assert.equal((await statsRes.json()).errorCode, 'RESULTS_NOT_PUBLISHED');
+  });
+
+  await t.test('16. Generic student writes cannot expose or alter other result records', async () => {
+    const ownSessionRes = await fetch(`${baseUrl}/api/db/save`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        table: 'sessions',
+        id: sessionA.id,
+        data: { ...sessionA, score: 999, student_id: studentA.id },
+      }),
+    });
+    assert.equal(ownSessionRes.status, 200);
+    const ownSession = (await ownSessionRes.json()).data.saved;
+    assert.equal(ownSession.score, null);
+    assert.equal(ownSession.data.score, null);
+    assert.equal(memoryStore.sessions.find((session) => session.id === sessionA.id).score, 85);
+
+    const peerSessionRes = await fetch(`${baseUrl}/api/db/save`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        table: 'sessions',
+        id: sessionB.id,
+        data: { ...sessionB, student_id: studentA.id },
+      }),
+    });
+    assert.equal(peerSessionRes.status, 403);
+
+    const peerSubmissionRes = await fetch(`${baseUrl}/api/db/save`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        table: 'submissions',
+        id: submissionB.id,
+        data: { ...submissionB, student_id: studentA.id },
+      }),
+    });
+    assert.equal(peerSubmissionRes.status, 403);
+
+    const fakeResultRes = await fetch(`${baseUrl}/api/db/save`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        table: 'results',
+        id: sessionA.id,
+        data: { student_id: studentA.id, score: 100 },
+      }),
+    });
+    assert.equal(fakeResultRes.status, 403);
+  });
+
+  await t.test('17. Publication exposes only the student result and three anonymous aggregates', async () => {
+    memoryStore.sessions.push(
+      {
+        ...sessionA,
+        id: 'sess-alice-older',
+        score: 20,
+        submitted_at: '2026-09-01T10:45:00.000Z',
+      },
+      {
+        ...sessionA,
+        id: 'sess-incomplete',
+        student_id: 'student-incomplete',
+        candidateId: 'student-incomplete',
+        status: 'ACTIVE',
+        score: 100,
+      },
+      {
+        ...sessionA,
+        id: 'sess-disqualified',
+        student_id: 'student-disqualified',
+        candidateId: 'student-disqualified',
+        status: 'DISQUALIFIED',
+        score: 100,
+      }
+    );
+
+    const publishRes = await fetch(`${baseUrl}/api/tests/${testId}/publish-results`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${tokenAdmin}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resultsPublished: true }),
+    });
+    assert.equal(publishRes.status, 200);
+
+    const resultRes = await fetch(`${baseUrl}/api/tests/${testId}/my-result`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    const result = (await resultRes.json()).data;
+    assert.equal(result.resultsPublished, true);
+    assert.equal(result.marksObtained, 85);
+    assert.equal(result.maxMarks, 100);
+    assert.equal(result.statistics.lowestScore, 85);
+    assert.equal(result.statistics.averageScore, 88.5);
+    assert.equal(result.statistics.highestScore, 92);
+    assert.equal('student_id' in result, false);
+    assert.equal('student_name' in result, false);
+
+    const statsRes = await fetch(`${baseUrl}/api/tests/${testId}/statistics`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    const stats = (await statsRes.json()).data;
+    assert.deepEqual(Object.keys(stats).sort(), ['averageScore', 'highestScore', 'lowestScore']);
+    assert.deepEqual(stats, { lowestScore: 85, averageScore: 88.5, highestScore: 92 });
+
+    const crossStudentRes = await fetch(`${baseUrl}/api/tests/${testId}/my-result?studentId=${studentB.id}`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(crossStudentRes.status, 403);
+  });
+
+  await t.test('18. Admins can unpublish results and student score access closes again', async () => {
+    const response = await fetch(`${baseUrl}/api/tests/${testId}/publish-results`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${tokenAdmin}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resultsPublished: false }),
+    });
+    assert.equal(response.status, 200);
+
+    const resultRes = await fetch(`${baseUrl}/api/tests/${testId}/my-result`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    const result = (await resultRes.json()).data;
+    assert.equal(result.resultsPublished, false);
+    assert.equal('marksObtained' in result, false);
+    assert.equal('statistics' in result, false);
   });
 });
 

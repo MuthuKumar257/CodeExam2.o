@@ -219,15 +219,24 @@ export class SubmissionService {
     }
 
     // Atomically recalculate session score:
-    // Session score = SUM of scores for the latest submission of each question in this test
+    // Session score = SUM of scores for the latest submission of each allocated question in this test
     if (sessionId) {
       const session = memoryStore.sessions.find((s) => s.id === sessionId);
       if (session) {
+        const allocatedList =
+          Array.isArray(session.allocated_question_ids) && session.allocated_question_ids.length > 0
+            ? session.allocated_question_ids
+            : Array.isArray(session.questionOrder) && session.questionOrder.length > 0
+            ? session.questionOrder
+            : null;
+        const allocatedSet = allocatedList ? new Set(allocatedList.map(String)) : null;
+
         const studentTestSubmissions = memoryStore.submissions.filter(
           (s) => s.student_id === studentId && s.test_id === testId
         );
         const questionScoreMap = new Map();
         for (const sub of studentTestSubmissions) {
+          if (allocatedSet && !allocatedSet.has(String(sub.question_id))) continue;
           questionScoreMap.set(sub.question_id, Number(sub.score || 0));
         }
 
@@ -236,9 +245,9 @@ export class SubmissionService {
           totalSessionScore += sScore;
         }
 
-        // Determine authoritative maximum marks for the assessment
+        // Determine authoritative maximum marks from allocated questions
         const assessmentTotalMarks = test
-          ? getAuthoritativeAssessmentMaxMarks(test, memoryStore.questions, memoryStore.testcases)
+          ? getAuthoritativeAssessmentMaxMarks(test, memoryStore.questions, memoryStore.testcases, allocatedList)
           : roundMarks(session.total_marks || 100);
 
         session.score = Math.min(roundMarks(totalSessionScore), assessmentTotalMarks);

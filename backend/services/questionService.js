@@ -1,6 +1,7 @@
 import { memoryStore, supabase, isSupabaseConfigured, savePersistentStore } from './supabaseService.js';
 import { logger } from '../utils/logger.js';
 import { validateQuestionTestCaseMarks, isHiddenTestCase, hasConfiguredMark } from './scoringService.js';
+import { normalizeDifficulty, getStudentAllocatedQuestionIds } from './allocationService.js';
 
 const QUESTION_ID_REGEX = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const BULK_DELETE_CHUNK_SIZE = 100;
@@ -50,7 +51,11 @@ export function sanitizeQuestionForRole(rawQuestion, role = 'STUDENT') {
 
 function normalizeQuestionRow(q) {
   if (!q || typeof q !== 'object') return q;
-  return q.data && typeof q.data === 'object' ? { ...q.data, ...q } : q;
+  const unpacked = q.data && typeof q.data === 'object' ? { ...q.data, ...q } : { ...q };
+  return {
+    ...unpacked,
+    difficulty: normalizeDifficulty(unpacked.difficulty, { fallback: 'EASY' }),
+  };
 }
 
 async function deleteQuestionRowsFromSupabase(ids) {
@@ -96,13 +101,44 @@ function normalizeTestcases(questionId, cases) {
 }
 
 export class QuestionService {
-  static async listQuestions(role = 'STUDENT', { page = 1, limit = 50, difficulty } = {}) {
+  static async listQuestions(role = 'STUDENT', { page = 1, limit = 50, difficulty, user = null } = {}) {
     const p = Math.max(1, Number(page));
     const l = Math.max(1, Number(limit));
+    const privileged = isPrivilegedRole(role);
+
+    if (!privileged) {
+      const allocatedIds = getStudentAllocatedQuestionIds(user?.id, user?.email);
+      if (allocatedIds.size === 0) {
+        return {
+          data: [],
+          pagination: { page: p, limit: l, total: 0, hasMore: false },
+        };
+      }
+      let studentQuestions = memoryStore.questions.filter((q) => allocatedIds.has(String(q.id)));
+      if (difficulty) {
+        studentQuestions = studentQuestions.filter(
+          (q) => normalizeDifficulty(q.difficulty) === normalizeDifficulty(difficulty)
+        );
+      }
+      const total = studentQuestions.length;
+      const startIndex = (p - 1) * l;
+      const paginated = studentQuestions.slice(startIndex, startIndex + l).map((q) => {
+        const allTestcases = memoryStore.testcases.filter((tc) => tc.question_id === q.id);
+        return sanitizeQuestionForRole({
+          ...q,
+          total_testcases: allTestcases.length,
+          public_testcases: allTestcases.filter((tc) => !tc.is_hidden),
+        }, role);
+      });
+      return {
+        data: paginated,
+        pagination: { page: p, limit: l, total, hasMore: p * l < total },
+      };
+    }
 
     let questions = memoryStore.questions;
     if (difficulty) {
-      questions = questions.filter((q) => q.difficulty?.toUpperCase() === difficulty.toUpperCase());
+      questions = questions.filter((q) => normalizeDifficulty(q.difficulty) === normalizeDifficulty(difficulty));
     }
 
     if (isSupabaseConfigured && supabase) {
@@ -207,6 +243,8 @@ export class QuestionService {
       });
     }
 
+    const normalizedDifficulty = normalizeDifficulty(data.difficulty, { strict: true, fallback: 'EASY' });
+
     const newQuestion = {
       ...data,
       id,
@@ -215,7 +253,7 @@ export class QuestionService {
       input_format: data.input_format || data.inputFormat || '',
       output_format: data.output_format || data.outputFormat || '',
       constraints: data.constraints || '',
-      difficulty: data.difficulty || 'MEDIUM',
+      difficulty: normalizedDifficulty,
       marks: maxMarks,
       points: maxMarks,
       created_at: new Date().toISOString(),
@@ -277,10 +315,15 @@ export class QuestionService {
       });
     }
 
+    const normalizedDifficulty = data.difficulty !== undefined
+      ? normalizeDifficulty(data.difficulty, { strict: true, fallback: existing.difficulty || 'EASY' })
+      : normalizeDifficulty(existing.difficulty, { fallback: 'EASY' });
+
     const updated = {
       ...existing,
       ...data,
       id,
+      difficulty: normalizedDifficulty,
       marks: maxMarks,
       points: maxMarks,
       updated_at: new Date().toISOString(),

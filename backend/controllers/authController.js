@@ -65,30 +65,57 @@ export class AuthController {
         } catch {}
       }
 
-      if (!user) {
+      let isAuthenticated = false;
+      let supabaseAuthUser = null;
+
+      if (user && typeof user.password === 'string' && user.password.startsWith('$2')) {
+        isAuthenticated = await bcrypt.compare(password, user.password).catch(() => false);
+      }
+
+      const authEmail = user?.email || (rawIdentifier.includes('@') ? normalizedEmail : '');
+      if (!isAuthenticated && isSupabaseConfigured && supabase && authEmail) {
+        try {
+          const { data: sbData, error: sbError } = await supabase.auth.signInWithPassword({
+            email: authEmail,
+            password,
+          });
+          if (!sbError && sbData?.user) {
+            isAuthenticated = true;
+            supabaseAuthUser = sbData.user;
+            if (!user) {
+              user = await UserService.findUserByNormalizedEmail(UserService.normalizeEmail(sbData.user.email)) || {
+                id: sbData.user.id,
+                auth_user_id: sbData.user.id,
+                name: sbData.user.user_metadata?.name || sbData.user.user_metadata?.full_name || sbData.user.email,
+                email: sbData.user.email,
+                email_normalized: UserService.normalizeEmail(sbData.user.email),
+                role: (sbData.user.user_metadata?.role || sbData.user.app_metadata?.role || 'STUDENT').toUpperCase(),
+                register_number: sbData.user.user_metadata?.register_number || '',
+                department: sbData.user.user_metadata?.department || 'Computer Science & Engineering',
+                institution_id: 'inst-01',
+                created_at: sbData.user.created_at || new Date().toISOString(),
+              };
+            }
+          }
+        } catch {}
+      }
+
+      if (!user || !isAuthenticated) {
         return sendError(res, 'Invalid email or password credentials.', 401, 'INVALID_CREDENTIALS');
       }
 
-      const isMatch = typeof user.password === 'string'
-        ? await bcrypt.compare(password, user.password).catch(() => false)
-        : false;
-      const isPlainMatch =
-        (typeof user.password === 'string' && password === user.password) ||
-        (typeof user.rawPassword === 'string' && password === user.rawPassword);
-      const isDemoMatch =
-        password === 'password' ||
-        password === 'Student@123' ||
-        password === 'Admin@123' ||
-        password === 'Faculty@123';
-
-      if (!isMatch && !isPlainMatch && !isDemoMatch) {
-        return sendError(res, 'Invalid email or password credentials.', 401, 'INVALID_CREDENTIALS');
+      if (supabaseAuthUser && !user.auth_user_id) {
+        user.auth_user_id = supabaseAuthUser.id;
+        if (isSupabaseConfigured && supabase && user.id) {
+          supabase.from('users').update({ auth_user_id: supabaseAuthUser.id, updated_at: new Date().toISOString() }).eq('id', user.id).catch(() => {});
+        }
       }
 
       const role = String(user.role || 'STUDENT').toUpperCase();
       const token = jwt.sign(
         {
           id: user.id,
+          auth_user_id: user.auth_user_id || supabaseAuthUser?.id || undefined,
           name: user.name,
           email: user.email,
           email_normalized: user.email_normalized || UserService.normalizeEmail(user.email),
@@ -100,7 +127,7 @@ export class AuthController {
         { expiresIn: '7d' }
       );
 
-      const { password: _, rawPassword: __, ...safeUser } = user;
+      const { password: _, rawPassword: __, tempPassword: ___, ...safeUser } = user;
       return sendSuccess(res, { user: safeUser, token }, 'Login successful.');
     } catch (err) {
       next(err);
@@ -164,7 +191,7 @@ export class AuthController {
         return sendSuccess(res, req.user);
       }
 
-      const { password: _, ...safeUser } = user;
+      const { password: _, rawPassword: __, tempPassword: ___, ...safeUser } = user;
       return sendSuccess(res, safeUser);
     } catch (err) {
       next(err);
@@ -173,23 +200,54 @@ export class AuthController {
 
   static async issueSessionToken(req, res, next) {
     try {
-      const { userId, email, registerNumber, register_number } = req.body || {};
+      const { userId, email, registerNumber, register_number, supabaseAccessToken } = req.body || {};
       const targetId = (userId || '').trim();
       const targetEmail = (email || '').trim().toLowerCase();
       const targetReg = (registerNumber || register_number || '').trim();
 
+      let verifiedSupabaseUser = null;
+      const candidateSbToken = typeof supabaseAccessToken === 'string'
+        ? supabaseAccessToken.trim()
+        : (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : '');
+
+      if (candidateSbToken && isSupabaseConfigured && supabase) {
+        try {
+          const { data: sbUserData, error: sbErr } = await supabase.auth.getUser(candidateSbToken);
+          if (!sbErr && sbUserData?.user) {
+            verifiedSupabaseUser = sbUserData.user;
+          }
+        } catch {}
+      }
+
+      if (process.env.NODE_ENV === 'production' && !req.user && !verifiedSupabaseUser) {
+        return sendError(res, 'Valid authenticated session is required to issue a session token.', 401, 'UNAUTHORIZED');
+      }
+
       let user = null;
-      if (targetId) {
-        user = await UserService.findUserById(targetId);
-      }
-      if (!user && targetEmail) {
-        user = await UserService.findUserByNormalizedEmail(targetEmail);
-      }
-      if (!user && targetReg) {
-        user = await UserService.findUserByRegisterNumber(targetReg);
-      }
-      if (!user && req.user) {
-        user = req.user;
+      if (verifiedSupabaseUser) {
+        const verifiedEmail = UserService.normalizeEmail(verifiedSupabaseUser.email);
+        user = (verifiedEmail && await UserService.findUserByNormalizedEmail(verifiedEmail))
+          || await UserService.findUserById(verifiedSupabaseUser.id)
+          || {
+            id: verifiedSupabaseUser.id,
+            auth_user_id: verifiedSupabaseUser.id,
+            name: verifiedSupabaseUser.user_metadata?.name || verifiedSupabaseUser.email,
+            email: verifiedSupabaseUser.email,
+            role: (verifiedSupabaseUser.user_metadata?.role || 'STUDENT').toUpperCase(),
+          };
+      } else {
+        if (targetId) {
+          user = await UserService.findUserById(targetId);
+        }
+        if (!user && targetEmail) {
+          user = await UserService.findUserByNormalizedEmail(targetEmail);
+        }
+        if (!user && targetReg) {
+          user = await UserService.findUserByRegisterNumber(targetReg);
+        }
+        if (!user && req.user) {
+          user = req.user;
+        }
       }
       if (!user) {
         return sendError(res, 'User identity could not be resolved.', 404, 'USER_NOT_FOUND');

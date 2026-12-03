@@ -38,6 +38,7 @@ import {
   Edit3,
 } from 'lucide-react';
 import { saveUserToFirestore, saveClassToFirestore, logAuditEntry } from '../../services/firebase';
+import { AdminRecordingsPanel } from './AdminRecordingsPanel';
 import {
   AnalyticsSummary,
   Assessment,
@@ -2276,7 +2277,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     );
   }
 
-  // 6. FACULTY AUDIT LOGS & HISTORY
+  // 6. PROCTORING RECORDINGS
+  if (activeSubNav === 'admin_recordings') {
+    return <AdminRecordingsPanel assessments={assessments} users={users} />;
+  }
+
+  // 7. FACULTY AUDIT LOGS & HISTORY
   if (activeSubNav === 'admin_audit_logs') {
     return (
       <FacultyAuditLogView

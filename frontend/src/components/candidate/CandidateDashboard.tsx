@@ -25,12 +25,15 @@ import {
   AlertTriangle,
   ArrowRight,
   Sparkles,
-  Trophy,
   FileText,
   Video,
   Monitor,
 } from 'lucide-react';
 import { Assessment, CandidateSession, Submission, Question, User } from '../../types';
+import {
+  AssessmentAggregateStatistics,
+  fetchAssessmentStatisticsApi,
+} from '../../services/api';
 import { UserAvatar } from '../common/UserAvatar';
 import {
   getAssessmentTotalMaxMarks,
@@ -235,7 +238,13 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
       const totalPoints = latestMetrics.maxScore;
       const latestScore = latestMetrics.score;
       const percentage = latestMetrics.percentage;
-      const canShowResults = asm.showResultsToStudents ?? asm.securitySettings?.showResultsToStudents ?? true;
+      const canShowResults = Boolean(
+        asm.resultsPublished ??
+        asm.results_published ??
+        asm.showResultsToStudents ??
+        asm.securitySettings?.showResultsToStudents ??
+        false
+      );
 
       let statusCategory: 'UPCOMING' | 'AVAILABLE' | 'IN_PROGRESS' | 'COMPLETED' | 'CLOSED';
       if (hasActiveInProg) {
@@ -276,7 +285,7 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
     return map;
   }, [uniqueAssessments, sessions, submissions, questions, effectiveUserId, currentUser, currentTime]);
 
-  // Overall Performance Statistics
+  // Aggregate only this student's published assessment results.
   const overallStats = useMemo(() => {
     let totalAssigned = uniqueAssessments.length;
     let completedCount = 0;
@@ -292,8 +301,10 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
 
       if (meta.attemptsUsed > 0) {
         completedCount++;
-        totalEarnedScore += meta.latestScore;
-        totalPossibleScore += meta.totalPoints;
+        if (meta.canShowResults) {
+          totalEarnedScore += meta.latestScore;
+          totalPossibleScore += meta.totalPoints;
+        }
       }
       if (meta.activeInProgSession) {
         inProgressCount++;
@@ -309,22 +320,6 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
     const averagePercentage =
       totalPossibleScore > 0 ? Math.round((totalEarnedScore / totalPossibleScore) * 100) : 0;
 
-    let tier = {
-      label: 'Not Started',
-      badgeClass: 'bg-slate-800 text-slate-400 border-slate-700',
-    };
-    if (completedCount > 0) {
-      if (averagePercentage >= 90) {
-        tier = { label: 'Outstanding (Tier A+)', badgeClass: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30' };
-      } else if (averagePercentage >= 75) {
-        tier = { label: 'Proficient (Tier A)', badgeClass: 'bg-indigo-500/10 text-indigo-400 border-indigo-500/30' };
-      } else if (averagePercentage >= 50) {
-        tier = { label: 'Satisfactory (Tier B)', badgeClass: 'bg-amber-500/10 text-amber-400 border-amber-500/30' };
-      } else {
-        tier = { label: 'Needs Practice', badgeClass: 'bg-rose-500/10 text-rose-400 border-rose-500/30' };
-      }
-    }
-
     return {
       totalAssigned,
       completedCount,
@@ -334,7 +329,35 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
       totalEarnedScore,
       totalPossibleScore,
       averagePercentage,
-      tier,
+    };
+  }, [uniqueAssessments, assessmentMetaMap]);
+
+  const [statsByAssessmentId, setStatsByAssessmentId] = useState<Record<string, AssessmentAggregateStatistics>>({});
+
+  useEffect(() => {
+    const publishedIds = uniqueAssessments
+      .filter((asm) => {
+        const meta = assessmentMetaMap.get(asm.id);
+        return Boolean(meta?.canShowResults);
+      })
+      .map((asm) => asm.id);
+
+    if (publishedIds.length === 0) return;
+
+    let cancelled = false;
+    publishedIds.forEach((asmId) => {
+      fetchAssessmentStatisticsApi(asmId)
+        .then((res) => {
+          if (!cancelled && res?.data) {
+            setStatsByAssessmentId((prev) => ({ ...prev, [asmId]: res.data }));
+          }
+        })
+        .catch((error) => {
+          if (!cancelled) console.warn(`Unable to load published assessment statistics for ${asmId}:`, error);
+        });
+    });
+    return () => {
+      cancelled = true;
     };
   }, [uniqueAssessments, assessmentMetaMap]);
 
@@ -450,20 +473,8 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
             </div>
           </div>
 
-          {/* Quick Action Navigation Links */}
+          {/* Quick Action Links */}
           <div className="flex items-center gap-2 flex-wrap">
-            {onNavigateToTab && (
-              <>
-                <button
-                  onClick={() => onNavigateToTab('candidate_rankings')}
-                  className="flex items-center space-x-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#1e1e24] text-zinc-300 hover:text-white border border-white/10 hover:border-amber-500/40 hover:bg-white/5 cursor-pointer transition shadow-sm"
-                  title="View class performance and rankings"
-                >
-                  <Trophy className="w-4 h-4 text-amber-400" />
-                  <span>Leaderboard</span>
-                </button>
-              </>
-            )}
             <button
               onClick={onOpenPrivacyNotice}
               className="flex items-center space-x-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-[#1e1e24] text-zinc-300 hover:text-white border border-white/10 hover:bg-white/5 cursor-pointer transition shadow-sm"
@@ -511,7 +522,7 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
           </div>
         </div>
 
-        {/* Card 3: Marks Obtained vs Max Possible */}
+        {/* Card 3: Marks Obtained vs Max Possible (Published only) */}
         <div className="p-4 rounded-xl bg-[#141417] border border-white/10 flex flex-col justify-between space-y-3">
           <div className="flex items-center justify-between text-zinc-400">
             <span className="text-xs font-medium uppercase tracking-wider text-zinc-400">Total Marks Earned</span>
@@ -519,29 +530,34 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
           </div>
           <div>
             <div className="text-2xl font-extrabold text-amber-300 font-mono">
-              {overallStats.totalEarnedScore}{' '}
-              <span className="text-sm font-normal text-zinc-400 font-sans">/ {overallStats.totalPossibleScore} pts</span>
+              {overallStats.totalPossibleScore > 0 ? (
+                <>
+                  {overallStats.totalEarnedScore}{' '}
+                  <span className="text-sm font-normal text-zinc-400 font-sans">/ {overallStats.totalPossibleScore} pts</span>
+                </>
+              ) : (
+                <span className="text-base text-zinc-400 font-sans font-semibold">--</span>
+              )}
             </div>
-            <p className="text-[11px] text-zinc-400 mt-0.5">Across completed evaluations</p>
+            <p className="text-[11px] text-zinc-400 mt-0.5">
+              {overallStats.totalPossibleScore > 0 ? 'Across published evaluations' : 'Published scores appear here'}
+            </p>
           </div>
         </div>
 
-        {/* Card 4: Average Score & Standing Tier */}
+        {/* Card 4: Average Score (Published only) */}
         <div className="p-4 rounded-xl bg-[#141417] border border-white/10 flex flex-col justify-between space-y-3">
           <div className="flex items-center justify-between text-zinc-400">
             <span className="text-xs font-medium uppercase tracking-wider text-zinc-400">Avg Performance</span>
             <BarChart3 className="w-4 h-4 text-indigo-400" />
           </div>
           <div>
-            <div className="flex items-baseline space-x-2">
-              <span className="text-2xl font-extrabold text-white font-display">
-                {overallStats.averagePercentage}%
-              </span>
-              <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${overallStats.tier.badgeClass}`}>
-                {overallStats.tier.label}
-              </span>
+            <div className="text-2xl font-extrabold text-white font-display">
+              {overallStats.totalPossibleScore > 0 ? `${overallStats.averagePercentage}%` : '--'}
             </div>
-            <p className="text-[11px] text-zinc-400 mt-0.5">Strict test case-based score</p>
+            <p className="text-[11px] text-zinc-400 mt-0.5">
+              {overallStats.totalPossibleScore > 0 ? 'Your published assessment average' : 'Awaiting result publication'}
+            </p>
           </div>
         </div>
       </div>
@@ -664,22 +680,10 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
                 </div>
                 <ul className="list-disc list-inside space-y-1 text-[11px] text-zinc-400">
                   <li>Verify that your register number and classroom are correctly registered with your faculty.</li>
-                  <li>Review proctoring and privacy guidelines by clicking <strong>System & Proctoring Rules</strong> above.</li>
-                  {onNavigateToTab && (
-                    <li>Check class scores and rankings in the <strong>Leaderboard</strong> tab.</li>
-                  )}
+                  <li>Review proctoring and privacy guidelines by clicking <strong>System &amp; Proctoring Rules</strong> above.</li>
+                  <li>Published scores and your individual results will appear here once authorized by faculty or admin.</li>
                 </ul>
               </div>
-              {onNavigateToTab && (
-                <div className="flex items-center justify-center gap-3 pt-2">
-                  <button
-                    onClick={() => onNavigateToTab('candidate_rankings')}
-                    className="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition cursor-pointer"
-                  >
-                    View Class Rankings
-                  </button>
-                </div>
-              )}
             </>
           ) : (
             <>
@@ -826,13 +830,44 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
                 <div className="pt-3 border-t border-white/10 space-y-3">
                   <div className="flex items-center justify-between text-xs text-zinc-400">
                     <span className="font-mono text-[11px]">By {asm.facultyName || 'Faculty'}</span>
-                    {(attemptsUsed > 0 || (meta.latestSession && latestScore > 0)) && canShowResults && (
-                      <span className="text-[11px] font-bold text-emerald-400 font-mono">
-                        {attemptsUsed > 1 ? `Latest Attempt (${attemptsUsed}): ` : attemptsUsed === 0 ? 'Evaluated: ' : 'Score: '}
-                        {latestScore}/{totalPoints} ({percentage}%)
-                      </span>
+                    {attemptsUsed > 0 && (
+                      canShowResults ? (
+                        <span className="text-[11px] font-bold text-emerald-400 font-mono">
+                          {attemptsUsed > 1 ? `Latest Attempt (${attemptsUsed}): ` : 'Score: '}
+                          {latestScore}/{totalPoints} ({percentage}%)
+                        </span>
+                      ) : (
+                        <span className="text-[11px] font-semibold text-amber-400 flex items-center gap-1">
+                          <Clock className="w-3 h-3" />
+                          Results not yet published
+                        </span>
+                      )
                     )}
                   </div>
+
+                  {/* Aggregate Assessment Statistics (ONLY when published) */}
+                  {canShowResults && statsByAssessmentId[asm.id] && (
+                    <div className="grid grid-cols-3 gap-2 pt-2 border-t border-white/5 text-center">
+                      <div className="bg-[#181820] rounded-lg px-2 py-1.5 border border-white/5">
+                        <div className="text-[10px] text-zinc-500 uppercase font-mono">Lowest</div>
+                        <div className="text-xs font-bold text-slate-200 font-mono">
+                          {statsByAssessmentId[asm.id].lowestScore ?? '—'}
+                        </div>
+                      </div>
+                      <div className="bg-[#181820] rounded-lg px-2 py-1.5 border border-white/5">
+                        <div className="text-[10px] text-zinc-500 uppercase font-mono">Average</div>
+                        <div className="text-xs font-bold text-indigo-300 font-mono">
+                          {statsByAssessmentId[asm.id].averageScore ?? '—'}
+                        </div>
+                      </div>
+                      <div className="bg-[#181820] rounded-lg px-2 py-1.5 border border-white/5">
+                        <div className="text-[10px] text-zinc-500 uppercase font-mono">Highest</div>
+                        <div className="text-xs font-bold text-emerald-300 font-mono">
+                          {statsByAssessmentId[asm.id].highestScore ?? '—'}
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Multi-attempt History Badges */}
                   {attemptsUsed > 1 && canShowResults && (
@@ -910,14 +945,14 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
                       </span>
                     )}
 
-                    {/* View Results & Analysis Button */}
-                    {attemptsUsed > 0 && canShowResults && onViewResults && (
+                    {/* View Results / Submission Status Button */}
+                    {attemptsUsed > 0 && onViewResults && (
                       <button
                         onClick={() => onViewResults(asm.id)}
                         className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-white/5 hover:bg-white/10 text-zinc-300 hover:text-white border border-white/10 transition cursor-pointer flex items-center space-x-1"
                       >
                         <Eye className="w-3.5 h-3.5 text-indigo-400" />
-                        <span>View Result</span>
+                        <span>{canShowResults ? 'View Result' : 'Submission Status'}</span>
                       </button>
                     )}
                   </div>

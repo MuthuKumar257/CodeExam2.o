@@ -26,6 +26,21 @@ export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
+export function getApiAuthHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const storedToken = typeof window !== 'undefined' ? localStorage.getItem('codeguard_auth_token') : null;
+  if (storedToken) {
+    headers['Authorization'] = `Bearer ${storedToken}`;
+  }
+  const localUser = getLocalStoredUser();
+  if (localUser?.id) {
+    headers['x-user-id'] = localUser.id;
+    if (localUser.role) headers['x-user-role'] = localUser.role;
+    if (localUser.institutionId) headers['x-user-institution'] = localUser.institutionId;
+  }
+  return headers;
+}
+
 async function request<T>(path: string, options: RequestOptions = {}, maxRetries: number = 2): Promise<T> {
   const method = (options.method || 'GET').toUpperCase();
   const isGet = method === 'GET';
@@ -391,6 +406,87 @@ export async function fetchAssessmentScreenRecordingsApi(assessmentId: string) {
   );
 }
 
+export interface AdminRecordingMetadata {
+  recordingId: string;
+  id?: string;
+  assessmentId: string;
+  assessmentName?: string;
+  studentId: string;
+  studentName?: string;
+  studentRegisterNo?: string;
+  recordingType?: 'screen' | 'camera' | string;
+  fileName?: string;
+  mimeType?: string;
+  duration?: number;
+  sizeBytes?: number;
+  status: string;
+  uploadStatus: string;
+  storageProvider?: string;
+  isDriveVerified?: boolean;
+  driveFileId?: string | null;
+  driveFolderId?: string | null;
+  driveFolderPath?: string | null;
+  startedAt?: string | null;
+  endedAt?: string | null;
+  uploadedAt?: string | null;
+  playbackUrl?: string;
+  uploadError?: string | null;
+}
+
+export async function fetchAdminRecordingsApi(params: { assessmentId?: string; studentId?: string } = {}) {
+  const qs = new URLSearchParams();
+  if (params.assessmentId) qs.set('assessmentId', params.assessmentId);
+  if (params.studentId) qs.set('studentId', params.studentId);
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  return request<{ success: boolean; recordings: AdminRecordingMetadata[] }>(
+    `/api/recordings/admin/all${suffix}`
+  );
+}
+
+export async function retryRecordingUploadApi(recordingId: string) {
+  return request<{ success: boolean; recording: AdminRecordingMetadata }>(
+    `/api/recordings/${encodeURIComponent(recordingId)}/retry`,
+    { method: 'POST' }
+  );
+}
+
+export async function resumePendingRecordingsApi() {
+  return request<{ success: boolean; resumedCount: number; recordings: AdminRecordingMetadata[] }>(
+    '/api/recordings/resume-pending',
+    { method: 'POST' }
+  );
+}
+
+export async function fetchAuthorizedRecordingBlobUrl(
+  recordingIdOrUrl: string,
+  mode: 'stream' | 'download' = 'stream'
+): Promise<{ blobUrl: string; fileName: string; mimeType: string }> {
+  const recId = recordingIdOrUrl.startsWith('/api/recordings/stream/')
+    ? decodeURIComponent(recordingIdOrUrl.replace('/api/recordings/stream/', ''))
+    : recordingIdOrUrl;
+  const endpoint =
+    mode === 'download'
+      ? `${API_BASE}/api/recordings/${encodeURIComponent(recId)}/download`
+      : `${API_BASE}/api/recordings/stream/${encodeURIComponent(recId)}`;
+
+  const res = await fetch(endpoint, {
+    headers: getApiAuthHeaders(),
+  });
+  if (!res.ok) {
+    throw new Error(`Unable to fetch recording (${res.status}).`);
+  }
+  const blob = await res.blob();
+  const blobUrl = URL.createObjectURL(blob);
+  const disp = res.headers.get('content-disposition') || '';
+  const match = disp.match(/filename="([^"]+)"/i);
+  const fileName = match?.[1] || `proctoring_${recId}.webm`;
+  return {
+    blobUrl,
+    fileName,
+    mimeType: blob.type || 'video/webm',
+  };
+}
+
 /**
  * 6. Fetch live monitoring data for an assessment
  */
@@ -418,6 +514,47 @@ export async function fetchLiveMonitoringApi(assessmentId: string) {
       lastUploadedChunk?: number;
     }>;
   }>(`/api/monitoring/${encodeURIComponent(assessmentId)}`);
+}
+
+/**
+ * 6b. Fetch question allocation monitoring records for an assessment (Admin / Faculty)
+ */
+export async function fetchAssessmentAllocationsApi(assessmentId: string) {
+  return request<{
+    success: boolean;
+    data: {
+      assessmentId: string;
+      assessmentTitle: string;
+      config: {
+        randomizeQuestions: boolean;
+        easyCount: number;
+        mediumCount: number;
+        hardCount: number;
+        totalCount: number;
+        poolMode: string;
+      };
+      allocations: Array<{
+        sessionId: string | null;
+        assessmentId: string;
+        assessmentTitle: string;
+        studentId: string;
+        studentName: string;
+        registerNumber: string;
+        studentEmail?: string;
+        attemptNumber: number;
+        sessionStatus: string;
+        allocationStatus: string;
+        allocatedAt?: string | null;
+        easyCount: number;
+        mediumCount: number;
+        hardCount: number;
+        totalAllocated: number;
+        totalMarks: number;
+        allocatedQuestionIds: string[];
+        allocatedQuestions: Array<{ id: string; title: string; difficulty: string; marks: number }>;
+      }>;
+    };
+  }>(`/api/monitoring/allocations/${encodeURIComponent(assessmentId)}`);
 }
 
 /**
@@ -766,14 +903,71 @@ export async function fetchSubmissionsApi(params: { page?: number; limit?: numbe
   return request<PaginatedResponse<Submission>>(`/api/submissions${qStr ? `?${qStr}` : ''}`, { signal: params.signal });
 }
 
-// 11. Rankings (/api/rankings)
-export async function fetchRankingsApi(params: { testId?: string; page?: number; limit?: number; signal?: AbortSignal } = {}): Promise<PaginatedResponse<any>> {
-  const query = new URLSearchParams();
-  if (params.page) query.set('page', String(params.page));
-  if (params.limit) query.set('limit', String(params.limit));
-  const qStr = query.toString();
-  const endpoint = params.testId ? `/api/rankings/${encodeURIComponent(params.testId)}` : '/api/rankings';
-  return request<PaginatedResponse<any>>(`${endpoint}${qStr ? `?${qStr}` : ''}`, { signal: params.signal });
+// 11. Assessment Result Publication & Privacy-Controlled Results (/api/tests/:id/*)
+export interface AssessmentAggregateStatistics {
+  lowestScore: number | null;
+  averageScore: number | null;
+  highestScore: number | null;
+}
+
+export interface StudentQuestionResultItem {
+  questionId: string;
+  title: string;
+  difficulty: string;
+  marksObtained: number;
+  maxMarks: number;
+  status: string;
+  passedCount: number;
+  totalTestCases: number;
+  testCaseResults?: Array<{
+    testcaseId: string;
+    passed: boolean;
+    isHidden: boolean;
+    input?: string;
+    expectedOutput?: string;
+    actualOutput?: string;
+    executionStatus?: string;
+  }>;
+}
+
+export interface StudentAssessmentResult {
+  assessmentId: string;
+  title: string;
+  sessionId?: string;
+  resultsPublished: boolean;
+  attempted?: boolean;
+  eligible?: boolean;
+  message?: string;
+  marksObtained?: number;
+  maxMarks?: number;
+  percentage?: number;
+  submittedAt?: string | null;
+  questionResults?: StudentQuestionResultItem[];
+  statistics?: AssessmentAggregateStatistics | null;
+}
+
+export async function publishAssessmentResultsApi(testId: string, resultsPublished: boolean) {
+  return request<{ success: boolean; data: any; message?: string }>(
+    `/api/tests/${encodeURIComponent(testId)}/publish-results`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ resultsPublished, showResultsToStudents: resultsPublished }),
+    }
+  );
+}
+
+export async function fetchMyAssessmentResultApi(testId: string, signal?: AbortSignal) {
+  return request<{ success: boolean; data: StudentAssessmentResult }>(
+    `/api/tests/${encodeURIComponent(testId)}/my-result`,
+    { signal }
+  );
+}
+
+export async function fetchAssessmentStatisticsApi(testId: string, signal?: AbortSignal) {
+  return request<{ success: boolean; data: AssessmentAggregateStatistics }>(
+    `/api/tests/${encodeURIComponent(testId)}/statistics`,
+    { signal }
+  );
 }
 
 // 12. Reports (/api/reports)

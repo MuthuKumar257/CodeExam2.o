@@ -23,7 +23,7 @@ import {
 } from 'lucide-react';
 import { Assessment, CandidateSession, ProctoringEvent, Submission, SystemSettings } from '../../types';
 import { getSessionVideo, calculateRetentionStatus } from '../../services/videoStorage';
-import { fetchScreenRecordingApi } from '../../services/api';
+import { fetchScreenRecordingApi, fetchAuthorizedRecordingBlobUrl } from '../../services/api';
 import { createDemoCameraStream, DemoStreamController } from '../../services/demoStream';
 import { RestartTestModal, RestartTestOptions } from '../common/RestartTestModal';
 import {
@@ -129,8 +129,10 @@ export const CandidateReview: React.FC<CandidateReviewProps> = ({
     const targetKey = recordingType === 'screen' ? `${session.id}_screen` : session.id;
     const fallbackUrl =
       recordingType === 'screen'
-        ? (session.screenVideoUrl || `/api/recordings/stream/sample-screen`)
-        : (session.proctoringVideoUrl || '/api/recordings/stream/sample-proctoring');
+        ? (session.screenVideoUrl || null)
+        : (session.proctoringVideoUrl || null);
+
+    let createdBlobUrl: string | null = null;
 
     getSessionVideo(targetKey, configuredDays)
       .then(async (storedResult) => {
@@ -146,7 +148,7 @@ export const CandidateReview: React.FC<CandidateReviewProps> = ({
             isStored: true,
           });
         } else {
-          // Check backend API for stored recording blobs
+          // Check backend API for stored recording blobs (Admin-authorized proxy)
           let activeUrl = fallbackUrl || null;
           let activeSize = undefined;
 
@@ -155,6 +157,16 @@ export const CandidateReview: React.FC<CandidateReviewProps> = ({
             if (backendRes.url) {
               activeUrl = backendRes.url;
               activeSize = backendRes.sizeBytes;
+            }
+          }
+
+          if (activeUrl && activeUrl.startsWith('/api/recordings/')) {
+            try {
+              const authRes = await fetchAuthorizedRecordingBlobUrl(activeUrl, 'stream');
+              createdBlobUrl = authRes.blobUrl;
+              activeUrl = authRes.blobUrl;
+            } catch {
+              activeUrl = null;
             }
           }
 
@@ -180,6 +192,9 @@ export const CandidateReview: React.FC<CandidateReviewProps> = ({
 
     return () => {
       isMounted = false;
+      if (createdBlobUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(createdBlobUrl);
+      }
     };
   }, [session.id, session.proctoringVideoUrl, session.screenVideoUrl, recordingType, systemSettings?.videoRetentionDays]);
 

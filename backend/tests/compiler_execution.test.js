@@ -237,19 +237,20 @@ test('Submission Workflow: Evaluates and grades question submission end-to-end',
   assert.equal(subResult.testcase_results[1].passed, true);
 });
 
-test('Submission Workflow: Handles partial failures and incorrect answers accurately', async () => {
+test('Submission Workflow: Handles partial failures and awards marks only for passed hidden test cases', async () => {
   const testQuestionId = `test-q-partial-${Date.now()}`;
   memoryStore.questions.push({
     id: testQuestionId,
     title: 'Condition Problem',
     marks: 20,
     testcases: [
-      { id: 'tc-1', question_id: testQuestionId, input: '1', expected_output: '1', is_hidden: false },
-      { id: 'tc-2', question_id: testQuestionId, input: '2', expected_output: '4', is_hidden: true },
+      { id: 'tc-pub', question_id: testQuestionId, input: '1', expected_output: '1', is_hidden: false },
+      { id: 'tc-hid-1', question_id: testQuestionId, input: '1', expected_output: '1', is_hidden: true },
+      { id: 'tc-hid-2', question_id: testQuestionId, input: '2', expected_output: '4', is_hidden: true },
     ],
   });
 
-  // Code that only handles input '1' correctly
+  // Code that outputs 1 (passes public + 1 hidden, fails 2nd hidden)
   const partialCode = `
     const fs = require('fs');
     const input = fs.readFileSync(0, 'utf-8').trim();
@@ -266,11 +267,17 @@ test('Submission Workflow: Handles partial failures and incorrect answers accura
   });
 
   assert.equal(subResult.resultStatus, 'PARTIAL');
-  assert.equal(subResult.passed_count, 1);
-  assert.equal(subResult.total_testcases, 2);
-  assert.equal(subResult.score, 10); // 1 of 2 passed on 20 marks => 10 marks
+  assert.equal(subResult.passed_count, 2);
+  assert.equal(subResult.total_testcases, 3);
+  assert.equal(subResult.hidden_passed_count, 1);
+  assert.equal(subResult.hidden_total_count, 2);
+  assert.equal(subResult.score, 10); // 1 of 2 hidden passed on 20 marks => 10 marks
   assert.equal(subResult.testcase_results[0].passed, true);
-  assert.equal(subResult.testcase_results[1].passed, false);
+  assert.equal(subResult.testcase_results[0].max_marks, 0); // Public carries 0 marks
+  assert.equal(subResult.testcase_results[1].passed, true);
+  assert.equal(subResult.testcase_results[1].marks_awarded, 10);
+  assert.equal(subResult.testcase_results[2].passed, false);
+  assert.equal(subResult.testcase_results[2].marks_awarded, 0);
 });
 
 test('Submission Workflow: Re-evaluates changed code even when the submission ID is reused', async () => {

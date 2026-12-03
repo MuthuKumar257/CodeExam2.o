@@ -1,27 +1,183 @@
 import { memoryStore } from '../services/supabaseService.js';
+import { normalizeDifficulty, getAssessmentAllocationConfig } from '../services/allocationService.js';
+import { getAuthoritativeQuestionMaxMarks, roundMarks } from '../services/scoringService.js';
 import { sendSuccess, sendError } from '../utils/response.js';
+
+function buildAllocationDetailsForSession(session, test = null) {
+  const allocatedIds = Array.isArray(session.allocated_question_ids) && session.allocated_question_ids.length > 0
+    ? session.allocated_question_ids
+    : Array.isArray(session.questionOrder) && session.questionOrder.length > 0
+    ? session.questionOrder
+    : [];
+
+  const qMap = new Map((memoryStore.questions || []).map((q) => [String(q.id), q]));
+  const allocatedQuestions = allocatedIds
+    .map((qId) => {
+      const q = qMap.get(String(qId));
+      const tcs = (memoryStore.testcases || []).filter((tc) => String(tc.question_id) === String(qId));
+      const difficulty = normalizeDifficulty(q?.difficulty, { fallback: 'EASY' });
+      const marks = getAuthoritativeQuestionMaxMarks(q, tcs, test);
+      return {
+        id: String(qId),
+        title: q?.title || `Question ${qId}`,
+        difficulty,
+        marks,
+      };
+    });
+
+  const easyCount = Number(
+    session.allocated_easy_count ??
+    session.allocatedEasyCount ??
+    allocatedQuestions.filter((q) => q.difficulty === 'EASY').length
+  );
+  const mediumCount = Number(
+    session.allocated_medium_count ??
+    session.allocatedMediumCount ??
+    allocatedQuestions.filter((q) => q.difficulty === 'MEDIUM').length
+  );
+  const hardCount = Number(
+    session.allocated_hard_count ??
+    session.allocatedHardCount ??
+    allocatedQuestions.filter((q) => q.difficulty === 'HARD').length
+  );
+
+  const studentUser = (memoryStore.users || []).find(
+    (u) =>
+      u.id === (session.student_id || session.candidateId) ||
+      (session.student_email && (u.email || '').toLowerCase() === String(session.student_email).toLowerCase())
+  );
+  const registerNumber =
+    session.candidateRegisterNo ||
+    session.candidate_register_no ||
+    studentUser?.register_number ||
+    studentUser?.registerNumber ||
+    studentUser?.registerNo ||
+    '';
+
+  return {
+    studentId: session.student_id || session.candidateId,
+    studentName: session.student_name || session.candidateName || studentUser?.name || 'Student',
+    registerNumber,
+    studentEmail: session.student_email || session.candidateEmail || studentUser?.email || '',
+    attemptNumber: Number(session.attempt_number || session.attemptNumber || 1),
+    allocationStatus:
+      session.allocation_status ||
+      session.allocationStatus ||
+      (allocatedQuestions.length > 0 ? 'ALLOCATED' : 'PENDING'),
+    allocatedAt: session.allocated_at || session.allocatedAt || session.started_at || null,
+    easyCount,
+    mediumCount,
+    hardCount,
+    totalAllocated: allocatedQuestions.length,
+    totalMarks: roundMarks(
+      Number(session.total_marks || session.totalPoints || allocatedQuestions.reduce((acc, q) => acc + Number(q.marks || 0), 0))
+    ),
+    allocatedQuestionIds: allocatedIds.map(String),
+    allocatedQuestions,
+  };
+}
 
 export class MonitoringController {
   static async getAssessmentMonitoring(req, res, next) {
     try {
       const assessmentId = req.params.assessmentId;
+      const test = memoryStore.tests.find((t) => t.id === assessmentId);
       const students = memoryStore.sessions
-        .filter((session) => session.test_id === assessmentId)
-        .map((session) => ({
-          sessionId: session.id,
-          attemptId: session.id,
-          assessmentId,
-          studentId: session.student_id,
-          studentName: session.student_name,
-          status: session.status,
-          streamStatus: session.status === 'ACTIVE' ? 'LIVE' : 'OFFLINE',
-          screenActive: session.status === 'ACTIVE',
-          cameraActive: session.status === 'ACTIVE',
-          connectionStatus: session.connection_status || 'disconnected',
-          warningsCount: session.warnings_count || 0,
-          timeSpentSeconds: Math.max(0, Math.floor((Date.now() - new Date(session.started_at).getTime()) / 1000)),
-        }));
+        .filter((session) => (session.test_id || session.assessmentId) === assessmentId)
+        .map((session) => {
+          const allocDetails = buildAllocationDetailsForSession(session, test);
+          return {
+            sessionId: session.id,
+            attemptId: session.id,
+            assessmentId,
+            studentId: allocDetails.studentId,
+            studentName: allocDetails.studentName,
+            registerNumber: allocDetails.registerNumber,
+            studentEmail: allocDetails.studentEmail,
+            attemptNumber: allocDetails.attemptNumber,
+            status: session.status,
+            streamStatus: session.status === 'ACTIVE' ? 'LIVE' : 'OFFLINE',
+            screenActive: session.status === 'ACTIVE',
+            cameraActive: session.status === 'ACTIVE',
+            connectionStatus: session.connection_status || 'disconnected',
+            warningsCount: session.warnings_count || 0,
+            timeSpentSeconds: Math.max(0, Math.floor((Date.now() - new Date(session.started_at).getTime()) / 1000)),
+            allocationStatus: allocDetails.allocationStatus,
+            easyCount: allocDetails.easyCount,
+            mediumCount: allocDetails.mediumCount,
+            hardCount: allocDetails.hardCount,
+            totalAllocated: allocDetails.totalAllocated,
+            totalMarks: allocDetails.totalMarks,
+            allocatedQuestionIds: allocDetails.allocatedQuestionIds,
+            allocatedQuestions: allocDetails.allocatedQuestions,
+          };
+        });
       return sendSuccess(res, { students });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async getAssessmentAllocations(req, res, next) {
+    try {
+      const assessmentId = req.params.assessmentId;
+      const test = memoryStore.tests.find((t) => t.id === assessmentId && !t.is_deleted);
+      if (!test) {
+        return sendError(res, 'Assessment not found.', 404, 'TEST_NOT_FOUND');
+      }
+
+      const config = getAssessmentAllocationConfig(test);
+      const matchingSessions = memoryStore.sessions.filter(
+        (s) => (s.test_id || s.assessmentId) === assessmentId
+      );
+
+      const allocRows = matchingSessions.map((sess) => {
+        const details = buildAllocationDetailsForSession(sess, test);
+        return {
+          sessionId: sess.id,
+          assessmentId,
+          assessmentTitle: test.title || sess.test_title || 'Assessment',
+          sessionStatus: sess.status || sess.state || 'ACTIVE',
+          score: Number(sess.score || 0),
+          ...details,
+        };
+      });
+
+      // Also include any standalone allocations without an active session record in memoryStore.sessions
+      const coveredKeys = new Set(allocRows.map((r) => `${r.studentId}:${r.attemptNumber}`));
+      for (const alloc of memoryStore.allocations || []) {
+        if (String(alloc.assessment_id) !== String(assessmentId)) continue;
+        const key = `${alloc.student_id}:${alloc.attempt_number || 1}`;
+        if (coveredKeys.has(key)) continue;
+        const details = buildAllocationDetailsForSession(
+          {
+            ...alloc,
+            student_id: alloc.student_id,
+            student_email: alloc.student_email,
+            allocated_question_ids: alloc.allocated_question_ids,
+            allocated_easy_count: alloc.easy_count,
+            allocated_medium_count: alloc.medium_count,
+            allocated_hard_count: alloc.hard_count,
+            total_marks: alloc.total_marks,
+          },
+          test
+        );
+        allocRows.push({
+          sessionId: alloc.session_id || null,
+          assessmentId,
+          assessmentTitle: test.title || 'Assessment',
+          sessionStatus: 'ALLOCATED',
+          score: 0,
+          ...details,
+        });
+      }
+
+      return sendSuccess(res, {
+        assessmentId,
+        assessmentTitle: test.title || 'Assessment',
+        config,
+        allocations: allocRows,
+      });
     } catch (err) {
       next(err);
     }

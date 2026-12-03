@@ -126,6 +126,8 @@ export const memoryStore = {
   institutions: Array.isArray(loadedStore?.institutions) ? loadedStore.institutions : [],
   sessions: Array.isArray(loadedStore?.sessions) ? loadedStore.sessions : [],
   submissions: Array.isArray(loadedStore?.submissions) ? loadedStore.submissions : [],
+  allocations: Array.isArray(loadedStore?.allocations) ? loadedStore.allocations : [],
+  recordings: Array.isArray(loadedStore?.recordings) ? loadedStore.recordings : [],
   deletedUserIds: new Set(loadedStore?.deletedUserIds || []),
   settings: loadedStore?.settings || {
     institution_name: 'Dr. N.G.P. Institute of Technology',
@@ -158,6 +160,8 @@ export function savePersistentStore(immediate = false) {
         institutions: memoryStore.institutions,
         sessions: memoryStore.sessions,
         submissions: memoryStore.submissions,
+        allocations: memoryStore.allocations,
+        recordings: memoryStore.recordings,
         deletedUserIds: Array.from(memoryStore.deletedUserIds || []),
         settings: memoryStore.settings,
         saved_at: new Date().toISOString(),
@@ -259,6 +263,7 @@ export async function syncFromSupabaseOnStartup() {
       ['institutions', 'institutions'],
       ['questions', 'questions'],
       ['testcases', 'testcases'],
+      ['recordings', 'recordings'],
     ]) {
       try {
         const rows = [];

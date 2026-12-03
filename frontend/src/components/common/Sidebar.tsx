@@ -48,6 +48,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         { id: 'admin_dashboard', label: 'Dashboard', icon: LayoutDashboard },
         { id: 'admin_faculty', label: 'Manage Faculty', icon: Users },
         { id: 'admin_audit_logs', label: 'Faculty Audit Logs', icon: ShieldCheck },
+        { id: 'admin_recordings', label: 'Proctoring Recordings', icon: Video },
         { id: 'admin_students', label: 'Manage Students', icon: GraduationCap },
         { id: 'admin_classes', label: 'Manage Classes', icon: Building2 },
         { id: 'admin_history', label: 'History', icon: History },
@@ -68,7 +69,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
       // CANDIDATE / STUDENT
       return [
         { id: 'candidate_dashboard', label: 'My Assessments', icon: LayoutDashboard },
-        { id: 'candidate_rankings', label: 'Rankings & Leaderboard', icon: Award },
         { id: 'candidate_settings', label: 'Settings', icon: Settings },
       ];
     }

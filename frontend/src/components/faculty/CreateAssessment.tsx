@@ -51,7 +51,7 @@ export const CreateAssessment: React.FC<CreateAssessmentProps> = ({
     editingAssessment?.showResultsToStudents ??
     facultySettings?.defaultShowResultsToStudents ??
     systemSettings?.showResultsToStudents ??
-    true;
+    false;
 
   // ASSESSMENT LIFECYCLE STATUS
   const [assessmentStatus, setAssessmentStatus] = useState<
@@ -112,14 +112,77 @@ export const CreateAssessment: React.FC<CreateAssessmentProps> = ({
     editingAssessment?.questionsPerCandidate ?? 2
   );
   const [randomizeQuestions, setRandomizeQuestions] = useState<boolean>(
-    editingAssessment?.randomizeQuestions ?? systemSettings?.randomizeQuestions ?? true
+    editingAssessment?.randomizeQuestions ?? systemSettings?.randomizeQuestions ?? false
+  );
+  const [easyCount, setEasyCount] = useState<number>(
+    editingAssessment?.easyCount ?? editingAssessment?.difficultyDistribution?.easy ?? 1
+  );
+  const [mediumCount, setMediumCount] = useState<number>(
+    editingAssessment?.mediumCount ?? editingAssessment?.difficultyDistribution?.medium ?? 1
+  );
+  const [hardCount, setHardCount] = useState<number>(
+    editingAssessment?.hardCount ?? editingAssessment?.difficultyDistribution?.hard ?? 0
+  );
+  const [questionPoolMode, setQuestionPoolMode] = useState<'BANK' | 'CUSTOM'>(
+    editingAssessment?.questionPoolMode ??
+    (editingAssessment?.questions?.length ? 'CUSTOM' : 'BANK')
   );
   const [isEqualMarks, setIsEqualMarks] = useState<boolean>(
-    editingAssessment?.isEqualMarks ?? true
+    editingAssessment?.isEqualMarks ?? !(editingAssessment?.randomizeQuestions ?? systemSettings?.randomizeQuestions ?? false)
   );
   const [marksPerQuestion, setMarksPerQuestion] = useState<number>(
     editingAssessment?.marksPerQuestion ?? 20
   );
+
+  const normalizedDifficulty = (diff?: string): 'EASY' | 'MEDIUM' | 'HARD' => {
+    const up = String(diff || 'EASY').trim().toUpperCase();
+    if (up === 'HARD' || up === 'MEDIUM' || up === 'EASY') return up;
+    return 'EASY';
+  };
+
+  const totalRandomizedCount =
+    Math.max(0, Number(easyCount) || 0) +
+    Math.max(0, Number(mediumCount) || 0) +
+    Math.max(0, Number(hardCount) || 0);
+
+  const eligiblePoolQuestions = React.useMemo(() => {
+    if (randomizeQuestions && questionPoolMode === 'BANK') {
+      return questionBank;
+    }
+    return selectedQuestions;
+  }, [randomizeQuestions, questionPoolMode, questionBank, selectedQuestions]);
+
+  const poolDifficultyCounts = React.useMemo(() => {
+    const counts = { EASY: 0, MEDIUM: 0, HARD: 0 };
+    eligiblePoolQuestions.forEach((q) => {
+      const d = normalizedDifficulty(q?.difficulty);
+      counts[d] += 1;
+    });
+    return counts;
+  }, [eligiblePoolQuestions]);
+
+  const allocationValidationErrors = React.useMemo(() => {
+    const errs: string[] = [];
+    if (randomizeQuestions) {
+      if (totalRandomizedCount <= 0) {
+        errs.push('Specify at least 1 question across Easy, Medium, or Hard.');
+      }
+      if (easyCount > poolDifficultyCounts.EASY) {
+        errs.push(`Insufficient Easy questions: requested ${easyCount}, available ${poolDifficultyCounts.EASY}.`);
+      }
+      if (mediumCount > poolDifficultyCounts.MEDIUM) {
+        errs.push(`Insufficient Medium questions: requested ${mediumCount}, available ${poolDifficultyCounts.MEDIUM}.`);
+      }
+      if (hardCount > poolDifficultyCounts.HARD) {
+        errs.push(`Insufficient Hard questions: requested ${hardCount}, available ${poolDifficultyCounts.HARD}.`);
+      }
+    } else if (selectedQuestions.length === 0) {
+      errs.push('Select at least 1 question from the Question Bank.');
+    }
+    return errs;
+  }, [randomizeQuestions, totalRandomizedCount, easyCount, mediumCount, hardCount, poolDifficultyCounts, selectedQuestions.length]);
+
+  const hasAllocationErrors = allocationValidationErrors.length > 0;
 
   // Apply equal marks whenever marksPerQuestion or isEqualMarks is toggled
   const applyEqualMarksToQuestions = (pts: number, activeEqual: boolean = isEqualMarks) => {
@@ -169,7 +232,7 @@ export const CreateAssessment: React.FC<CreateAssessmentProps> = ({
     detectVideoFreeze: systemSettings?.detectVideoFreeze ?? true,
     liveFacultyMonitoring: systemSettings?.liveFacultyMonitoring ?? true,
     showCameraPreviewToStudent: systemSettings?.showCameraPreviewToStudent ?? true,
-    showResultsToStudents: systemSettings?.showResultsToStudents ?? true,
+    showResultsToStudents: systemSettings?.showResultsToStudents ?? false,
     recordProctoringVideo: true,
     recordScreenshots: true,
     maxWarnings: systemSettings?.maxWarnings ?? 5,
@@ -212,8 +275,15 @@ export const CreateAssessment: React.FC<CreateAssessmentProps> = ({
       setQuestionsPerCandidate(
         editingAssessment.questionsPerCandidate ?? (editingAssessment.questions?.length || 2)
       );
-      setRandomizeQuestions(editingAssessment.randomizeQuestions ?? true);
-      setIsEqualMarks(editingAssessment.isEqualMarks ?? true);
+      setRandomizeQuestions(editingAssessment.randomizeQuestions ?? false);
+      setEasyCount(editingAssessment.easyCount ?? editingAssessment.difficultyDistribution?.easy ?? 1);
+      setMediumCount(editingAssessment.mediumCount ?? editingAssessment.difficultyDistribution?.medium ?? 1);
+      setHardCount(editingAssessment.hardCount ?? editingAssessment.difficultyDistribution?.hard ?? 0);
+      setQuestionPoolMode(
+        editingAssessment.questionPoolMode ??
+        (editingAssessment.questions?.length ? 'CUSTOM' : 'BANK')
+      );
+      setIsEqualMarks(editingAssessment.isEqualMarks ?? !(editingAssessment.randomizeQuestions ?? false));
       setMarksPerQuestion(editingAssessment.marksPerQuestion ?? 20);
       setAllowedLanguages(
         editingAssessment.allowedLanguages?.length
@@ -223,7 +293,7 @@ export const CreateAssessment: React.FC<CreateAssessmentProps> = ({
       const resVis =
         editingAssessment.showResultsToStudents ??
         editingAssessment.securitySettings?.showResultsToStudents ??
-        true;
+        false;
       setShowResultsToStudents(resVis);
       setSecuritySettings((prev) => ({
         ...prev,
@@ -370,9 +440,23 @@ export const CreateAssessment: React.FC<CreateAssessmentProps> = ({
   };
 
   const handleSubmitFinal = () => {
+    if (hasAllocationErrors) {
+      setStep(2);
+      return;
+    }
+
+    const useBankPool = randomizeQuestions && questionPoolMode === 'BANK';
+    const baseQuestions = useBankPool ? [] : selectedQuestions;
     const finalQuestions = isEqualMarks
-      ? selectedQuestions.map((q) => ({ ...q, points: marksPerQuestion }))
-      : selectedQuestions;
+      ? baseQuestions.map((q) => ({ ...q, points: marksPerQuestion }))
+      : baseQuestions;
+
+    const effectiveEasy = randomizeQuestions ? Math.max(0, Math.floor(Number(easyCount) || 0)) : 0;
+    const effectiveMedium = randomizeQuestions ? Math.max(0, Math.floor(Number(mediumCount) || 0)) : 0;
+    const effectiveHard = randomizeQuestions ? Math.max(0, Math.floor(Number(hardCount) || 0)) : 0;
+    const effectiveTotal = randomizeQuestions
+      ? effectiveEasy + effectiveMedium + effectiveHard
+      : Math.min(questionsPerCandidate || finalQuestions.length, finalQuestions.length);
 
     onCreateAssessment({
       ...(editingAssessment || {}),
@@ -391,8 +475,21 @@ export const CreateAssessment: React.FC<CreateAssessmentProps> = ({
       isPasswordProtected,
       password: isPasswordProtected ? password : '',
       questions: finalQuestions,
-      questionsPerCandidate: Math.min(questionsPerCandidate || finalQuestions.length, finalQuestions.length),
+      questionIds: finalQuestions.map((q) => q.id),
+      questionsPerCandidate: effectiveTotal,
       randomizeQuestions,
+      easyCount: effectiveEasy,
+      mediumCount: effectiveMedium,
+      hardCount: effectiveHard,
+      totalQuestionsCount: effectiveTotal,
+      questionPoolMode: randomizeQuestions ? questionPoolMode : 'CUSTOM',
+      questionPoolIds: useBankPool ? [] : finalQuestions.map((q) => q.id),
+      difficultyDistribution: {
+        easy: effectiveEasy,
+        medium: effectiveMedium,
+        hard: effectiveHard,
+        total: effectiveTotal,
+      },
       isEqualMarks,
       marksPerQuestion,
       allowedLanguages,
@@ -728,71 +825,44 @@ export const CreateAssessment: React.FC<CreateAssessmentProps> = ({
       {step === 2 && (
         <div className="bg-slate-900 border border-slate-800 p-6 rounded-2xl space-y-4">
           <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-white">Step 2: Questions Count, Randomization & Equal Marks</h3>
-            <span className="text-xs text-slate-400 font-mono">{selectedQuestions.length} Selected in Pool</span>
+            <h3 className="text-sm font-bold text-white">Step 2: Question Allocation Mode, Difficulty Counts & Marks</h3>
+            <span className="text-xs text-slate-400 font-mono">
+              {randomizeQuestions
+                ? `${totalRandomizedCount} Qs/Student (${questionPoolMode === 'BANK' ? `Bank: ${questionBank.length}` : `Pool: ${selectedQuestions.length}`})`
+                : `${selectedQuestions.length} Selected in Manual Set`}
+            </span>
           </div>
 
           {/* QUESTIONS COUNT & CANDIDATE RANDOMIZATION SETTINGS CARD */}
           <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-3">
               <div className="flex items-center space-x-2.5">
                 <div className="p-2 bg-indigo-600/20 text-indigo-400 rounded-lg">
-                  <Hash className="w-4 h-4" />
+                  <Shuffle className="w-4 h-4" />
                 </div>
                 <div>
-                  <h4 className="text-xs font-bold text-white">Questions Count & Candidate Randomization</h4>
-                  <p className="text-[11px] text-slate-400">Specify number of questions and randomize questions per candidate</p>
-                </div>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-              {/* Number of Questions Field */}
-              <div className="space-y-1.5">
-                <label className="text-slate-300 font-semibold flex items-center justify-between">
-                  <span>Number of Questions Served *</span>
-                  <span className="text-[10px] text-indigo-400 font-mono font-bold">Pool size: {selectedQuestions.length} Qs</span>
-                </label>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="number"
-                    min={1}
-                    max={selectedQuestions.length || 1}
-                    value={questionsPerCandidate}
-                    onChange={(e) => setQuestionsPerCandidate(Math.max(1, Math.min(selectedQuestions.length, Number(e.target.value))))}
-                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
-                  />
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => setQuestionsPerCandidate((prev) => Math.min(selectedQuestions.length, prev + 1))}
-                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold border border-slate-700 cursor-pointer"
-                    >
-                      +
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setQuestionsPerCandidate((prev) => Math.max(1, prev - 1))}
-                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold border border-slate-700 cursor-pointer"
-                    >
-                      -
-                    </button>
-                  </div>
+                  <h4 className="text-xs font-bold text-white">Question Allocation Mode</h4>
+                  <p className="text-[11px] text-slate-400">
+                    Choose between manual fixed selection or automatic difficulty-based randomization per student
+                  </p>
                 </div>
               </div>
 
-              {/* Randomize Questions Toggle */}
-              <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between">
-                <div className="space-y-0.5">
-                  <div className="flex items-center gap-1.5 text-slate-300 font-medium">
-                    <Shuffle className="w-3.5 h-3.5 text-indigo-400" />
-                    <span>Randomize Questions Option</span>
-                  </div>
-                  <p className="text-[10px] text-slate-500">Gives different randomized questions to different candidates</p>
-                </div>
+              {/* Randomized Questions Toggle */}
+              <div className="flex items-center gap-3 bg-slate-900 px-3 py-2 rounded-xl border border-slate-800">
+                <span className="text-xs font-semibold text-slate-200">
+                  Randomized Questions
+                </span>
                 <button
                   type="button"
-                  onClick={() => setRandomizeQuestions(!randomizeQuestions)}
+                  aria-label="Toggle Randomized Questions"
+                  onClick={() => {
+                    const nextVal = !randomizeQuestions;
+                    setRandomizeQuestions(nextVal);
+                    if (nextVal && !editingAssessment) {
+                      setIsEqualMarks(false);
+                    }
+                  }}
                   className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out ${
                     randomizeQuestions ? 'bg-indigo-600' : 'bg-slate-800'
                   }`}
@@ -805,6 +875,167 @@ export const CreateAssessment: React.FC<CreateAssessmentProps> = ({
                 </button>
               </div>
             </div>
+
+            {randomizeQuestions ? (
+              <div className="space-y-4 text-xs">
+                {/* Pool source choice */}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setQuestionPoolMode('BANK')}
+                    className={`p-3 rounded-xl border text-left transition cursor-pointer ${
+                      questionPoolMode === 'BANK'
+                        ? 'bg-indigo-950/40 border-indigo-500/50 text-white'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="font-bold text-xs">Entire Question Bank Pool ({questionBank.length} Qs)</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      Draw unique difficulty-balanced sets from all available Question Bank items
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setQuestionPoolMode('CUSTOM')}
+                    className={`p-3 rounded-xl border text-left transition cursor-pointer ${
+                      questionPoolMode === 'CUSTOM'
+                        ? 'bg-indigo-950/40 border-indigo-500/50 text-white'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="font-bold text-xs">Assessment Question Pool Subset ({selectedQuestions.length} Qs)</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      Draw randomized sets strictly from the questions you attach below
+                    </div>
+                  </button>
+                </div>
+
+                {/* Easy / Medium / Hard Counts & Auto Total */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="p-3 rounded-xl bg-slate-900 border border-emerald-500/20 space-y-1.5">
+                    <label className="text-emerald-300 font-semibold flex items-center justify-between">
+                      <span>Easy Question Count</span>
+                      <span className="text-[10px] font-mono text-slate-400">Avail: {poolDifficultyCounts.EASY}</span>
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={Math.max(poolDifficultyCounts.EASY, easyCount)}
+                      value={easyCount}
+                      onChange={(e) => setEasyCount(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+                      className={`w-full bg-slate-950 border rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none ${
+                        easyCount > poolDifficultyCounts.EASY
+                          ? 'border-rose-500 text-rose-300'
+                          : 'border-slate-700 focus:border-emerald-500'
+                      }`}
+                    />
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-slate-900 border border-amber-500/20 space-y-1.5">
+                    <label className="text-amber-300 font-semibold flex items-center justify-between">
+                      <span>Medium Question Count</span>
+                      <span className="text-[10px] font-mono text-slate-400">Avail: {poolDifficultyCounts.MEDIUM}</span>
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={Math.max(poolDifficultyCounts.MEDIUM, mediumCount)}
+                      value={mediumCount}
+                      onChange={(e) => setMediumCount(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+                      className={`w-full bg-slate-950 border rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none ${
+                        mediumCount > poolDifficultyCounts.MEDIUM
+                          ? 'border-rose-500 text-rose-300'
+                          : 'border-slate-700 focus:border-amber-500'
+                      }`}
+                    />
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-slate-900 border border-rose-500/20 space-y-1.5">
+                    <label className="text-rose-300 font-semibold flex items-center justify-between">
+                      <span>Hard Question Count</span>
+                      <span className="text-[10px] font-mono text-slate-400">Avail: {poolDifficultyCounts.HARD}</span>
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={Math.max(poolDifficultyCounts.HARD, hardCount)}
+                      value={hardCount}
+                      onChange={(e) => setHardCount(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+                      className={`w-full bg-slate-950 border rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none ${
+                        hardCount > poolDifficultyCounts.HARD
+                          ? 'border-rose-500 text-rose-300'
+                          : 'border-slate-700 focus:border-rose-500'
+                      }`}
+                    />
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-indigo-950/30 border border-indigo-500/30 space-y-1.5 flex flex-col justify-between">
+                    <span className="text-indigo-300 font-semibold flex items-center justify-between">
+                      <span>Total Question Count</span>
+                      <Calculator className="w-3.5 h-3.5 text-indigo-400" />
+                    </span>
+                    <div className="text-2xl font-black font-mono text-white">
+                      {totalRandomizedCount}
+                    </div>
+                    <span className="text-[10px] text-slate-400">Auto-calculated per student</span>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                {/* Manual Question Count Field */}
+                <div className="space-y-1.5">
+                  <label className="text-slate-300 font-semibold flex items-center justify-between">
+                    <span>Number of Questions Served *</span>
+                    <span className="text-[10px] text-indigo-400 font-mono font-bold">Manual Set: {selectedQuestions.length} Qs</span>
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={1}
+                      max={selectedQuestions.length || 1}
+                      value={questionsPerCandidate}
+                      onChange={(e) => setQuestionsPerCandidate(Math.max(1, Math.min(selectedQuestions.length, Number(e.target.value))))}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono text-xs focus:outline-none focus:border-indigo-500"
+                    />
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setQuestionsPerCandidate((prev) => Math.min(selectedQuestions.length, prev + 1))}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold border border-slate-700 cursor-pointer"
+                      >
+                        +
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setQuestionsPerCandidate((prev) => Math.max(1, prev - 1))}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold border border-slate-700 cursor-pointer"
+                      >
+                        -
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-between text-xs text-slate-300">
+                  <div>
+                    <div className="font-semibold text-white">Manual Question Selection Mode</div>
+                    <p className="text-[10px] text-slate-400 mt-0.5">
+                      Every student receives the exact fixed questions selected below.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {hasAllocationErrors && (
+              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs space-y-1">
+                {allocationValidationErrors.map((errMsg, idx) => (
+                  <div key={idx} className="font-medium">
+                    • {errMsg}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* EQUAL MARKS SETTINGS CARD */}
@@ -818,12 +1049,16 @@ export const CreateAssessment: React.FC<CreateAssessmentProps> = ({
                   <div className="flex items-center gap-2">
                     <h4 className="text-xs font-bold text-white">Equal Marks per Question</h4>
                     <span className={`text-[10px] px-2 py-0.5 rounded font-mono font-bold ${
-                      isEqualMarks ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-slate-800 text-slate-400'
+                      isEqualMarks ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 'bg-purple-500/20 text-purple-300 border border-purple-500/30'
                     }`}>
-                      {isEqualMarks ? 'EQUAL MARKS ENABLED' : 'CUSTOM MARKS'}
+                      {isEqualMarks ? 'EQUAL MARKS ENABLED' : 'ORIGINAL QUESTION MARKS'}
                     </span>
                   </div>
-                  <p className="text-[11px] text-slate-400 mt-0.5">Ensure all questions carry equal marks weightage</p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {isEqualMarks
+                      ? 'Override individual question marks with a uniform weight'
+                      : 'Preserve each question’s configured marks and hidden test case weights'}
+                  </p>
                 </div>
               </div>
 
@@ -848,7 +1083,7 @@ export const CreateAssessment: React.FC<CreateAssessmentProps> = ({
                 <div className="flex items-center justify-between">
                   <label className="text-slate-300 font-semibold text-xs">Equal Marks per Question *</label>
                   <span className="text-[10px] text-emerald-400 font-mono font-bold">
-                    Total Test Weight: {questionsPerCandidate * marksPerQuestion} Marks ({questionsPerCandidate} Qs × {marksPerQuestion} pts each)
+                    Total Test Weight: {(randomizeQuestions ? totalRandomizedCount : questionsPerCandidate) * marksPerQuestion} Marks ({randomizeQuestions ? totalRandomizedCount : questionsPerCandidate} Qs × {marksPerQuestion} pts each)
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
@@ -883,85 +1118,89 @@ export const CreateAssessment: React.FC<CreateAssessmentProps> = ({
               <div className="pt-2 border-t border-slate-800/80 p-3 rounded-xl bg-purple-950/30 border border-purple-500/20 text-purple-300 text-xs flex items-center space-x-2">
                 <Info className="w-4 h-4 text-purple-400 shrink-0" />
                 <span>
-                  <strong>Hidden Test Case Scoring Mode:</strong> Marks are calculated dynamically based on the number of hidden test cases passed (e.g. Points = Passed Hidden Test Cases × Points per Hidden Case).
+                  <strong>Original Question & Hidden Test Case Marks Preserved:</strong> Total marks for each student are calculated from their allocated questions and passed hidden test cases.
                 </span>
               </div>
             )}
           </div>
 
-          {/* Selected questions list */}
-          <div className="space-y-2 pt-2">
-            <h4 className="text-xs font-bold text-slate-300 flex items-center justify-between">
-              <span>Selected Question Pool ({selectedQuestions.length})</span>
-              {isEqualMarks && (
-                <span className="text-[10px] text-emerald-400 font-mono font-normal">
-                  All questions set to equal {marksPerQuestion} marks
-                </span>
-              )}
-            </h4>
-            {selectedQuestions.map((q, idx) => (
-              <div
-                key={q.id}
-                className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between text-xs"
-              >
-                <div className="flex items-center space-x-3">
-                  <span className="w-6 h-6 rounded-lg bg-indigo-600/20 text-indigo-400 font-bold flex items-center justify-center font-mono">
-                    #{idx + 1}
-                  </span>
-                  <div>
-                    <div className="font-semibold text-white">{q?.title || 'Untitled Question'}</div>
-                    <div className="text-[11px] text-slate-400">
-                      {q?.difficulty || 'EASY'} • <span className="font-bold text-emerald-400">{isEqualMarks ? marksPerQuestion : q?.points || 0} Marks</span> • {(q?.tags || []).join(', ')}
-                    </div>
-                  </div>
-                </div>
-                <button
-                  onClick={() => handleRemoveQuestion(q.id)}
-                  className="p-1.5 text-rose-400 hover:bg-rose-500/10 rounded-lg transition cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
-            ))}
-          </div>
-
-          {/* Available Universal Question Bank picker */}
-          <div className="pt-4 border-t border-slate-800 space-y-2">
-            <div className="flex items-center justify-between">
-              <h4 className="text-xs font-semibold text-slate-300">Select from Universal Question Bank (All Classes):</h4>
-              <span className="text-[10px] bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 px-2 py-0.5 rounded font-mono">
-                Universal Bank
-              </span>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
-              {questionBank.map((q) => {
-                const isAdded = selectedQuestions.some((sq) => sq.id === q.id);
-                return (
+          {/* Selected questions list & Universal Bank picker (always shown in Manual mode or Custom Pool mode) */}
+          {(!randomizeQuestions || questionPoolMode === 'CUSTOM') && (
+            <>
+              <div className="space-y-2 pt-2">
+                <h4 className="text-xs font-bold text-slate-300 flex items-center justify-between">
+                  <span>{randomizeQuestions ? 'Assessment Pool Questions' : 'Selected Question Pool'} ({selectedQuestions.length})</span>
+                  {isEqualMarks && (
+                    <span className="text-[10px] text-emerald-400 font-mono font-normal">
+                      All questions set to equal {marksPerQuestion} marks
+                    </span>
+                  )}
+                </h4>
+                {selectedQuestions.map((q, idx) => (
                   <div
                     key={q.id}
-                    className={`p-3 rounded-xl border text-xs flex items-center justify-between ${
-                      isAdded
-                        ? 'bg-slate-950 border-emerald-500/30 opacity-60'
-                        : 'bg-slate-950 border-slate-800 hover:border-slate-700'
-                    }`}
+                    className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between text-xs"
                   >
-                    <div>
-                      <div className="font-semibold text-slate-200">{q?.title || 'Untitled Question'}</div>
-                      <div className="text-[10px] text-slate-400">{q?.difficulty || 'EASY'} • {q?.points || 0} Points</div>
+                    <div className="flex items-center space-x-3">
+                      <span className="w-6 h-6 rounded-lg bg-indigo-600/20 text-indigo-400 font-bold flex items-center justify-center font-mono">
+                        #{idx + 1}
+                      </span>
+                      <div>
+                        <div className="font-semibold text-white">{q?.title || 'Untitled Question'}</div>
+                        <div className="text-[11px] text-slate-400">
+                          {q?.difficulty || 'EASY'} • <span className="font-bold text-emerald-400">{isEqualMarks ? marksPerQuestion : q?.points || 0} Marks</span> • {(q?.tags || []).join(', ')}
+                        </div>
+                      </div>
                     </div>
-                    {!isAdded && (
-                      <button
-                        onClick={() => handleAddQuestionToTest(q)}
-                        className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-[11px] flex items-center gap-1"
-                      >
-                        <Plus className="w-3 h-3" /> Add
-                      </button>
-                    )}
+                    <button
+                      onClick={() => handleRemoveQuestion(q.id)}
+                      className="p-1.5 text-rose-400 hover:bg-rose-500/10 rounded-lg transition cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
                   </div>
-                );
-              })}
-            </div>
-          </div>
+                ))}
+              </div>
+
+              {/* Available Universal Question Bank picker */}
+              <div className="pt-4 border-t border-slate-800 space-y-2">
+                <div className="flex items-center justify-between">
+                  <h4 className="text-xs font-semibold text-slate-300">Select from Universal Question Bank (All Classes):</h4>
+                  <span className="text-[10px] bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 px-2 py-0.5 rounded font-mono">
+                    Universal Bank
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
+                  {questionBank.map((q) => {
+                    const isAdded = selectedQuestions.some((sq) => sq.id === q.id);
+                    return (
+                      <div
+                        key={q.id}
+                        className={`p-3 rounded-xl border text-xs flex items-center justify-between ${
+                          isAdded
+                            ? 'bg-slate-950 border-emerald-500/30 opacity-60'
+                            : 'bg-slate-950 border-slate-800 hover:border-slate-700'
+                        }`}
+                      >
+                        <div>
+                          <div className="font-semibold text-slate-200">{q?.title || 'Untitled Question'}</div>
+                          <div className="text-[10px] text-slate-400">{q?.difficulty || 'EASY'} • {q?.points || 0} Points</div>
+                        </div>
+                        {!isAdded && (
+                          <button
+                            onClick={() => handleAddQuestionToTest(q)}
+                            className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-[11px] flex items-center gap-1"
+                          >
+                            <Plus className="w-3 h-3" /> Add
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
 
           <div className="flex items-center justify-between pt-4">
             <button
@@ -972,7 +1211,7 @@ export const CreateAssessment: React.FC<CreateAssessmentProps> = ({
             </button>
             <button
               onClick={() => setStep(3)}
-              disabled={selectedQuestions.length === 0}
+              disabled={hasAllocationErrors}
               className="flex items-center space-x-2 px-5 py-2.5 rounded-xl font-bold text-xs bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50"
             >
               <span>Continue to Languages</span>
@@ -1514,7 +1753,8 @@ export const CreateAssessment: React.FC<CreateAssessmentProps> = ({
             </button>
             <button
               onClick={handleSubmitFinal}
-              className="flex items-center space-x-2 px-6 py-2.5 rounded-xl font-bold text-xs bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/30 cursor-pointer"
+              disabled={hasAllocationErrors}
+              className="flex items-center space-x-2 px-6 py-2.5 rounded-xl font-bold text-xs bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/30 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Lock className="w-4 h-4" />
               <span>{editingAssessment ? 'Save & Update Assessment' : 'Publish & Deploy Assessment'}</span>

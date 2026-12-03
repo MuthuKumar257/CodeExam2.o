@@ -2,6 +2,7 @@ import { SessionService } from '../services/sessionService.js';
 import { logger } from '../utils/logger.js';
 import jwt from 'jsonwebtoken';
 import { isStudentUser } from '../middleware/authMiddleware.js';
+import { TestService } from '../services/testService.js';
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
@@ -31,12 +32,35 @@ const webrtcRooms = new Map();
 export function broadcastSessionUpdate(sessionId, eventName, data) {
   if (globalIo) {
     globalIo.to(`session_${sessionId}`).emit(eventName, data);
-    globalIo.emit(eventName, data);
   }
 }
 
 export function broadcastDatabaseUpdate(data) {
   if (globalIo) {
+    const table = String(data?.table || '').toLowerCase();
+    if (['sessions', 'attempts', 'submissions', 'results'].includes(table)) {
+      for (const socket of globalIo.sockets.sockets.values()) {
+        const user = getSocketUser(socket);
+        if (['ADMIN', 'FACULTY'].includes(String(user?.role || '').toUpperCase())) {
+          socket.emit('db_sync_event', data);
+        }
+      }
+      return;
+    }
+    if (['assessments', 'tests'].includes(table)) {
+      for (const socket of globalIo.sockets.sockets.values()) {
+        const user = getSocketUser(socket);
+        const safeUpdate =
+          data?.data && typeof data.data === 'object'
+            ? {
+                ...data,
+                data: TestService.sanitizeTestForRole(data.data, user?.role || 'STUDENT', user),
+              }
+            : data;
+        socket.emit('db_sync_event', safeUpdate);
+      }
+      return;
+    }
     globalIo.emit('db_sync_event', data);
   }
 }

@@ -248,11 +248,25 @@ export interface Assessment {
   password?: string;
   questionsPerCandidate?: number;
   randomizeQuestions?: boolean;
+  easyCount?: number;
+  mediumCount?: number;
+  hardCount?: number;
+  totalQuestionsCount?: number;
+  questionPoolMode?: 'BANK' | 'CUSTOM';
+  questionPoolIds?: string[];
+  difficultyDistribution?: {
+    easy: number;
+    medium: number;
+    hard: number;
+    total?: number;
+  };
   isEqualMarks?: boolean;
   marksPerQuestion?: number;
   allowRetake?: boolean; // When true or maxAttempts === 2, retake test is allowed only once
   totalPoints?: number;
   showResultsToStudents?: boolean;
+  resultsPublished?: boolean;
+  results_published?: boolean;
   restartPermissions?: Record<
     string,
     {
@@ -442,6 +456,20 @@ export interface CandidateSession {
   currentQuestionIndex: number;
   currentQuestion?: number;
   questionOrder?: string[];
+  allocatedQuestionIds?: string[];
+  allocated_question_ids?: string[];
+  allocatedEasyCount?: number;
+  allocated_easy_count?: number;
+  allocatedMediumCount?: number;
+  allocated_medium_count?: number;
+  allocatedHardCount?: number;
+  allocated_hard_count?: number;
+  allocationStatus?: string;
+  allocation_status?: string;
+  allocatedAt?: string;
+  allocated_at?: string;
+  allocatedQuestions?: Question[];
+  allocated_questions?: Question[];
   selectedAnswers?: Record<string, string>;
   codeMap?: Record<string, string>;
   languageMap?: Record<string, string>;

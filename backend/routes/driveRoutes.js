@@ -1,9 +1,12 @@
 import { Router } from 'express';
 import { getStorageMetrics, testConnection, isDriveConfigured } from '../services/googleDriveService.js';
-import { sendSuccess, sendError } from '../utils/response.js';
+import { sendSuccess } from '../utils/response.js';
 import { asyncHandler } from '../middleware/asyncHandler.js';
+import { authenticate } from '../middleware/authMiddleware.js';
+import { requireRole } from '../middleware/roleMiddleware.js';
 
 const router = Router();
+router.use(authenticate, requireRole('ADMIN'));
 
 /**
  * GET /api/drive/storage

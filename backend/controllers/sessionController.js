@@ -1,8 +1,13 @@
 import { SessionService } from '../services/sessionService.js';
+import { redactUnpublishedSessionForStudent } from '../services/resultPrivacyService.js';
 import { memoryStore } from '../services/supabaseService.js';
 import { isStudentUser } from '../middleware/authMiddleware.js';
 import { sendSuccess, sendPaginated, sendError } from '../utils/response.js';
 import { logger } from '../utils/logger.js';
+
+function isPrivilegedViewer(user) {
+  return ['ADMIN', 'FACULTY'].includes(String(user?.role || '').toUpperCase());
+}
 
 export class SessionController {
   static async getAllSessions(req, res, next) {
@@ -11,6 +16,9 @@ export class SessionController {
       const targetTest = test_id || testId;
       const requestedStudent = student_id || studentId;
       const isStudent = isStudentUser(req.user);
+      if (!isStudent && !isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
+      }
 
       let targetStudent = requestedStudent;
       if (isStudent) {
@@ -29,7 +37,9 @@ export class SessionController {
       if (status) sessions = sessions.filter((s) => s.status?.toUpperCase() === status.toUpperCase());
 
       const total = sessions.length;
-      const paginated = sessions.slice((p - 1) * l, (p - 1) * l + l);
+      const paginated = sessions
+        .slice((p - 1) * l, (p - 1) * l + l)
+        .map((s) => (isStudent ? redactUnpublishedSessionForStudent(s) : s));
       return sendPaginated(res, paginated, { page: p, limit: l, total, hasMore: p * l < total }, 'Sessions retrieved successfully.');
     } catch (err) {
       return sendError(res, 'Unable to fetch data from the database.', 500, 'DATABASE_FETCH_FAILED', req.requestId);
@@ -42,6 +52,9 @@ export class SessionController {
       const targetTestId = test_id || testId;
       const requestedStudentId = student_id || studentId;
       const isStudent = isStudentUser(req.user);
+      if (!isStudent && !isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
+      }
 
       let targetStudentId = requestedStudentId || req.user?.id;
       let targetName = student_name || studentName || req.user?.name || 'Student';
@@ -63,7 +76,7 @@ export class SessionController {
       const result = await SessionService.startOrRestoreSession(targetTestId, targetStudentId, targetName, null, targetEmail);
       return sendSuccess(
         res,
-        result.session,
+        isStudent ? redactUnpublishedSessionForStudent(result.session) : result.session,
         result.isRestored ? 'Active session restored.' : 'New session started.',
         result.isRestored ? 200 : 201
       );
@@ -79,6 +92,9 @@ export class SessionController {
         return sendError(res, 'Session not found.', 404, 'NOT_FOUND');
       }
       const isStudent = isStudentUser(req.user);
+      if (!isStudent && !isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
+      }
       if (isStudent) {
         const ownerId = session.student_id || session.candidateId;
         const ownerEmail = (session.student_email || session.candidateEmail || '').toLowerCase();
@@ -90,6 +106,7 @@ export class SessionController {
         if (!isOwner) {
           return sendError(res, 'Access denied. You can only access your own session.', 403, 'FORBIDDEN', req.requestId);
         }
+        return sendSuccess(res, redactUnpublishedSessionForStudent(session));
       }
       return sendSuccess(res, session);
     } catch (err) {
@@ -100,11 +117,14 @@ export class SessionController {
   static async getStudentSessions(req, res, next) {
     try {
       const isStudent = isStudentUser(req.user);
+      if (!isStudent && !isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
+      }
       if (isStudent && req.params.studentId !== req.user.id && req.params.studentId !== req.user.email) {
         return sendError(res, 'Access denied. You can only view your own sessions.', 403, 'FORBIDDEN', req.requestId);
       }
       const sessions = await SessionService.getStudentSessions(req.params.studentId);
-      return sendSuccess(res, sessions);
+      return sendSuccess(res, isStudent ? sessions.map((s) => redactUnpublishedSessionForStudent(s)) : sessions);
     } catch (err) {
       next(err);
     }
@@ -117,9 +137,8 @@ export class SessionController {
         return sendError(res, 'Session not found.', 404, 'NOT_FOUND');
       }
       const isStudent = isStudentUser(req.user);
-      if (!isStudent && req.user.role !== 'ADMIN' && req.user.role !== 'FACULTY') {
-        logger.warn(`[${req.requestId || 'NO_REQUEST_ID'}] Heartbeat rejected: authenticated_user_not_student.`);
-        return sendError(res, 'Only the student who owns this session can send its heartbeat.', 403, 'FORBIDDEN', req.requestId);
+      if (!isStudent && !isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
       }
       const ownerId = session.student_id || session.candidateId;
       const ownerEmail = (session.student_email || session.candidateEmail || '').toLowerCase();
@@ -129,7 +148,7 @@ export class SessionController {
         (ownerEmail && userEmail && ownerEmail === userEmail) ||
         (ownerId && userEmail && ownerId.toLowerCase() === userEmail) ||
         (req.user.register_number && (session.candidateRegisterNo === req.user.register_number || session.student_id === req.user.register_number)) ||
-        req.user.role === 'ADMIN';
+        String(req.user.role || '').toUpperCase() === 'ADMIN';
 
       if (!isOwner) {
         logger.warn(`[${req.requestId || 'NO_REQUEST_ID'}] Heartbeat rejected: session_owner_mismatch.`);
@@ -141,7 +160,11 @@ export class SessionController {
       }
       const result = await SessionService.recordHeartbeat(req.params.id);
       if (!result) return sendError(res, 'Session not found.', 404, 'NOT_FOUND', req.requestId);
-      return sendSuccess(res, result, 'Heartbeat recorded.');
+      return sendSuccess(
+        res,
+        isStudent ? redactUnpublishedSessionForStudent(result) : result,
+        'Heartbeat recorded.'
+      );
     } catch (err) {
       next(err);
     }
@@ -154,6 +177,9 @@ export class SessionController {
         return sendError(res, 'Session not found.', 404, 'NOT_FOUND');
       }
       const isStudent = isStudentUser(req.user);
+      if (!isStudent && !isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
+      }
       if (isStudent) {
         const ownerId = existing.student_id || existing.candidateId;
         const ownerEmail = (existing.student_email || existing.candidateEmail || '').toLowerCase();
@@ -170,7 +196,11 @@ export class SessionController {
         }
       }
       const session = await SessionService.submitSession(req.params.id);
-      return sendSuccess(res, session, 'Test session submitted.');
+      return sendSuccess(
+        res,
+        isStudent ? redactUnpublishedSessionForStudent(session) : session,
+        'Test session submitted.'
+      );
     } catch (err) {
       next(err);
     }
@@ -183,6 +213,9 @@ export class SessionController {
         return sendError(res, 'Session not found.', 404, 'NOT_FOUND');
       }
       const isStudent = isStudentUser(req.user);
+      if (!isStudent && !isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
+      }
       if (isStudent) {
         const ownerId = existing.student_id || existing.candidateId;
         const ownerEmail = existing.student_email || existing.candidateEmail;
@@ -192,7 +225,11 @@ export class SessionController {
       }
       const reason = req.body.reason || 'Terminated by administrative supervisor';
       const session = await SessionService.terminateSession(req.params.id, reason);
-      return sendSuccess(res, session, 'Test session terminated.');
+      return sendSuccess(
+        res,
+        isStudent ? redactUnpublishedSessionForStudent(session) : session,
+        'Test session terminated.'
+      );
     } catch (err) {
       next(err);
     }
@@ -202,10 +239,13 @@ export class SessionController {
     try {
       let sessions = await SessionService.getSessionsByTestId(req.params.testId);
       const isStudent = isStudentUser(req.user);
+      if (!isStudent && !isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
+      }
       if (isStudent) {
-        sessions = sessions.filter(
-          (s) => s.student_id === req.user.id || s.candidateId === req.user.id
-        );
+        sessions = sessions
+          .filter((s) => s.student_id === req.user.id || s.candidateId === req.user.id)
+          .map((s) => redactUnpublishedSessionForStudent(s));
       }
       return sendSuccess(res, sessions);
     } catch (err) {

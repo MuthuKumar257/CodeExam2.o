@@ -290,12 +290,41 @@ export class UserService {
       }
 
       const defaultPass = role === 'FACULTY' ? 'Faculty@123' : role === 'ADMIN' ? 'Admin@123' : 'Student@123';
-      const hashedPassword = await bcrypt.hash(password || defaultPass, 10);
+      const plainInput = password || defaultPass;
+      const hashedPassword = await bcrypt.hash(plainInput, 10);
       const userId = `usr-${role.toLowerCase()}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
 
+      let authUserId = null;
+      if (isSupabaseConfigured && supabase?.auth?.admin?.createUser) {
+        try {
+          const { data: sbCreated } = await supabase.auth.admin.createUser({
+            email: normalizedEmail,
+            password: plainInput,
+            email_confirm: true,
+            user_metadata: {
+              name: name.trim(),
+              role: role.toUpperCase(),
+              register_number: regStr,
+              department: department || 'Computer Science & Engineering',
+            },
+          });
+          if (sbCreated?.user?.id) {
+            authUserId = sbCreated.user.id;
+          }
+        } catch {}
+      }
+
+      const {
+        password: _ignorePass,
+        rawPassword: _ignoreRawPass,
+        tempPassword: _ignoreTempPass,
+        ...sanitizedExtra
+      } = extraFields || {};
+
       const newUser = {
-        ...extraFields,
+        ...sanitizedExtra,
         id: userId,
+        ...(authUserId ? { auth_user_id: authUserId } : {}),
         name: name.trim(),
         email: normalizedEmail,
         email_normalized: normalizedEmail,
@@ -529,8 +558,15 @@ export class UserService {
           ? await bcrypt.hash(item.password, 10)
           : hashedPassword;
 
+        const {
+          password: _ignorePass,
+          rawPassword: _ignoreRawPass,
+          tempPassword: _ignoreTempPass,
+          ...cleanItem
+        } = item;
+
         const studentRecord = {
-          ...item,
+          ...cleanItem,
           id: userId,
           name: item.name.trim(),
           email: item.email,

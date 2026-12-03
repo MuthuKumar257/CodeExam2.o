@@ -25,7 +25,6 @@ import { HistoryView } from './components/common/HistoryView';
 import { CandidateReview } from './components/faculty/CandidateReview';
 import { ReportsPage } from './components/faculty/ReportsPage';
 import { CandidatesPage } from './components/faculty/CandidatesPage';
-import { StudentRankingView } from './components/common/StudentRankingView';
 import { ErrorBoundary } from './components/common/ErrorBoundary';
 import { GraduationCap, ShieldCheck, Database, Loader2, Clock, AlertTriangle, RefreshCw, ExternalLink } from 'lucide-react';
 
@@ -133,13 +132,13 @@ import { RestartTestOptions } from './components/common/RestartTestModal';
 
 export default function App() {
   const getAssessmentResultVisibility = (assessment: Assessment | null | undefined): boolean => {
-    if (!assessment) return true;
+    if (!assessment) return false;
     return (
+      assessment.resultsPublished ??
+      assessment.results_published ??
       assessment.showResultsToStudents ??
       assessment.securitySettings?.showResultsToStudents ??
-      systemSettings.showResultsToStudents ??
-      facultySettings.defaultShowResultsToStudents ??
-      true
+      false
     );
   };
 
@@ -1712,6 +1711,17 @@ export default function App() {
         isPasswordProtected: asmData.isPasswordProtected ?? (asmData.password ? true : false),
         password: asmData.password,
         randomizeQuestions: asmData.randomizeQuestions,
+        easyCount: asmData.easyCount,
+        mediumCount: asmData.mediumCount,
+        hardCount: asmData.hardCount,
+        totalQuestionsCount: asmData.totalQuestionsCount,
+        questionsPerCandidate: asmData.questionsPerCandidate,
+        questionPoolMode: asmData.questionPoolMode,
+        questionPoolIds: asmData.questionPoolIds,
+        questionIds: asmData.questionIds,
+        difficultyDistribution: asmData.difficultyDistribution,
+        isEqualMarks: asmData.isEqualMarks,
+        marksPerQuestion: asmData.marksPerQuestion,
         allowedLanguages: asmData.allowedLanguages?.length
           ? asmData.allowedLanguages
           : (systemSettings.allowedLanguages?.length ? systemSettings.allowedLanguages : ['python', 'javascript']),
@@ -1764,6 +1774,7 @@ export default function App() {
       setActiveNav('faculty_dashboard');
     } catch (e) {
       console.error('Failed to create assessment in Firestore:', e);
+      alert(e instanceof Error ? e.message : 'Failed to publish assessment. Please check difficulty counts and try again.');
     }
   };
 
@@ -2382,6 +2393,7 @@ export default function App() {
     const durationMins = restartPerm?.customDurationMinutes || hydratedAsm.durationMinutes || 60;
 
     let authoritativeAttempt: any = null;
+    let backendAllocatedQuestions: Question[] = [];
     try {
       const authToken = await ensureAuthToken();
       const startHeaders: Record<string, string> = {
@@ -2405,19 +2417,50 @@ export default function App() {
         throw new Error(startPayload?.message || 'The assessment could not be started.');
       }
       authoritativeAttempt = startPayload.data?.session;
+      backendAllocatedQuestions = Array.isArray(startPayload.data?.allocatedQuestions)
+        ? startPayload.data.allocatedQuestions
+        : Array.isArray(authoritativeAttempt?.allocatedQuestions)
+        ? authoritativeAttempt.allocatedQuestions
+        : Array.isArray(authoritativeAttempt?.allocated_questions)
+        ? authoritativeAttempt.allocated_questions
+        : [];
+      if (backendAllocatedQuestions.length > 0) {
+        setQuestions((prev) => deduplicateById([...prev, ...backendAllocatedQuestions]));
+      }
     } catch (error) {
       console.error('[handleCandidateStartAssessment] Authoritative start failed:', error);
       alert(error instanceof Error ? error.message : 'The assessment could not be started. Please try again.');
       return;
     }
 
+    const effectivePoolQuestions =
+      backendAllocatedQuestions.length > 0 ? backendAllocatedQuestions : hydratedAsm.questions;
+
     if (activeSess && !restartPerm) {
+      const restoredOrder =
+        (Array.isArray(authoritativeAttempt?.allocated_question_ids) && authoritativeAttempt.allocated_question_ids.length > 0
+          ? authoritativeAttempt.allocated_question_ids
+          : null) ||
+        (Array.isArray(authoritativeAttempt?.questionOrder) && authoritativeAttempt.questionOrder.length > 0
+          ? authoritativeAttempt.questionOrder
+          : null) ||
+        (backendAllocatedQuestions.length > 0 ? backendAllocatedQuestions.map((q) => q.id) : activeSess.questionOrder);
+
       const restoredAttempt = {
         ...activeSess,
         id: authoritativeAttempt?.id || activeSess.id,
         attemptId: authoritativeAttempt?.id || activeSess.attemptId,
         state: 'ACTIVE',
         submissionStatus: 'IN_PROGRESS',
+        questionOrder: restoredOrder,
+        allocatedQuestionIds: restoredOrder,
+        allocated_question_ids: restoredOrder,
+        allocatedQuestions: backendAllocatedQuestions.length > 0 ? backendAllocatedQuestions : activeSess.allocatedQuestions,
+        allocatedEasyCount: authoritativeAttempt?.allocatedEasyCount ?? authoritativeAttempt?.allocated_easy_count ?? activeSess.allocatedEasyCount,
+        allocatedMediumCount: authoritativeAttempt?.allocatedMediumCount ?? authoritativeAttempt?.allocated_medium_count ?? activeSess.allocatedMediumCount,
+        allocatedHardCount: authoritativeAttempt?.allocatedHardCount ?? authoritativeAttempt?.allocated_hard_count ?? activeSess.allocatedHardCount,
+        allocationStatus: authoritativeAttempt?.allocationStatus ?? authoritativeAttempt?.allocation_status ?? activeSess.allocationStatus ?? 'ALLOCATED',
+        totalPoints: authoritativeAttempt?.total_marks ?? activeSess.totalPoints,
         startedAt: authoritativeAttempt?.start_time || authoritativeAttempt?.started_at || activeSess.startedAt,
         startTime: authoritativeAttempt?.start_time || authoritativeAttempt?.started_at || activeSess.startTime,
         testEndTime: authoritativeAttempt?.end_time || activeSess.testEndTime,
@@ -2431,23 +2474,35 @@ export default function App() {
       const newAttemptId = authoritativeAttempt?.id || `attempt-${studentId}-${asmId}-${attemptNum}`;
       setActiveCandidateSessionId(newAttemptId);
 
-      const assignedQuestionOrder = generateCandidateQuestionOrder(
-        hydratedAsm,
-        {
-          id: newAttemptId,
-          candidateId: studentId,
-          studentId,
-          candidateEmail: currentUser.email,
-          candidateRegisterNo: currentUser.registerNumber || currentUser.registerNo,
-          attemptNumber: attemptNum,
-        },
-        hydratedAsm.questions
-      );
-      const totalPossiblePoints = getAssessmentTotalMaxMarks(
-        hydratedAsm,
-        { questionOrder: assignedQuestionOrder } as any,
-        hydratedAsm.questions
-      );
+      const assignedQuestionOrder =
+        (Array.isArray(authoritativeAttempt?.allocated_question_ids) && authoritativeAttempt.allocated_question_ids.length > 0
+          ? authoritativeAttempt.allocated_question_ids
+          : null) ||
+        (Array.isArray(authoritativeAttempt?.questionOrder) && authoritativeAttempt.questionOrder.length > 0
+          ? authoritativeAttempt.questionOrder
+          : null) ||
+        (backendAllocatedQuestions.length > 0
+          ? backendAllocatedQuestions.map((q) => q.id)
+          : generateCandidateQuestionOrder(
+              hydratedAsm,
+              {
+                id: newAttemptId,
+                candidateId: studentId,
+                studentId,
+                candidateEmail: currentUser.email,
+                candidateRegisterNo: currentUser.registerNumber || currentUser.registerNo,
+                attemptNumber: attemptNum,
+              },
+              effectivePoolQuestions
+            ));
+      const totalPossiblePoints =
+        Number(authoritativeAttempt?.total_marks) > 0
+          ? Number(authoritativeAttempt.total_marks)
+          : getAssessmentTotalMaxMarks(
+              hydratedAsm,
+              { questionOrder: assignedQuestionOrder, allocatedQuestions: backendAllocatedQuestions } as any,
+              effectivePoolQuestions
+            );
 
       const newAttempt: CandidateSession = {
         id: newAttemptId,
@@ -2468,6 +2523,14 @@ export default function App() {
         currentQuestionIndex: 0,
         currentQuestion: 0,
         questionOrder: assignedQuestionOrder,
+        allocatedQuestionIds: assignedQuestionOrder,
+        allocated_question_ids: assignedQuestionOrder,
+        allocatedQuestions: backendAllocatedQuestions,
+        allocatedEasyCount: authoritativeAttempt?.allocatedEasyCount ?? authoritativeAttempt?.allocated_easy_count ?? 0,
+        allocatedMediumCount: authoritativeAttempt?.allocatedMediumCount ?? authoritativeAttempt?.allocated_medium_count ?? 0,
+        allocatedHardCount: authoritativeAttempt?.allocatedHardCount ?? authoritativeAttempt?.allocated_hard_count ?? 0,
+        allocationStatus: authoritativeAttempt?.allocationStatus ?? authoritativeAttempt?.allocation_status ?? 'ALLOCATED',
+        allocatedAt: authoritativeAttempt?.allocatedAt ?? authoritativeAttempt?.allocated_at,
         selectedAnswers: {},
         codeMap: {},
         durationMinutes: durationMins,
@@ -2913,9 +2976,34 @@ export default function App() {
     securitySettings: { maxWarnings: 5 },
   } as any;
 
-  const hydrateAssessmentQuestions = (asm: Assessment | null | undefined): Assessment => {
+  const hydrateAssessmentQuestions = (asm: Assessment | null | undefined, sessionOverride?: CandidateSession | null): Assessment => {
     if (!asm) return defaultAssessment;
+    const allocatedFromSess =
+      (Array.isArray(sessionOverride?.allocatedQuestions) && sessionOverride.allocatedQuestions.length > 0
+        ? sessionOverride.allocatedQuestions
+        : null) ||
+      (Array.isArray((sessionOverride as any)?.allocated_questions) && (sessionOverride as any).allocated_questions.length > 0
+        ? (sessionOverride as any).allocated_questions
+        : null);
+    if (allocatedFromSess) {
+      return { ...asm, questions: allocatedFromSess };
+    }
+    const orderFromSess =
+      sessionOverride?.allocatedQuestionIds ||
+      (sessionOverride as any)?.allocated_question_ids ||
+      sessionOverride?.questionOrder;
+    if (Array.isArray(orderFromSess) && orderFromSess.length > 0) {
+      const matched = orderFromSess
+        .map((qid: string) => questions.find((q) => q.id === qid) || asm.questions?.find((q) => q.id === qid))
+        .filter(Boolean) as Question[];
+      if (matched.length > 0) {
+        return { ...asm, questions: matched };
+      }
+    }
     if (asm.questions && Array.isArray(asm.questions) && asm.questions.length > 0) return asm;
+    if (asm.randomizeQuestions && asm.questionPoolMode === 'BANK' && !isStudentUser(currentUser)) {
+      return { ...asm, questions: [] };
+    }
     const asmAny = asm as any;
     if (asmAny.questionIds && Array.isArray(asmAny.questionIds) && asmAny.questionIds.length > 0) {
       const matched = asmAny.questionIds
@@ -2929,11 +3017,18 @@ export default function App() {
     if (related.length > 0) {
       return { ...asm, questions: related };
     }
-    return { ...asm, questions: questions.length > 0 ? questions.slice(0, 5) : [] };
+    return { ...asm, questions: isStudentUser(currentUser) ? [] : (questions.length > 0 ? questions.slice(0, 5) : []) };
   };
 
   const rawActiveAsm = assessments.find((a) => a.id === activeCandidateAssessmentId) || assessments[0] || defaultAssessment;
-  const hydratedAsm = hydrateAssessmentQuestions(rawActiveAsm);
+  const candidateMatchingSessions = currentUser
+    ? sessions.filter((s) => s.assessmentId === activeCandidateAssessmentId && (s.candidateId === currentUser.id || (s as any).studentId === currentUser.id))
+    : [];
+  const resolvedCandidateSessionForHydration =
+    (activeCandidateSessionId ? sessions.find((s) => s.id === activeCandidateSessionId && (s.candidateId === currentUser?.id || (s as any).studentId === currentUser?.id)) : null) ||
+    candidateMatchingSessions.find((s) => s.state === 'ACTIVE') ||
+    (candidateMatchingSessions.length > 0 ? candidateMatchingSessions[candidateMatchingSessions.length - 1] : null);
+  const hydratedAsm = hydrateAssessmentQuestions(rawActiveAsm, resolvedCandidateSessionForHydration);
   const activeAssessmentObj: Assessment = {
     ...hydratedAsm,
     securitySettings: {
@@ -2942,13 +3037,8 @@ export default function App() {
       maxPauseDurationMinutes: systemSettings?.maxPauseDurationMinutes || hydratedAsm.securitySettings?.maxPauseDurationMinutes || 15,
     },
   };
-  const candidateMatchingSessions = currentUser
-    ? sessions.filter((s) => s.assessmentId === activeCandidateAssessmentId && (s.candidateId === currentUser.id || (s as any).studentId === currentUser.id))
-    : [];
   const activeCandidateSession: CandidateSession =
-    (activeCandidateSessionId ? sessions.find((s) => s.id === activeCandidateSessionId && (s.candidateId === currentUser?.id || (s as any).studentId === currentUser?.id)) : null) ||
-    candidateMatchingSessions.find((s) => s.state === 'ACTIVE') ||
-    (candidateMatchingSessions.length > 0 ? candidateMatchingSessions[candidateMatchingSessions.length - 1] : {
+    resolvedCandidateSessionForHydration || {
       id: activeCandidateSessionId || `attempt-${currentUser?.id || 'candidate'}-${activeCandidateAssessmentId || 'asm'}-${Date.now()}`,
       attemptId: activeCandidateSessionId || `attempt-${currentUser?.id || 'candidate'}-${activeCandidateAssessmentId || 'asm'}-${Date.now()}`,
       attemptNumber: candidateMatchingSessions.length + 1,
@@ -2976,7 +3066,7 @@ export default function App() {
       flags: [],
       startedAt: new Date().toISOString(),
       startTime: new Date().toISOString(),
-    });
+    };
 
   // AUTH LOADING STATE
   if (authLoading) {
@@ -3401,6 +3491,7 @@ export default function App() {
                     assessments={facultyAllAssessments.length > 0 ? facultyAllAssessments : assessments}
                     sessions={sessions}
                     submissions={submissions}
+                    questions={questions}
                     classes={classes}
                     users={users}
                     onCreateAssessmentTrigger={() => {
@@ -3468,6 +3559,8 @@ export default function App() {
                   <LiveMonitoring
                     assessments={assessments}
                     sessions={sessions}
+                    questions={questions}
+                    users={users}
                     onInspectCandidate={(sessId) => {
                       setSelectedSessionId(sessId);
                       setInspectOriginNav('faculty_live');
@@ -3620,19 +3713,7 @@ export default function App() {
                 />
               )}
 
-              {activeNav === 'candidate_rankings' && (
-                <StudentRankingView
-                  users={users}
-                  classes={classes}
-                  assessments={assessments}
-                  sessions={sessions}
-                  submissions={submissions}
-                  questions={questions}
-                  results={results}
-                />
-              )}
-
-              {(!['candidate_settings', 'candidate_rankings'].includes(activeNav)) && (
+              {activeNav !== 'candidate_settings' && (
                 <>
                   {candidateStage === 'DASHBOARD' && (() => {
                     const studentClasses = classes.filter(
@@ -3655,14 +3736,18 @@ export default function App() {
                       return false;
                     });
                     const finalDisplayAssessments = candidateAssessments.length > 0 ? candidateAssessments : assessments;
-                    const visibleAssessments = finalDisplayAssessments.map((assessment) => ({
-                      ...assessment,
-                      showResultsToStudents: getAssessmentResultVisibility(assessment),
-                      securitySettings: {
-                        ...(assessment.securitySettings || {}),
-                        showResultsToStudents: getAssessmentResultVisibility(assessment),
-                      },
-                    }));
+                    const visibleAssessments = finalDisplayAssessments.map((assessment) => {
+                      const pub = getAssessmentResultVisibility(assessment);
+                      return {
+                        ...assessment,
+                        resultsPublished: pub,
+                        showResultsToStudents: pub,
+                        securitySettings: {
+                          ...(assessment.securitySettings || {}),
+                          showResultsToStudents: pub,
+                        },
+                      };
+                    });
                     return (
                       <CandidateDashboard
                         assessments={visibleAssessments}
@@ -3831,14 +3916,18 @@ export default function App() {
                 <AssessmentCompletedLockView
                   assessment={
                     activeAssessmentObj
-                      ? {
-                          ...activeAssessmentObj,
-                          showResultsToStudents: getAssessmentResultVisibility(activeAssessmentObj),
-                          securitySettings: {
-                            ...(activeAssessmentObj.securitySettings || {}),
-                            showResultsToStudents: getAssessmentResultVisibility(activeAssessmentObj),
-                          },
-                        }
+                      ? (() => {
+                          const pub = getAssessmentResultVisibility(activeAssessmentObj);
+                          return {
+                            ...activeAssessmentObj,
+                            resultsPublished: pub,
+                            showResultsToStudents: pub,
+                            securitySettings: {
+                              ...(activeAssessmentObj.securitySettings || {}),
+                              showResultsToStudents: pub,
+                            },
+                          };
+                        })()
                       : activeAssessmentObj
                   }
                   session={activeCandidateSession}

@@ -1,7 +1,75 @@
 import { memoryStore, supabase, isSupabaseConfigured } from './supabaseService.js';
 import { QuestionService, sanitizeQuestionForRole } from './questionService.js';
-import { getAuthoritativeAssessmentMaxMarks } from './scoringService.js';
+import { getAuthoritativeAssessmentMaxMarks, roundMarks } from './scoringService.js';
+import {
+  getAssessmentAllocationConfig,
+  getEligibleQuestionsForAssessment,
+  validateAssessmentAllocationConfig,
+  normalizeQuestionRecord,
+} from './allocationService.js';
 import { logger } from '../utils/logger.js';
+
+function isPrivileged(role) {
+  const upper = String(role || 'STUDENT').toUpperCase();
+  return upper === 'ADMIN' || upper === 'FACULTY';
+}
+
+const STUDENT_RESULT_FIELDS = [
+  'candidateResults',
+  'candidate_results',
+  'studentResults',
+  'student_results',
+  'results',
+  'leaderboard',
+  'rankings',
+  'studentRankings',
+  'student_rankings',
+  'topPerformers',
+  'top_performers',
+  'statistics',
+  'aggregateStatistics',
+  'aggregate_statistics',
+  'performance',
+  'performanceData',
+];
+
+function removeStudentResultFields(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const sanitized = { ...value };
+  for (const key of STUDENT_RESULT_FIELDS) {
+    delete sanitized[key];
+  }
+  return sanitized;
+}
+
+function findStudentAllocationIdsForTest(testId, user) {
+  if (!user) return [];
+  const uid = user.id ? String(user.id) : '';
+  const email = user.email ? String(user.email).trim().toLowerCase() : '';
+
+  const matches = (rec) => {
+    const rId = rec?.student_id || rec?.candidateId || rec?.studentId;
+    const rEmail = (rec?.student_email || rec?.candidateEmail || '').toLowerCase();
+    return Boolean(
+      (uid && rId && String(rId) === uid) ||
+      (email && rEmail && rEmail === email) ||
+      (email && rId && String(rId).toLowerCase() === email)
+    );
+  };
+
+  const alloc = (memoryStore.allocations || []).find(
+    (a) => String(a.assessment_id) === String(testId) && matches(a) && Array.isArray(a.allocated_question_ids)
+  );
+  if (alloc) return alloc.allocated_question_ids.map(String);
+
+  const sess = (memoryStore.sessions || []).find(
+    (s) =>
+      String(s.test_id || s.assessmentId) === String(testId) &&
+      matches(s) &&
+      Array.isArray(s.allocated_question_ids || s.questionOrder)
+  );
+  return sess ? (sess.allocated_question_ids || sess.questionOrder).map(String) : [];
+}
 
 export class TestService {
   static async listTests(filter = {}) {
@@ -76,7 +144,7 @@ export class TestService {
     };
   }
 
-  static async getTestById(id, role = 'STUDENT') {
+  static async getTestById(id, role = 'STUDENT', user = null) {
     let test = memoryStore.tests.find((t) => t.id === id && !t.is_deleted);
     if (!test && isSupabaseConfigured && supabase) {
       try {
@@ -95,35 +163,77 @@ export class TestService {
     }
     if (!test) return null;
 
-    // Load full question objects for this test (sanitized for role)
-    const allQuestionsRes = await QuestionService.listQuestions(role, { limit: 1000 });
+    if (!isPrivileged(role)) {
+      const allocatedIds = findStudentAllocationIdsForTest(id, user);
+      const allocatedQuestions = [];
+      for (const qId of allocatedIds) {
+        const found = await QuestionService.getQuestionById(qId, role);
+        if (found) allocatedQuestions.push(found);
+      }
+      return this.sanitizeTestForRole(
+        {
+          ...test,
+          questions: allocatedQuestions,
+        },
+        role,
+        user
+      );
+    }
+
+    // Privileged users get the full eligible question pool
+    const allQuestionsRes = await QuestionService.listQuestions('FACULTY', { limit: 1000 });
     const allQuestions = Array.isArray(allQuestionsRes?.data) ? allQuestionsRes.data : [];
-    const questionIds = Array.isArray(test.question_ids) ? test.question_ids : [];
-    const questions = allQuestions.filter((q) => questionIds.includes(q.id));
+    const eligible = getEligibleQuestionsForAssessment(test, allQuestions);
 
     return {
       ...test,
-      questions,
+      questions: eligible,
     };
   }
 
-  static sanitizeTestForRole(test, role = 'STUDENT') {
+  static sanitizeTestForRole(test, role = 'STUDENT', user = null) {
     if (!test || typeof test !== 'object') return test;
-    const upper = String(role || 'STUDENT').toUpperCase();
-    if (upper === 'ADMIN' || upper === 'FACULTY') return test;
+    if (isPrivileged(role)) return test;
 
-    const sanitized = { ...test };
-    if (Array.isArray(sanitized.questions)) {
-      sanitized.questions = sanitized.questions.map((q) =>
-        typeof q === 'string' ? q : sanitizeQuestionForRole(q, role)
-      );
-    }
-    if (sanitized.data && typeof sanitized.data === 'object' && Array.isArray(sanitized.data.questions)) {
+    const allocatedIds = findStudentAllocationIdsForTest(test.id, user);
+    const allocatedSet = new Set(allocatedIds);
+    const bankQuestions = (memoryStore.questions || []).map(normalizeQuestionRecord);
+    const sourceQuestions = [
+      ...(Array.isArray(test.questions) ? test.questions.filter((q) => q && typeof q === 'object') : []),
+      ...bankQuestions,
+    ];
+    const sourceById = new Map(sourceQuestions.map((q) => [String(q.id), q]));
+    const studentQuestions = allocatedIds
+      .map((qId) => sourceById.get(String(qId)))
+      .filter(Boolean)
+      .map((q) => sanitizeQuestionForRole(q, role));
+
+    const sanitized = removeStudentResultFields({
+      ...test,
+      questions: studentQuestions,
+      question_ids: allocatedIds,
+      questionIds: allocatedIds,
+      allocated_question_ids: allocatedIds,
+    });
+    delete sanitized.question_pool_ids;
+    delete sanitized.questionPoolIds;
+
+    if (sanitized.data && typeof sanitized.data === 'object') {
+      const {
+        questions: _dq,
+        questionIds: _dqids,
+        question_ids: _dq_ids,
+        questionPoolIds: _dqpids,
+        question_pool_ids: _dqp_ids,
+        ...remainingData
+      } = sanitized.data;
       sanitized.data = {
-        ...sanitized.data,
-        questions: sanitized.data.questions.map((q) =>
-          typeof q === 'string' ? q : sanitizeQuestionForRole(q, role)
-        ),
+        ...removeStudentResultFields(remainingData),
+        questions: Array.isArray(test.data?.questions)
+          ? test.data.questions
+              .filter((q) => typeof q === 'object' && allocatedSet.has(String(q.id)))
+              .map((q) => sanitizeQuestionForRole(q, role))
+          : studentQuestions,
       };
     }
     return sanitized;
@@ -133,19 +243,47 @@ export class TestService {
     const id = data.id || `test-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
     const questionIds = Array.isArray(data.question_ids)
       ? data.question_ids
-      : (Array.isArray(data.questions) ? data.questions.map((q) => typeof q === 'string' ? q : q.id) : []);
+      : Array.isArray(data.questionIds)
+      ? data.questionIds
+      : Array.isArray(data.questions)
+      ? data.questions.map((q) => (typeof q === 'string' ? q : q.id)).filter(Boolean)
+      : [];
 
-    const isEqualMarks = Boolean(data.is_equal_marks ?? data.isEqualMarks ?? true);
+    const allocCfg = getAssessmentAllocationConfig({ ...data, question_ids: questionIds });
+    const statusUpper = String(data.status || 'ACTIVE').toUpperCase();
+    if (statusUpper !== 'DRAFT') {
+      validateAssessmentAllocationConfig({ ...data, question_ids: questionIds }, memoryStore.questions);
+    }
+
+    const explicitEqual = data.is_equal_marks ?? data.isEqualMarks;
+    const isEqualMarks =
+      explicitEqual !== undefined
+        ? Boolean(explicitEqual)
+        : !(allocCfg.randomizeQuestions && allocCfg.hasDifficultyCounts);
     const marksPerQuestion = data.marks_per_question ?? data.marksPerQuestion ?? (isEqualMarks ? 20 : null);
 
     let totalMarks = 0;
     if (isEqualMarks && marksPerQuestion) {
-      totalMarks = (questionIds.length || 1) * Number(marksPerQuestion);
-    } else if (questionIds.length > 0) {
+      const count = allocCfg.totalCount || questionIds.length || 1;
+      totalMarks = roundMarks(count * Number(marksPerQuestion));
+    } else if (questionIds.length > 0 && !allocCfg.randomizeQuestions) {
       totalMarks = getAuthoritativeAssessmentMaxMarks(
         { is_equal_marks: isEqualMarks, marks_per_question: marksPerQuestion, question_ids: questionIds },
         memoryStore.questions,
         memoryStore.testcases
+      );
+    } else if (allocCfg.randomizeQuestions && allocCfg.hasDifficultyCounts) {
+      const eligible = getEligibleQuestionsForAssessment({ ...data, question_ids: questionIds }, memoryStore.questions);
+      const avgMarks = (diff) => {
+        const list = eligible.filter((q) => q.difficulty === diff);
+        if (list.length === 0) return 0;
+        const sum = list.reduce((acc, q) => acc + Number(q.marks ?? q.points ?? 20), 0);
+        return sum / list.length;
+      };
+      totalMarks = roundMarks(
+        allocCfg.easyCount * avgMarks('EASY') +
+        allocCfg.mediumCount * avgMarks('MEDIUM') +
+        allocCfg.hardCount * avgMarks('HARD')
       );
     }
     if (totalMarks <= 0) totalMarks = Number(data.total_marks || data.totalMarks || 100);
@@ -153,6 +291,14 @@ export class TestService {
     const durationMinutes = Number(data.duration_minutes || data.durationMinutes || data.duration || 60);
     const startTime = data.start_time || data.startTime || new Date().toISOString();
     const endTime = data.end_time || data.endTime || new Date(Date.now() + 7 * 86400000).toISOString();
+
+    const resultsPublished = Boolean(
+      data.resultsPublished ??
+      data.results_published ??
+      data.showResultsToStudents ??
+      data.securitySettings?.showResultsToStudents ??
+      false
+    );
 
     const newTest = {
       id,
@@ -165,6 +311,28 @@ export class TestService {
       startTime,
       end_time: endTime,
       endTime,
+      randomize_questions: allocCfg.randomizeQuestions,
+      randomizeQuestions: allocCfg.randomizeQuestions,
+      easy_count: allocCfg.easyCount,
+      easyCount: allocCfg.easyCount,
+      medium_count: allocCfg.mediumCount,
+      mediumCount: allocCfg.mediumCount,
+      hard_count: allocCfg.hardCount,
+      hardCount: allocCfg.hardCount,
+      total_questions_count: allocCfg.totalCount,
+      totalQuestionsCount: allocCfg.totalCount,
+      questions_per_candidate: allocCfg.totalCount || Number(data.questions_per_candidate ?? data.questionsPerCandidate ?? questionIds.length) || 0,
+      questionsPerCandidate: allocCfg.totalCount || Number(data.questions_per_candidate ?? data.questionsPerCandidate ?? questionIds.length) || 0,
+      question_pool_mode: allocCfg.poolMode,
+      questionPoolMode: allocCfg.poolMode,
+      question_pool_ids: allocCfg.poolMode === 'CUSTOM' ? questionIds : [],
+      questionPoolIds: allocCfg.poolMode === 'CUSTOM' ? questionIds : [],
+      difficulty_distribution: {
+        easy: allocCfg.easyCount,
+        medium: allocCfg.mediumCount,
+        hard: allocCfg.hardCount,
+        total: allocCfg.totalCount,
+      },
       is_equal_marks: isEqualMarks,
       isEqualMarks,
       marks_per_question: marksPerQuestion,
@@ -172,9 +340,16 @@ export class TestService {
       total_marks: totalMarks,
       totalMarks,
       passing_marks: Number(data.passing_marks || Math.round(totalMarks * 0.4)),
+      resultsPublished,
+      results_published: resultsPublished,
+      showResultsToStudents: resultsPublished,
+      securitySettings: {
+        ...(data.securitySettings || {}),
+        showResultsToStudents: resultsPublished,
+      },
       faculty_id: facultyId,
       faculty_name: data.faculty_name || facultyName,
-      status: data.status || 'ACTIVE',
+      status: statusUpper,
       question_ids: questionIds,
       questions: questionIds,
       allowed_languages: data.allowed_languages || ['javascript', 'python', 'cpp', 'java'],
@@ -197,6 +372,14 @@ export class TestService {
         maximum_marks: Number(newTest.total_marks || newTest.totalMarks || 100),
         status: newTest.status || 'ACTIVE',
         faculty_id: newTest.faculty_id || 'usr-faculty-01',
+        results_published: resultsPublished,
+        randomize_questions: newTest.randomize_questions,
+        easy_count: newTest.easy_count,
+        medium_count: newTest.medium_count,
+        hard_count: newTest.hard_count,
+        total_questions_count: newTest.total_questions_count,
+        question_pool_ids: newTest.question_pool_ids,
+        questions_per_candidate: newTest.questions_per_candidate,
         allowed_languages: newTest.allowed_languages || ['javascript', 'python', 'cpp', 'java'],
         data: newTest,
         updated_at: new Date().toISOString(),
@@ -207,7 +390,7 @@ export class TestService {
         logger.warn('Supabase create assessment fallback:', err.message);
       }
       try {
-        await supabase.from('tests').upsert(newTest);
+        await supabase.from('tests').upsert(dbRow);
       } catch {}
     }
 
@@ -219,10 +402,28 @@ export class TestService {
     if (index === -1) return null;
 
     const current = memoryStore.tests[index];
+    const mergedCandidate = { ...current, ...data, id };
+    const statusUpper = String(mergedCandidate.status || 'ACTIVE').toUpperCase();
+    const allocCfg = getAssessmentAllocationConfig(mergedCandidate);
+    if (statusUpper !== 'DRAFT') {
+      validateAssessmentAllocationConfig(mergedCandidate, memoryStore.questions);
+    }
+
     const startTime = data.start_time || data.startTime || current.start_time || current.startTime;
     const endTime = data.end_time || data.endTime || current.end_time || current.endTime;
-    const isEqualMarks = Boolean(data.is_equal_marks ?? data.isEqualMarks ?? current.is_equal_marks ?? current.isEqualMarks ?? true);
+    const isEqualMarks = Boolean(data.is_equal_marks ?? data.isEqualMarks ?? current.is_equal_marks ?? current.isEqualMarks ?? false);
     const marksPerQuestion = data.marks_per_question ?? data.marksPerQuestion ?? current.marks_per_question ?? current.marksPerQuestion;
+
+    const nextResultsPublished =
+      data.resultsPublished !== undefined
+        ? Boolean(data.resultsPublished)
+        : data.results_published !== undefined
+        ? Boolean(data.results_published)
+        : data.showResultsToStudents !== undefined
+        ? Boolean(data.showResultsToStudents)
+        : data.securitySettings?.showResultsToStudents !== undefined
+        ? Boolean(data.securitySettings.showResultsToStudents)
+        : Boolean(current.resultsPublished ?? current.results_published ?? current.showResultsToStudents ?? false);
 
     const updated = {
       ...current,
@@ -232,6 +433,28 @@ export class TestService {
       startTime,
       end_time: endTime,
       endTime,
+      resultsPublished: nextResultsPublished,
+      results_published: nextResultsPublished,
+      showResultsToStudents: nextResultsPublished,
+      securitySettings: {
+        ...(current.securitySettings || {}),
+        ...(data.securitySettings || {}),
+        showResultsToStudents: nextResultsPublished,
+      },
+      randomize_questions: allocCfg.randomizeQuestions,
+      randomizeQuestions: allocCfg.randomizeQuestions,
+      easy_count: allocCfg.easyCount,
+      easyCount: allocCfg.easyCount,
+      medium_count: allocCfg.mediumCount,
+      mediumCount: allocCfg.mediumCount,
+      hard_count: allocCfg.hardCount,
+      hardCount: allocCfg.hardCount,
+      total_questions_count: allocCfg.totalCount,
+      totalQuestionsCount: allocCfg.totalCount,
+      questions_per_candidate: allocCfg.totalCount || Number(mergedCandidate.questions_per_candidate ?? mergedCandidate.questionsPerCandidate ?? 0),
+      questionsPerCandidate: allocCfg.totalCount || Number(mergedCandidate.questions_per_candidate ?? mergedCandidate.questionsPerCandidate ?? 0),
+      question_pool_mode: allocCfg.poolMode,
+      questionPoolMode: allocCfg.poolMode,
       is_equal_marks: isEqualMarks,
       isEqualMarks,
       marks_per_question: marksPerQuestion,
@@ -252,6 +475,14 @@ export class TestService {
         maximum_marks: Number(updated.total_marks || updated.totalMarks || 100),
         status: updated.status || 'ACTIVE',
         faculty_id: updated.faculty_id || 'usr-faculty-01',
+        results_published: nextResultsPublished,
+        randomize_questions: updated.randomize_questions,
+        easy_count: updated.easy_count,
+        medium_count: updated.medium_count,
+        hard_count: updated.hard_count,
+        total_questions_count: updated.total_questions_count,
+        question_pool_ids: updated.question_pool_ids || [],
+        questions_per_candidate: updated.questions_per_candidate,
         allowed_languages: updated.allowed_languages || ['javascript', 'python', 'cpp', 'java'],
         data: updated,
         updated_at: new Date().toISOString(),
@@ -262,7 +493,7 @@ export class TestService {
         logger.warn('Supabase update assessment fallback:', err.message);
       }
       try {
-        await supabase.from('tests').update(updated).eq('id', id);
+        await supabase.from('tests').update(dbRow).eq('id', id);
       } catch {}
     }
 

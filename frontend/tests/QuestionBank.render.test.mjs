@@ -6,7 +6,9 @@ import { createServer } from 'vite';
 
 let vite;
 let QuestionBank;
+let QuestionDetailModal;
 let bulkDeleteQuestionsApi;
+let getQuestionMaxMarks;
 
 const sampleQuestions = [
   {
@@ -60,7 +62,9 @@ before(async () => {
     appType: 'custom',
   });
   ({ QuestionBank } = await vite.ssrLoadModule('/src/components/faculty/QuestionBank.tsx'));
+  ({ QuestionDetailModal } = await vite.ssrLoadModule('/src/components/common/QuestionDetailModal.tsx'));
   ({ bulkDeleteQuestionsApi } = await vite.ssrLoadModule('/src/services/api.ts'));
+  ({ getQuestionMaxMarks } = await vite.ssrLoadModule('/src/utils/submissionUtils.ts'));
 });
 
 after(async () => {
@@ -125,4 +129,38 @@ test('QuestionBank renders single-page Select All label when all questions fit o
 test('bulkDeleteQuestionsApi rejects empty and invalid ID arrays before issuing network requests', async () => {
   await assert.rejects(() => bulkDeleteQuestionsApi([]), /Select at least one question/);
   await assert.rejects(() => bulkDeleteQuestionsApi(['bad id!']), /Invalid question ID/);
+});
+
+test('getQuestionMaxMarks & QuestionDetailModal respect custom hidden test case marks', () => {
+  const weightedQuestion = {
+    id: 'q-weighted-1',
+    type: 'CODING',
+    title: 'Weighted Question',
+    problemStatement: 'Solve it.',
+    difficulty: 'MEDIUM',
+    tags: ['DP'],
+    points: 20,
+    marksMode: 'CUSTOM',
+    testCases: [
+      { id: 'pub-1', input: '1', expectedOutput: '1', isPublic: true },
+      { id: 'hid-1', input: '2', expectedOutput: '2', isPublic: false, marks: 2 },
+      { id: 'hid-2', input: '3', expectedOutput: '3', isPublic: false, marks: 3 },
+      { id: 'hid-3', input: '4', expectedOutput: '4', isPublic: false, marks: 5 },
+      { id: 'hid-4', input: '5', expectedOutput: '5', isPublic: false, marks: 4 },
+      { id: 'hid-5', input: '6', expectedOutput: '6', isPublic: false, marks: 6 },
+    ],
+  };
+
+  assert.equal(getQuestionMaxMarks(weightedQuestion, { isEqualMarks: false }), 20);
+  assert.equal(getQuestionMaxMarks(weightedQuestion, { isEqualMarks: true, marksPerQuestion: 25 }), 25);
+
+  const detailMarkup = renderToStaticMarkup(
+    React.createElement(QuestionDetailModal, {
+      question: weightedQuestion,
+      isOpen: true,
+      onClose: () => {},
+    })
+  );
+  assert.match(detailMarkup, /Hidden Case 1 \(2 pts\)/);
+  assert.match(detailMarkup, /Hidden Case 5 \(6 pts\)/);
 });

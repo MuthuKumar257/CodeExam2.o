@@ -27,15 +27,18 @@ import {
   Clock,
   Mic,
 } from 'lucide-react';
-import { Assessment, CandidateSession } from '../../types';
+import { Assessment, CandidateSession, Question, User } from '../../types';
 import { RestartTestModal, RestartTestOptions } from '../common/RestartTestModal';
 import { createDemoCameraStream, DemoStreamController } from '../../services/demoStream';
 import { createResilientSocket } from '../../services/socketClient';
 import { FacultyWebRTCSubscriber } from '../../services/webrtcProctor';
+import { fetchAssessmentAllocationsApi } from '../../services/api';
 
 interface LiveMonitoringProps {
   assessments: Assessment[];
   sessions: CandidateSession[];
+  questions?: Question[];
+  users?: User[];
   onInspectCandidate: (sessionId: string) => void;
   onRestartTest?: (
     assessmentId: string,
@@ -310,13 +313,70 @@ const LiveCandidateStreamFeed: React.FC<{
 export const LiveMonitoring: React.FC<LiveMonitoringProps> = ({
   assessments = [],
   sessions = [],
+  questions = [],
+  users = [],
   onInspectCandidate,
   onRestartTest,
 }) => {
   const [assessmentId, setAssessmentId] = useState<string>('ALL');
-  const [statusTab, setStatusTab] = useState<'ACTIVE' | 'SUBMITTED' | 'FLAGGED' | 'ALL'>('ACTIVE');
+  const [statusTab, setStatusTab] = useState<'ACTIVE' | 'SUBMITTED' | 'FLAGGED' | 'ALL' | 'ALLOCATIONS'>('ACTIVE');
   const [searchQuery, setSearchQuery] = useState('');
   const [restartModalSession, setRestartModalSession] = useState<CandidateSession | null>(null);
+  const [serverAllocationsBySession, setServerAllocationsBySession] = useState<Record<string, any>>({});
+
+  useEffect(() => {
+    if (assessmentId === 'ALL') return;
+    fetchAssessmentAllocationsApi(assessmentId)
+      .then((res) => {
+        if (res?.data?.allocations && Array.isArray(res.data.allocations)) {
+          const nextMap: Record<string, any> = {};
+          res.data.allocations.forEach((alloc) => {
+            if (alloc.sessionId) nextMap[alloc.sessionId] = alloc;
+            nextMap[`${alloc.assessmentId}:${alloc.studentId}:${alloc.attemptNumber}`] = alloc;
+          });
+          setServerAllocationsBySession((prev) => ({ ...prev, ...nextMap }));
+        }
+      })
+      .catch(() => {});
+  }, [assessmentId, sessions.length]);
+
+  const resolveSessionAllocation = (session: CandidateSession) => {
+    const serverRow =
+      serverAllocationsBySession[session.id] ||
+      serverAllocationsBySession[`${session.assessmentId}:${session.candidateId}:${session.attemptNumber || 1}`];
+    if (serverRow) return serverRow;
+
+    const asm = assessments.find((a) => a.id === session.assessmentId);
+    const pool = [...questions, ...(asm?.questions || []), ...(session.allocatedQuestions || [])];
+    const qMap = new Map(pool.map((q) => [q.id, q]));
+    const ids =
+      session.allocatedQuestionIds ||
+      session.allocated_question_ids ||
+      session.questionOrder ||
+      [];
+    const list = ids.map((qId) => {
+      const q = qMap.get(qId);
+      const diff = String(q?.difficulty || 'EASY').trim().toUpperCase();
+      return {
+        id: qId,
+        title: q?.title || qId,
+        difficulty: diff === 'HARD' || diff === 'MEDIUM' ? diff : 'EASY',
+        marks: Number(q?.points ?? (q as any)?.marks ?? 20),
+      };
+    });
+    const studentUser = users.find((u) => u.id === session.candidateId || u.id === (session as any).studentId);
+    return {
+      sessionId: session.id,
+      studentName: session.candidateName || studentUser?.name || 'Candidate',
+      registerNumber: session.candidateRegisterNo || studentUser?.registerNumber || studentUser?.registerNo || session.candidateEmail || '',
+      easyCount: session.allocatedEasyCount ?? session.allocated_easy_count ?? list.filter((q) => q.difficulty === 'EASY').length,
+      mediumCount: session.allocatedMediumCount ?? session.allocated_medium_count ?? list.filter((q) => q.difficulty === 'MEDIUM').length,
+      hardCount: session.allocatedHardCount ?? session.allocated_hard_count ?? list.filter((q) => q.difficulty === 'HARD').length,
+      allocationStatus: session.allocationStatus || session.allocation_status || (list.length > 0 ? 'ALLOCATED' : 'PENDING'),
+      allocatedQuestions: list,
+      allocatedQuestionIds: ids,
+    };
+  };
 
   // Individual Selected Student Live Stream state
   // Only ONE student live stream is mounted/buffered at any time!
@@ -590,6 +650,17 @@ export const LiveMonitoring: React.FC<LiveMonitoringProps> = ({
           >
             <span>All Students ({sessions.length})</span>
           </button>
+
+          <button
+            onClick={() => setStatusTab('ALLOCATIONS')}
+            className={`px-3.5 py-1.5 rounded text-xs font-bold transition flex items-center gap-1.5 cursor-pointer ${
+              statusTab === 'ALLOCATIONS'
+                ? 'bg-purple-600 text-white shadow-lg shadow-purple-600/20'
+                : 'bg-[#141417] text-zinc-400 hover:text-white border border-white/10'
+            }`}
+          >
+            <span>Question Allocations</span>
+          </button>
         </div>
 
         <div className="text-xs text-zinc-400 font-mono">
@@ -623,10 +694,83 @@ export const LiveMonitoring: React.FC<LiveMonitoringProps> = ({
             </div>
           )}
         </div>
+      ) : statusTab === 'ALLOCATIONS' ? (
+        <div className="bg-[#141417] border border-white/10 rounded-xl overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-black/40 text-zinc-400 font-semibold border-b border-white/10">
+                <tr>
+                  <th className="p-3.5">Student & Registration No.</th>
+                  <th className="p-3.5">Difficulty Counts</th>
+                  <th className="p-3.5">Allocated Question List</th>
+                  <th className="p-3.5">Allocation Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/5 text-zinc-200">
+                {filteredSessions.map((session) => {
+                  const alloc = resolveSessionAllocation(session);
+                  return (
+                    <tr key={session.id} className="hover:bg-white/[0.02]">
+                      <td className="p-3.5 align-top">
+                        <div className="font-bold text-white">{alloc.studentName}</div>
+                        <div className="text-[11px] font-mono text-zinc-400">
+                          Reg No: {alloc.registerNumber || 'N/A'}
+                        </div>
+                      </td>
+                      <td className="p-3.5 align-top">
+                        <div className="flex flex-wrap gap-1.5 font-mono text-[10px] font-bold">
+                          <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                            Easy: {alloc.easyCount}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                            Medium: {alloc.mediumCount}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                            Hard: {alloc.hardCount}
+                          </span>
+                        </div>
+                      </td>
+                      <td className="p-3.5 align-top">
+                        {alloc.allocatedQuestions.length === 0 ? (
+                          <span className="text-zinc-500 text-[11px]">No questions allocated</span>
+                        ) : (
+                          <div className="flex flex-wrap gap-1.5">
+                            {alloc.allocatedQuestions.map((q: any, idx: number) => (
+                              <span
+                                key={`${session.id}-${q.id}-${idx}`}
+                                className="px-2 py-0.5 rounded bg-black/40 border border-white/10 text-[11px] text-zinc-200 flex items-center gap-1"
+                              >
+                                <span className="text-zinc-400 font-mono">#{idx + 1}</span>
+                                <span className="truncate max-w-[180px]">{q.title}</span>
+                                <span className="text-[9px] font-mono text-indigo-300">({q.difficulty})</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </td>
+                      <td className="p-3.5 align-top">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold font-mono ${
+                            alloc.allocationStatus === 'ALLOCATED'
+                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                              : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                          }`}
+                        >
+                          {alloc.allocationStatus}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
           {filteredSessions.map((session) => {
             const asm = assessments.find((item) => item.id === session.assessmentId);
+            const alloc = resolveSessionAllocation(session);
             const finished = isSessionFinished(session);
             const active = isSessionActive(session);
             const maxAllowedWarnings = asm?.securitySettings?.maxWarnings || 5;
@@ -681,14 +825,22 @@ export const LiveMonitoring: React.FC<LiveMonitoringProps> = ({
                     )}
                   </div>
 
-                  {/* Assessment Info */}
-                  <div className="bg-black/30 p-2.5 rounded-lg border border-white/5 space-y-1">
+                  {/* Assessment & Question Allocation Summary */}
+                  <div className="bg-black/30 p-2.5 rounded-lg border border-white/5 space-y-1.5">
                     <div className="flex items-center justify-between text-xs">
                       <span className="text-zinc-400 truncate max-w-[190px]">
                         {asm?.title || session.assessmentTitle || 'Assessment'}
                       </span>
                       <span className="text-[11px] font-mono text-zinc-400">
-                        Q: {(session.currentQuestionIndex || 0) + 1}
+                        Q: {(session.currentQuestionIndex || 0) + 1}/{Math.max(1, alloc.allocatedQuestions.length)}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-mono">
+                      <span className="text-zinc-400">
+                        E:{alloc.easyCount} • M:{alloc.mediumCount} • H:{alloc.hardCount}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/20">
+                        {alloc.allocationStatus}
                       </span>
                     </div>
                   </div>

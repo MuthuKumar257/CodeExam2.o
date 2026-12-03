@@ -1,5 +1,5 @@
 import { memoryStore } from './supabaseService.js';
-import { roundMarks } from './scoringService.js';
+import { roundMarks, getAuthoritativeAssessmentMaxMarks } from './scoringService.js';
 
 export class RankingService {
   /**
@@ -27,7 +27,11 @@ export class RankingService {
     for (const session of candidateSessions) {
       const studentId = session.student_id;
       const test = memoryStore.tests.find((t) => t.id === session.test_id);
-      const testMaxMarks = Number(session.total_marks || test?.total_marks || 100);
+      const allocatedIds = session.allocated_question_ids || session.questionOrder || null;
+      const testMaxMarks = Number(
+        session.total_marks ||
+        (test ? getAuthoritativeAssessmentMaxMarks(test, memoryStore.questions, memoryStore.testcases, allocatedIds) : 100)
+      );
 
       if (!studentMap.has(studentId)) {
         studentMap.set(studentId, {
