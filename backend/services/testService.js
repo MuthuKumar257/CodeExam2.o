@@ -1,5 +1,6 @@
 import { memoryStore, supabase, isSupabaseConfigured } from './supabaseService.js';
-import { QuestionService } from './questionService.js';
+import { QuestionService, sanitizeQuestionForRole } from './questionService.js';
+import { getAuthoritativeAssessmentMaxMarks } from './scoringService.js';
 import { logger } from '../utils/logger.js';
 
 export class TestService {
@@ -75,7 +76,7 @@ export class TestService {
     };
   }
 
-  static async getTestById(id) {
+  static async getTestById(id, role = 'STUDENT') {
     let test = memoryStore.tests.find((t) => t.id === id && !t.is_deleted);
     if (!test && isSupabaseConfigured && supabase) {
       try {
@@ -94,8 +95,9 @@ export class TestService {
     }
     if (!test) return null;
 
-    // Load full question objects for this test
-    const allQuestions = await QuestionService.listQuestions('STUDENT');
+    // Load full question objects for this test (sanitized for role)
+    const allQuestionsRes = await QuestionService.listQuestions(role, { limit: 1000 });
+    const allQuestions = Array.isArray(allQuestionsRes?.data) ? allQuestionsRes.data : [];
     const questionIds = Array.isArray(test.question_ids) ? test.question_ids : [];
     const questions = allQuestions.filter((q) => questionIds.includes(q.id));
 
@@ -103,6 +105,28 @@ export class TestService {
       ...test,
       questions,
     };
+  }
+
+  static sanitizeTestForRole(test, role = 'STUDENT') {
+    if (!test || typeof test !== 'object') return test;
+    const upper = String(role || 'STUDENT').toUpperCase();
+    if (upper === 'ADMIN' || upper === 'FACULTY') return test;
+
+    const sanitized = { ...test };
+    if (Array.isArray(sanitized.questions)) {
+      sanitized.questions = sanitized.questions.map((q) =>
+        typeof q === 'string' ? q : sanitizeQuestionForRole(q, role)
+      );
+    }
+    if (sanitized.data && typeof sanitized.data === 'object' && Array.isArray(sanitized.data.questions)) {
+      sanitized.data = {
+        ...sanitized.data,
+        questions: sanitized.data.questions.map((q) =>
+          typeof q === 'string' ? q : sanitizeQuestionForRole(q, role)
+        ),
+      };
+    }
+    return sanitized;
   }
 
   static async createTest(data, facultyId = 'usr-faculty-01', facultyName = 'Faculty Member') {
@@ -114,23 +138,15 @@ export class TestService {
     const isEqualMarks = Boolean(data.is_equal_marks ?? data.isEqualMarks ?? true);
     const marksPerQuestion = data.marks_per_question ?? data.marksPerQuestion ?? (isEqualMarks ? 20 : null);
 
-    // Calculate total marks based on isEqualMarks
     let totalMarks = 0;
     if (isEqualMarks && marksPerQuestion) {
       totalMarks = (questionIds.length || 1) * Number(marksPerQuestion);
-    } else {
-      for (const qId of questionIds) {
-        const q = memoryStore.questions.find((x) => x.id === qId);
-        if (q) {
-          const tcs = memoryStore.testcases.filter((tc) => tc.question_id === qId);
-          const hasCustom = tcs.some((tc) => tc.marks !== undefined || tc.points !== undefined);
-          if (hasCustom && tcs.length > 0) {
-            totalMarks += tcs.reduce((acc, tc) => acc + Number(tc.marks ?? tc.points ?? 0), 0);
-          } else {
-            totalMarks += Number(q.marks || q.points || 20);
-          }
-        }
-      }
+    } else if (questionIds.length > 0) {
+      totalMarks = getAuthoritativeAssessmentMaxMarks(
+        { is_equal_marks: isEqualMarks, marks_per_question: marksPerQuestion, question_ids: questionIds },
+        memoryStore.questions,
+        memoryStore.testcases
+      );
     }
     if (totalMarks <= 0) totalMarks = Number(data.total_marks || data.totalMarks || 100);
 

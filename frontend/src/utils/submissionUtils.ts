@@ -199,21 +199,33 @@ export function getCandidateAssignedQuestions(
  * Returns the maximum mark for a specific question given an assessment.
  * Correctly accounts for equal marks (marksPerQuestion) vs individual question points.
  */
+export function roundMarks(value: number): number {
+  const num = Number(value ?? 0);
+  if (!Number.isFinite(num)) return 0;
+  return Math.round((num + Number.EPSILON) * 100) / 100;
+}
+
 export function getQuestionMaxMarks(question?: Partial<Question> | null, assessment?: Assessment | null): number {
   if (assessment?.isEqualMarks && assessment?.marksPerQuestion) {
-    return Math.max(1, Number(assessment.marksPerQuestion) || 10);
+    return Math.max(0.01, roundMarks(Number(assessment.marksPerQuestion) || 10));
+  }
+  const explicitPts = Number(question?.points ?? (question as any)?.marks);
+  if (Number.isFinite(explicitPts) && explicitPts > 0) {
+    return roundMarks(explicitPts);
   }
   const testCases = (question as any)?.testCases || (question as any)?.testcases;
   if (Array.isArray(testCases) && testCases.length > 0) {
-    const hasConfiguredMarks = testCases.some(
+    const hiddenCases = testCases.filter((tc: any) => tc.isPublic === false || tc.is_hidden === true);
+    const targetCases = hiddenCases.length > 0 ? hiddenCases : testCases;
+    const hasConfiguredMarks = targetCases.some(
       (tc: any) => (tc.points !== undefined && tc.points !== null) || (tc.marks !== undefined && tc.marks !== null)
     );
     if (hasConfiguredMarks) {
-      const sumTc = testCases.reduce((acc: number, tc: any) => acc + Number(tc.points ?? tc.marks ?? 0), 0);
-      if (sumTc > 0) return Math.round((sumTc + Number.EPSILON) * 100) / 100;
+      const sumTc = targetCases.reduce((acc: number, tc: any) => acc + Number(tc.points ?? tc.marks ?? 0), 0);
+      if (sumTc > 0) return roundMarks(sumTc);
     }
   }
-  return Math.max(1, Number(question?.points ?? (question as any)?.marks) || 10);
+  return 10;
 }
 
 /**
@@ -531,12 +543,12 @@ export function getSessionTotalMarksObtained(
       sum += qScore;
     });
 
-    return Math.min(Math.max(0, sum), maxTotalMarks);
+    return Math.min(Math.max(0, roundMarks(sum)), maxTotalMarks);
   }
 
   // If no submissions or question statuses were available, check if session has recorded score
   if (session.score !== undefined && session.score !== null && Number(session.score) > 0) {
-    return Math.min(Number(session.score), maxTotalMarks);
+    return Math.min(roundMarks(Number(session.score)), maxTotalMarks);
   }
 
   // If no code was submitted for any question, marks are strictly 0

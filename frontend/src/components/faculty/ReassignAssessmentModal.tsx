@@ -38,7 +38,12 @@ import {
   Settings2,
 } from 'lucide-react';
 import { Assessment, Classroom, User, AssessmentStatus, SecuritySettings, Question } from '../../types';
-import { isStudentUser, isStudentAssignedToClass } from '../../utils/classUtils';
+import {
+  deduplicateStudentUsersById,
+  isActiveStudentUser,
+  isStudentUser,
+  isStudentAssignedToClass,
+} from '../../utils/classUtils';
 
 interface ReassignAssessmentModalProps {
   assessment: Assessment | null;
@@ -61,7 +66,14 @@ export const ReassignAssessmentModal: React.FC<ReassignAssessmentModalProps> = (
   onOpenFullEditor,
 }) => {
   // Candidate users
-  const candidateUsers = useMemo(() => users.filter(isStudentUser), [users]);
+  const candidateUsers = useMemo(
+    () => deduplicateStudentUsersById(users.filter(isStudentUser)),
+    [users]
+  );
+  const activeCandidateUsers = useMemo(
+    () => candidateUsers.filter(isActiveStudentUser),
+    [candidateUsers]
+  );
 
   // Active sub-tab in edit modal: 'general' | 'schedule' | 'security' | 'questions'
   const [activeTab, setActiveTab] = useState<'general' | 'schedule' | 'security' | 'questions'>('general');
@@ -150,13 +162,13 @@ export const ReassignAssessmentModal: React.FC<ReassignAssessmentModalProps> = (
   // Determine eligible candidates for the selected target class
   const eligibleCandidates = useMemo(() => {
     if (targetClassId === 'UNIVERSAL') {
-      return candidateUsers;
+      return activeCandidateUsers;
     }
     const cls = classes.find((c) => c.id === targetClassId);
-    if (!cls) return candidateUsers;
+    if (!cls) return activeCandidateUsers;
 
-    return candidateUsers.filter((u) => isStudentAssignedToClass(cls, u));
-  }, [targetClassId, classes, candidateUsers]);
+    return activeCandidateUsers.filter((u) => isStudentAssignedToClass(cls, u));
+  }, [targetClassId, classes, activeCandidateUsers]);
 
   // Handle Security Toggle with Master Camera & Mic Cascading Logic
   const handleToggleSecurity = (key: keyof SecuritySettings) => {
@@ -569,11 +581,7 @@ export const ReassignAssessmentModal: React.FC<ReassignAssessmentModalProps> = (
                   </div>
 
                   {classes.map((cls) => {
-                    const studentCount =
-                      candidateUsers.filter((u) => isStudentAssignedToClass(cls, u)).length ||
-                      cls.studentIds?.length ||
-                      (cls as any).student_ids?.length ||
-                      0;
+                    const studentCount = candidateUsers.filter((u) => isStudentAssignedToClass(cls, u)).length;
                     const isCurrent = cls.id === assessment.classId;
 
                     return (

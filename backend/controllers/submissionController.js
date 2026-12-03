@@ -1,13 +1,63 @@
 import { SubmissionService } from '../services/submissionService.js';
+import { QuestionService } from '../services/questionService.js';
 import { executeCodeInSandbox } from '../services/codeRunnerService.js';
 import { executeCodeBatchInSandbox } from '../services/codeRunnerService.js';
 import { getLanguageConfig } from '../services/codeRunnerService.js';
 import { SessionService } from '../services/sessionService.js';
-import { evaluateOutput } from '../services/scoringService.js';
+import { evaluateOutput, isHiddenTestCase } from '../services/scoringService.js';
 import { memoryStore } from '../services/supabaseService.js';
 import { randomUUID } from 'crypto';
 import { isStudentUser } from '../middleware/authMiddleware.js';
 import { sendSuccess, sendPaginated, sendError } from '../utils/response.js';
+
+function isPrivilegedViewer(user) {
+  const role = String(user?.role || '').toUpperCase();
+  return role === 'ADMIN' || role === 'FACULTY';
+}
+
+function sanitizeTestCaseResultForViewer(result, privileged) {
+  if (!result || typeof result !== 'object') return result;
+  const hidden = isHiddenTestCase(result);
+  if (privileged || !hidden) return result;
+
+  const {
+    marks: _m,
+    points: _p,
+    weight: _w,
+    max_marks: _mm,
+    maxMarks: _mM,
+    marks_awarded: _ma,
+    marksAwarded: _mA,
+    individual_marks: _im,
+    awarded_marks: _am,
+    ...rest
+  } = result;
+
+  return {
+    ...rest,
+    input: '[Hidden]',
+    ...(rest.expected_output !== undefined ? { expected_output: '[Hidden]' } : {}),
+    ...(rest.expectedOutput !== undefined ? { expectedOutput: '[Concealed]' } : {}),
+    ...(rest.actual_output !== undefined ? { actual_output: rest.passed ? '[Matched]' : '[Mismatch]' } : {}),
+    ...(rest.actualOutput !== undefined ? { actualOutput: '[Concealed]' } : {}),
+  };
+}
+
+function sanitizeSubmissionForViewer(submission, user) {
+  if (!submission || typeof submission !== 'object') return submission;
+  const privileged = isPrivilegedViewer(user);
+  if (privileged) return submission;
+
+  return {
+    ...submission,
+    ...(Array.isArray(submission.testcase_results)
+      ? { testcase_results: submission.testcase_results.map((r) => sanitizeTestCaseResultForViewer(r, false)) }
+      : {}),
+    ...(Array.isArray(submission.results)
+      ? { results: submission.results.map((r) => sanitizeTestCaseResultForViewer(r, false)) }
+      : {}),
+  };
+}
 
 export class SubmissionController {
   static async getSubmissions(req, res, next) {
@@ -33,7 +83,9 @@ export class SubmissionController {
       if (targetStudent) list = list.filter((s) => s.student_id === targetStudent || s.candidateId === targetStudent);
 
       const total = list.length;
-      const paginated = list.slice((p - 1) * l, (p - 1) * l + l);
+      const paginated = list
+        .slice((p - 1) * l, (p - 1) * l + l)
+        .map((sub) => sanitizeSubmissionForViewer(sub, req.user));
       return sendPaginated(res, paginated, { page: p, limit: l, total, hasMore: p * l < total }, 'Submissions retrieved.');
     } catch (err) {
       return sendError(res, 'Unable to fetch data from the database.', 500, 'DATABASE_FETCH_FAILED', req.requestId);
@@ -41,37 +93,92 @@ export class SubmissionController {
   }
   static async runCode(req, res, next) {
     try {
-      const { language, code, sourceCode, input, testCases, comparisonMode } = req.body;
+      const { language, code, sourceCode, input, testCases, questionId, question_id, comparisonMode } = req.body;
       const submittedCode = code ?? sourceCode;
       if (!language || submittedCode === undefined) {
         return sendError(res, 'Language and code are required.', 400, 'MISSING_FIELDS');
       }
-      const { language: normalizedLanguage } = getLanguageConfig(language);
+      const { language: normalizedLanguage, config: languageConfig } = getLanguageConfig(language);
 
-      if (Array.isArray(testCases)) {
-        const batch = await executeCodeBatchInSandbox(normalizedLanguage, submittedCode, testCases);
-        const results = batch.results.map((result, index) => ({
-          id: testCases[index]?.id || `tc-${index}`,
-          passed: result.success && evaluateOutput(result.stdout, testCases[index]?.expectedOutput),
-          input: testCases[index]?.isPublic === false ? '[Concealed]' : testCases[index]?.input,
-          expectedOutput: testCases[index]?.isPublic === false ? '[Concealed]' : testCases[index]?.expectedOutput,
-          actualOutput: testCases[index]?.isPublic === false ? '[Concealed]' : result.stdout,
-          isPublic: testCases[index]?.isPublic !== false,
-          error: result.stderr || undefined,
-          executionTime: result.executionTime,
-        }));
+      const targetQuestionId = questionId || question_id;
+      let resolvedCases = Array.isArray(testCases) ? testCases : null;
+      let effectiveComparisonMode = comparisonMode;
+
+      if (targetQuestionId) {
+        const dbCases = await QuestionService.getAllTestcasesForEvaluation(targetQuestionId);
+        if (dbCases.length > 0) {
+          resolvedCases = dbCases;
+        }
+        if (!effectiveComparisonMode) {
+          const q = await QuestionService.getQuestionById(targetQuestionId, 'FACULTY');
+          effectiveComparisonMode = q?.comparisonMode || q?.comparison_mode || 'TRIM_WHITESPACE';
+        }
+      }
+
+      if (Array.isArray(resolvedCases)) {
+        if (resolvedCases.length === 0) {
+          return sendError(res, 'At least one test case is required to evaluate code.', 400, 'MISSING_TEST_CASES', req.requestId);
+        }
+        const batch = await executeCodeBatchInSandbox(normalizedLanguage, submittedCode, resolvedCases);
+        const results = batch.results.map((result, index) => {
+          const testCase = resolvedCases[index] || {};
+          const expected = testCase.expectedOutput ?? testCase.expected_output ?? testCase.output ?? '';
+          const isPublic = !isHiddenTestCase(testCase);
+          return {
+            id: testCase.id || `tc-${index}`,
+            passed: result.success && evaluateOutput(result.stdout, expected, effectiveComparisonMode),
+            input: isPublic ? testCase.input ?? '' : '[Concealed]',
+            expectedOutput: isPublic ? expected : '[Concealed]',
+            actualOutput: isPublic ? result.stdout ?? '' : '[Concealed]',
+            isPublic,
+            error: result.stderr || undefined,
+            executionStatus: result.status,
+            executionTime: result.executionTime,
+          };
+        });
         const passed = results.filter((result) => result.passed).length;
         const isToolchainUnavailable = batch.results.some((result) => result.status === 'compiler_unavailable');
         const hasCompilationError = batch.results.some((result) => result.status === 'compilation_error');
+        const hasTimeLimitExceeded = batch.results.some((result) => result.status === 'time_limit_exceeded');
+        const hasRuntimeError = batch.results.some((result) =>
+          result.status === 'runtime_error' || result.status === 'output_limit_exceeded'
+        );
+        const firstRuntimeError = batch.results.find((result) =>
+          result.status === 'runtime_error' || result.status === 'output_limit_exceeded'
+        )?.stderr;
+        const firstCompilationError = batch.results.find((result) =>
+          result.status === 'compilation_error'
+        )?.stderr;
         const passedCount = (hasCompilationError || isToolchainUnavailable) ? 0 : passed;
         const totalCount = results.length;
         const statusLabel = isToolchainUnavailable
           ? 'Compiler Unavailable'
           : hasCompilationError
             ? 'Compilation Error'
-            : (passedCount === totalCount && totalCount > 0 ? 'Accepted' : 'Wrong Answer');
+            : hasTimeLimitExceeded
+              ? 'Time Limit Exceeded'
+              : hasRuntimeError
+                ? 'Runtime Error'
+                : (passedCount === totalCount && totalCount > 0 ? 'Accepted' : 'Wrong Answer');
         return sendSuccess(res, {
           status: statusLabel,
+          compilationStatus: isToolchainUnavailable
+            ? 'unavailable'
+            : hasCompilationError
+              ? 'failed'
+              : languageConfig.isCompiled
+                ? 'completed'
+                : 'not_required',
+          compilationError: batch.compileError || firstCompilationError,
+          executionStatus: hasTimeLimitExceeded
+            ? 'time_limit_exceeded'
+            : hasCompilationError || isToolchainUnavailable
+              ? 'not_started'
+              : hasRuntimeError
+              ? 'runtime_error'
+              : 'completed',
+          runtimeError: firstRuntimeError,
+          stderr: batch.compileError || firstCompilationError || firstRuntimeError || batch.toolchainError,
           language: batch.language,
           testCasesPassed: passedCount,
           totalTestCases: totalCount,
@@ -82,8 +189,27 @@ export class SubmissionController {
         });
       }
 
-      const result = await executeCodeInSandbox(normalizedLanguage, submittedCode, input || '');
-      return sendSuccess(res, result);
+      const result = await executeCodeInSandbox(normalizedLanguage, submittedCode, input ?? '');
+      const expectedOutput = req.body.expectedOutput;
+      const status = !result.success
+        ? result.status === 'compilation_error'
+          ? 'Compilation Error'
+          : result.status === 'time_limit_exceeded'
+            ? 'Time Limit Exceeded'
+            : 'Runtime Error'
+        : expectedOutput !== undefined && !evaluateOutput(result.stdout, expectedOutput, comparisonMode)
+          ? 'Wrong Answer'
+          : 'Passed';
+      return sendSuccess(res, {
+        status,
+        input: input ?? '',
+        yourOutput: result.stdout ?? '',
+        stdout: result.stdout ?? '',
+        expectedOutput,
+        executionTimeMs: result.executionTime ?? 0,
+        error: result.stderr || undefined,
+        stderr: result.stderr || undefined,
+      });
     } catch (err) {
       next(err);
     }
@@ -121,7 +247,7 @@ export class SubmissionController {
       }
 
       const submittedCode = code ?? sourceCode;
-      if (!targetTestId || !targetQuestionId || !submittedCode || !language) {
+      if (!targetTestId || !targetQuestionId || submittedCode === undefined || submittedCode === null || !language) {
         return sendError(res, 'Missing required fields (testId, questionId, code).', 400, 'MISSING_FIELDS');
       }
       const { language: normalizedLanguage } = getLanguageConfig(language);
@@ -174,27 +300,58 @@ export class SubmissionController {
               : (submission.passed_count === submission.total_testcases && submission.total_testcases > 0 ? 'Accepted' : 'Wrong Answer');
 
       const firstError = submission.testcase_results.find((r) => r.error)?.error || null;
+      const privileged = isPrivilegedViewer(req.user);
+      const sanitizedSubmission = sanitizeSubmissionForViewer(submission, req.user);
+      const updatedSession = targetSessionId
+        ? memoryStore.sessions.find((s) => s.id === targetSessionId) || null
+        : null;
+
+      try {
+        const { broadcastDatabaseUpdate } = await import('../websocket/testSocket.js');
+        broadcastDatabaseUpdate({ table: 'submissions', id: submission.id, data: sanitizedSubmission, action: 'save' });
+        if (updatedSession) {
+          broadcastDatabaseUpdate({ table: 'sessions', id: updatedSession.id, data: updatedSession, action: 'save' });
+        }
+      } catch {}
 
       const execResult = {
         status: statusLabel,
+        compilationStatus: submission.compilationStatus,
+        compilationError: submission.compilationError || undefined,
+        executionStatus: submission.executionStatus,
+        runtimeError: firstError || undefined,
         score: submission.score,
         marks: submission.score,
         maxScore: submission.max_score,
         maxMarks: submission.max_score,
         testCasesPassed: submission.passed_count,
         totalTestCases: submission.total_testcases,
+        hiddenTestCasesPassed: submission.hidden_passed_count,
+        hiddenTotalTestCases: submission.hidden_total_count,
         executionTimeMs: submission.executionTime,
         stderr: firstError,
-        testCaseResults: submission.testcase_results.map((result) => ({
-          id: result.testcase_id,
-          passed: result.passed,
-          input: result.input,
-          expectedOutput: result.expected_output,
-          actualOutput: result.actual_output,
-          isPublic: !result.is_hidden,
-          error: result.error,
-          executionTime: result.execution_time,
-        })),
+        testCaseResults: submission.testcase_results.map((result) => {
+          const isHidden = isHiddenTestCase(result);
+          const base = {
+            id: result.testcase_id,
+            passed: result.passed,
+            input: isHidden ? '[Hidden]' : result.input,
+            expectedOutput: isHidden ? '[Hidden]' : result.expected_output,
+            actualOutput: isHidden ? (result.passed ? '[Matched]' : '[Mismatch]') : result.actual_output,
+            isPublic: !isHidden,
+            error: result.error,
+            executionStatus: result.execution_status,
+            executionTime: result.execution_time,
+          };
+          if (privileged || !isHidden) {
+            return {
+              ...base,
+              ...(result.marks_awarded !== undefined ? { marksAwarded: result.marks_awarded } : {}),
+              ...(result.max_marks !== undefined ? { maxMarks: result.max_marks } : {}),
+            };
+          }
+          return base;
+        }),
       };
       return sendSuccess(res, {
         submissionId: submission.submission_id,
@@ -202,13 +359,16 @@ export class SubmissionController {
         resultStatus: submission.resultStatus,
         passedTestCases: submission.passed_count,
         totalTestCases: submission.total_testcases,
+        hiddenTestCasesPassed: submission.hidden_passed_count,
+        hiddenTotalTestCases: submission.hidden_total_count,
         score: submission.score,
         marks: submission.score,
         maxScore: submission.max_score,
         maxMarks: submission.max_score,
         executionTime: submission.executionTime,
-        results: submission.testcase_results,
-        submission,
+        results: sanitizedSubmission.testcase_results,
+        submission: sanitizedSubmission,
+        session: updatedSession,
         execResult,
       }, 'Submission processed successfully.', 201);
     } catch (err) {
@@ -230,7 +390,7 @@ export class SubmissionController {
           return sendError(res, 'Access denied. You can only view your own submission.', 403, 'FORBIDDEN', req.requestId);
         }
       }
-      return sendSuccess(res, sub);
+      return sendSuccess(res, sanitizeSubmissionForViewer(sub, req.user));
     } catch (err) {
       next(err);
     }
@@ -243,7 +403,7 @@ export class SubmissionController {
       if (isStudent) {
         list = list.filter((s) => s.student_id === req.user.id || s.candidateId === req.user.id);
       }
-      return sendSuccess(res, list);
+      return sendSuccess(res, list.map((sub) => sanitizeSubmissionForViewer(sub, req.user)));
     } catch (err) {
       next(err);
     }
@@ -256,7 +416,7 @@ export class SubmissionController {
         return sendError(res, 'Access denied. You can only view your own submissions.', 403, 'FORBIDDEN', req.requestId);
       }
       const list = await SubmissionService.getStudentSubmissions(req.params.studentId, req.query.testId);
-      return sendSuccess(res, list);
+      return sendSuccess(res, list.map((sub) => sanitizeSubmissionForViewer(sub, req.user)));
     } catch (err) {
       next(err);
     }

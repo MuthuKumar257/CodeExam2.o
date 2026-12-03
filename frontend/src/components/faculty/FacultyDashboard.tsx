@@ -3,7 +3,14 @@ import { Video, PlusCircle, CheckCircle, Key, Unlock, Trash2, Loader2, PlayCircl
 import { Assessment, CandidateSession, Classroom, Question, Result, Submission, User } from '../../types';
 import { StudentRankingView } from '../common/StudentRankingView';
 import { ReassignAssessmentModal } from './ReassignAssessmentModal';
-import { isStudentUser, isStudentAssignedToClass, isFacultyAssignedToClass, deduplicateUsers, getAssessmentEligibleStudents, getAssessmentEligibleStudentCount } from '../../utils/classUtils';
+import {
+  deduplicateStudentUsersById,
+  isStudentUser,
+  isStudentAssignedToClass,
+  isFacultyAssignedToClass,
+  getAssessmentEligibleStudents,
+  getAssessmentEligibleStudentCount,
+} from '../../utils/classUtils';
 
 interface FacultyDashboardProps {
   currentUser?: User;
@@ -136,54 +143,32 @@ export const FacultyDashboard: React.FC<FacultyDashboardProps> = ({
   ).length;
 
   const facultyAssignedStudents = React.useMemo(() => {
-    const candidateUsers = deduplicateUsers(users.filter(isStudentUser));
+    const candidateUsers = deduplicateStudentUsersById(users.filter(isStudentUser));
     if (!currentUser || currentUser.role !== 'FACULTY') {
       return candidateUsers;
     }
     const myClasses = classes.filter((c) => isFacultyAssignedToClass(c, currentUser));
+    const studentMap = new Map<string, User>();
 
-    if (myClasses.length > 0) {
-      const studentMap = new Map<string, User>();
-      for (const cls of myClasses) {
-        for (const stu of candidateUsers) {
-          if (isStudentAssignedToClass(cls, stu)) {
-            studentMap.set(stu.id, stu);
-          }
-        }
-      }
-      for (const s of sessions) {
-        if (assessments.some((a) => a.id === s.assessmentId)) {
-          const userObj = candidateUsers.find((u) => u.id === s.candidateId);
-          if (userObj) studentMap.set(userObj.id, userObj);
-        }
-      }
-      return Array.from(studentMap.values());
-    }
-
-    const facultyAssessmentIds = new Set(
-      assessments
-        .filter((a) => {
-          const fid = a.facultyId || (a as any).faculty_id || a.creatorId || (a as any).creator_id;
-          return !fid || fid === currentUser.id || fid === (currentUser as any).uid;
-        })
-        .map((a) => a.id)
-    );
-
-    if (facultyAssessmentIds.size > 0) {
-      const studentMap = new Map<string, User>();
-      for (const a of assessments) {
-        if (facultyAssessmentIds.has(a.id)) {
-          const eligible = getAssessmentEligibleStudents(a, users, classes);
-          eligible.forEach((stu) => studentMap.set(stu.id, stu));
-        }
-      }
-      if (studentMap.size > 0) {
-        return Array.from(studentMap.values());
+    for (const cls of myClasses) {
+      for (const student of candidateUsers) {
+        if (isStudentAssignedToClass(cls, student)) studentMap.set(student.id, student);
       }
     }
 
-    return candidateUsers;
-  }, [currentUser, users, classes, assessments, sessions]);
+    for (const assessment of assessments) {
+      const facultyId = assessment.facultyId ||
+        (assessment as any).faculty_id ||
+        assessment.creatorId ||
+        (assessment as any).creator_id;
+      if (facultyId !== currentUser.id && facultyId !== (currentUser as any).uid) continue;
+      for (const student of getAssessmentEligibleStudents(assessment, candidateUsers, classes)) {
+        studentMap.set(student.id, student);
+      }
+    }
+
+    return Array.from(studentMap.values());
+  }, [currentUser, users, classes, assessments]);
 
   const candidateCount = facultyAssignedStudents.length;
 

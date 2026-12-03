@@ -138,16 +138,16 @@ export class UserController {
         updated_at: new Date().toISOString(),
       };
 
-      memoryStore.users[index] = updated;
-
       if (isSupabaseConfigured && supabase) {
-        try {
-          await supabase.from('users').update(updated).eq('id', userId);
-        } catch (err) {
-          logger.warn('[UserController] Supabase update user error:', err.message);
+        let { error: dbError } = await supabase.from('users').update(updated).eq('id', userId);
+        if (dbError && ['PGRST205', 'PGRST204', '42703'].includes(dbError.code)) {
+          const profileResult = await supabase.from('profiles').update(updated).eq('id', userId);
+          dbError = profileResult.error;
         }
+        if (dbError) throw dbError;
       }
 
+      memoryStore.users[index] = updated;
       const safeUser = sanitizeUser(updated);
       broadcastDatabaseUpdate({ table: 'users', id: userId, data: safeUser, action: 'save' });
       return sendSuccess(res, safeUser, 'User updated successfully.');
@@ -209,30 +209,19 @@ export class UserController {
         return sendError(res, 'Faculty members can only delete student accounts.', 403, 'FORBIDDEN', requestId);
       }
 
-      // 5. Remove from memoryStore & mark as deleted tombstone
-      if (index !== -1) {
-        memoryStore.users.splice(index, 1);
-      }
-      memoryStore.deletedUserIds.add(userId);
-
-      // 6. Authoritative deletion from Supabase (tables: users, profiles) & Supabase Auth
+      // 5. Delete from the authoritative user table before changing the local cache.
       if (isSupabaseConfigured && supabase) {
-        try {
-          const { error: usersDelErr } = await supabase.from('users').delete().eq('id', userId);
-          if (usersDelErr && usersDelErr.code !== 'PGRST205') {
-            logger.warn(`[UserController] [${requestId}] Supabase delete 'users' error: [${usersDelErr.code}] ${usersDelErr.message}`);
-          }
-        } catch (err) {
-          logger.warn(`[UserController] [${requestId}] Supabase users delete exception: ${err.message}`);
-        }
-
-        try {
+        const { error: usersDelErr } = await supabase.from('users').delete().eq('id', userId);
+        if (usersDelErr?.code === 'PGRST205') {
+          const { error: profilesDelErr } = await supabase.from('profiles').delete().eq('id', userId);
+          if (profilesDelErr) throw profilesDelErr;
+        } else if (usersDelErr) {
+          throw usersDelErr;
+        } else {
           const { error: profilesDelErr } = await supabase.from('profiles').delete().eq('id', userId);
           if (profilesDelErr && profilesDelErr.code !== 'PGRST205') {
-            logger.warn(`[UserController] [${requestId}] Supabase delete 'profiles' error: [${profilesDelErr.code}] ${profilesDelErr.message}`);
+            logger.warn(`[UserController] [${requestId}] Could not remove legacy profile: ${profilesDelErr.message}`);
           }
-        } catch (err) {
-          logger.warn(`[UserController] [${requestId}] Supabase profiles delete exception: ${err.message}`);
         }
 
         if (supabase.auth?.admin?.deleteUser) {
@@ -241,6 +230,10 @@ export class UserController {
           } catch {}
         }
       }
+
+      // 6. Update the local cache after the persistent delete succeeds.
+      if (index !== -1) memoryStore.users.splice(index, 1);
+      memoryStore.deletedUserIds.add(userId);
 
       // 7. Cascade: clean up user from all classes
       if (Array.isArray(memoryStore.classes)) {

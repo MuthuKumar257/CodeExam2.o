@@ -6,6 +6,8 @@ import { requireRole } from '../middleware/roleMiddleware.js';
 const router = Router();
 
 router.get('/', optionalAuthenticate, QuestionController.getQuestions);
+router.post('/bulk-delete', authenticate, requireRole('ADMIN', 'FACULTY'), QuestionController.bulkDeleteQuestions);
+router.delete('/bulk', authenticate, requireRole('ADMIN', 'FACULTY'), QuestionController.bulkDeleteQuestions);
 router.get('/:id', optionalAuthenticate, QuestionController.getQuestionById);
 router.post('/', authenticate, requireRole('ADMIN', 'FACULTY'), QuestionController.createQuestion);
 router.put('/:id', authenticate, requireRole('ADMIN', 'FACULTY'), QuestionController.updateQuestion);

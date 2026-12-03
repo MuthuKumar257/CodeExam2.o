@@ -55,6 +55,9 @@ export class QuestionController {
       const question = await QuestionService.createQuestion(req.body);
       return sendSuccess(res, question, 'Question created successfully.', 201);
     } catch (err) {
+      if (err?.statusCode) {
+        return sendError(res, err.message, err.statusCode, err.errorCode || 'BAD_REQUEST', req.requestId);
+      }
       next(err);
     }
   }
@@ -67,6 +70,9 @@ export class QuestionController {
       }
       return sendSuccess(res, updated, 'Question updated successfully.');
     } catch (err) {
+      if (err?.statusCode) {
+        return sendError(res, err.message, err.statusCode, err.errorCode || 'BAD_REQUEST', req.requestId);
+      }
       next(err);
     }
   }
@@ -83,6 +89,88 @@ export class QuestionController {
 
       return sendSuccess(res, { id: req.params.id, deleted: true }, 'Question deleted.');
     } catch (err) {
+      next(err);
+    }
+  }
+
+  static async bulkDeleteQuestions(req, res, next) {
+    try {
+      const role = String(req.user?.role || '').toUpperCase();
+      if (!req.user || !['ADMIN', 'FACULTY'].includes(role)) {
+        return sendError(
+          res,
+          'Access denied. Only faculty or administrators can bulk delete questions.',
+          403,
+          'FORBIDDEN',
+          req.requestId
+        );
+      }
+
+      const rawIds = req.body?.questionIds ?? req.body?.ids;
+      if (!Array.isArray(rawIds) || rawIds.length === 0) {
+        return sendError(
+          res,
+          'At least one question ID must be provided for bulk deletion.',
+          400,
+          'EMPTY_SELECTION',
+          req.requestId
+        );
+      }
+
+      if (rawIds.length > 500) {
+        return sendError(
+          res,
+          'Cannot delete more than 500 questions in a single bulk operation.',
+          400,
+          'BATCH_LIMIT_EXCEEDED',
+          req.requestId
+        );
+      }
+
+      const result = await QuestionService.bulkDeleteQuestions(rawIds);
+
+      if (result.deletedIds.length > 0) {
+        const { broadcastDatabaseUpdate } = await import('../websocket/testSocket.js');
+        broadcastDatabaseUpdate({
+          table: 'questions',
+          ids: result.deletedIds,
+          ...(result.deletedIds.length === 1 ? { id: result.deletedIds[0] } : {}),
+          action: 'delete',
+        });
+      }
+
+      if (result.deletedIds.length === 0 && result.failed.length > 0) {
+        return res.status(500).json({
+          success: false,
+          message: 'Failed to delete selected questions from the database.',
+          errorCode: 'BULK_DELETE_FAILED',
+          error: {
+            code: 'BULK_DELETE_FAILED',
+            message: 'Failed to delete selected questions from the database.',
+          },
+          data: result,
+          ...(req.requestId ? { requestId: req.requestId } : {}),
+        });
+      }
+
+      if (result.failed.length > 0) {
+        return res.status(207).json({
+          success: true,
+          partial: true,
+          data: result,
+          message: `Deleted ${result.deletedCount} question(s); ${result.failed.length} failed.`,
+        });
+      }
+
+      return sendSuccess(
+        res,
+        result,
+        `${result.deletedCount} question(s) deleted successfully.`
+      );
+    } catch (err) {
+      if (err?.statusCode) {
+        return sendError(res, err.message, err.statusCode, err.errorCode || 'BAD_REQUEST', req.requestId);
+      }
       next(err);
     }
   }

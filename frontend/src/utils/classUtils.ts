@@ -5,6 +5,44 @@ export function isStudentUser(user: User | null | undefined): boolean {
   return role === 'CANDIDATE' || role === 'STUDENT';
 }
 
+export function isActiveStudentUser(user: User | null | undefined): boolean {
+  if (!isStudentUser(user)) return false;
+  const status = String(user?.status || '').trim().toUpperCase();
+  const accountStatus = String(user?.accountStatus || (user as any)?.account_status || '').trim().toUpperCase();
+  const provisioningState = String(user?.provisioningState || (user as any)?.provisioning_state || '').trim().toUpperCase();
+  const inactiveStatuses = new Set(['INACTIVE', 'DISABLED', 'DELETED', 'SUSPENDED', 'ARCHIVED', 'FAILED']);
+  return user?.isActive !== false &&
+    (user as any)?.is_active !== false &&
+    !inactiveStatuses.has(status) &&
+    !inactiveStatuses.has(accountStatus) &&
+    !inactiveStatuses.has(provisioningState);
+}
+
+export function isDeletedStudentUser(user: User | null | undefined): boolean {
+  const status = String(user?.status || '').trim().toUpperCase();
+  const accountStatus = String(user?.accountStatus || (user as any)?.account_status || '').trim().toUpperCase();
+  const provisioningState = String(user?.provisioningState || (user as any)?.provisioning_state || '').trim().toUpperCase();
+  return Boolean(
+    (user as any)?.isDeleted === true ||
+    (user as any)?.is_deleted === true ||
+    (user as any)?.deletedAt ||
+    (user as any)?.deleted_at ||
+    status === 'DELETED' ||
+    accountStatus === 'DELETED' ||
+    provisioningState === 'DELETED'
+  );
+}
+
+export function deduplicateStudentUsersById(users: User[] | null | undefined): User[] {
+  if (!Array.isArray(users)) return [];
+  const unique = new Map<string, User>();
+  for (const user of users) {
+    const id = String(user?.id || '').trim();
+    if (user && id && isStudentUser(user) && !isDeletedStudentUser(user) && !unique.has(id)) unique.set(id, user);
+  }
+  return Array.from(unique.values());
+}
+
 /**
  * Deduplicate users by stable unique ID, lowercase email, and non-empty register number.
  * Merges duplicate entries so no student is ever counted twice in any dashboard.
@@ -20,7 +58,7 @@ export function deduplicateUsers(users: User[] | null | undefined): User[] {
     if (!user) continue;
     const idKey = user.id ? String(user.id).trim().toLowerCase() : '';
     const emailKey = user.email ? String(user.email).trim().toLowerCase() : '';
-    const rawReg = user.registerNumber || user.registerNo || user.register_number;
+    const rawReg = user.registerNumber || user.registerNo || (user as any).register_number;
     const regKey = rawReg ? String(rawReg).trim().toLowerCase() : '';
 
     if (idKey && seenIds.has(idKey)) continue;
@@ -46,20 +84,22 @@ export function getAssessmentEligibleStudents(
 ): User[] {
   if (!asm) return [];
 
-  const candidateUsers = deduplicateUsers(allUsers.filter(isStudentUser));
+  const candidateUsers = deduplicateStudentUsersById(allUsers.filter(isActiveStudentUser));
+  const rawAssessment = asm as Assessment & Record<string, any>;
   const classIds = [
-    asm.classId,
-    ...(asm.class_id ? [asm.class_id] : []),
-    ...(asm.assignedClassIds || []),
-    ...(asm.class_ids || []),
+    rawAssessment.classId,
+    ...(rawAssessment.class_id ? [rawAssessment.class_id] : []),
+    ...(rawAssessment.assignedClassIds || []),
+    ...(rawAssessment.class_ids || []),
   ].filter(Boolean).map(String);
 
   const explicitCandidateIds = [
-    ...(asm.candidateIds || []),
-    ...(asm.candidate_ids || []),
-    ...(asm.data?.candidateIds || []),
-    ...(asm.data?.candidate_ids || []),
+    ...(rawAssessment.candidateIds || []),
+    ...(rawAssessment.candidate_ids || []),
+    ...(rawAssessment.data?.candidateIds || []),
+    ...(rawAssessment.data?.candidate_ids || []),
   ].filter(Boolean).map(String);
+  const scopedClassIds = classIds.filter((id) => !['ALL', 'UNIVERSAL'].includes(id.trim().toUpperCase()));
 
   // 1. If explicit candidate IDs are provided, filter directly
   if (explicitCandidateIds.length > 0) {
@@ -73,8 +113,8 @@ export function getAssessmentEligibleStudents(
   }
 
   // 2. If assigned to specific classes, include all students belonging to those classes
-  if (classIds.length > 0 && !classIds.includes('ALL')) {
-    const relevantClasses = allClasses.filter((c) => classIds.includes(String(c.id)));
+  if (scopedClassIds.length > 0) {
+    const relevantClasses = allClasses.filter((c) => scopedClassIds.includes(String(c.id)));
     const matchedStudents = new Map();
 
     for (const cls of relevantClasses) {
@@ -88,7 +128,7 @@ export function getAssessmentEligibleStudents(
   }
 
   // 3. Otherwise (General / ALL), all active candidate students are eligible
-  return candidateUsers.filter((u) => u.isActive !== false && u.status !== 'INACTIVE');
+  return candidateUsers;
 }
 
 export function getAssessmentEligibleStudentCount(
@@ -114,12 +154,20 @@ export function isStudentAssignedToClass(cls: Classroom, stu: User): boolean {
     ...((stu as any).data?.classIds || []),
     ...((stu as any).data?.class_ids || []),
   ].map((id) => String(id).trim().toLowerCase());
+  const hasStudentClassAssignments = [
+    stu.classIds,
+    (stu as any).class_ids,
+    (stu as any).data?.classIds,
+    (stu as any).data?.class_ids,
+  ].some(Array.isArray);
 
   const clsIdLower = String(cls.id || '').trim().toLowerCase();
   const clsNameLower = String(cls.name || (cls as any).className || '').trim().toLowerCase();
 
   // 1. Direct Class ID or Class Name in Student's classIds
   if (sClassIds.includes(clsIdLower) || (clsNameLower && sClassIds.includes(clsNameLower))) return true;
+
+  if (hasStudentClassAssignments) return false;
 
   // 2. Direct Student ID / UID / RegNo / Email / Name in Classroom's studentIds
   if (stu.id && cStudentIds.includes(String(stu.id).trim().toLowerCase())) return true;

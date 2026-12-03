@@ -22,6 +22,7 @@ frontend.
 ```powershell
 cd backend
 npm install
+$env:NODE_ENV = "development"
 npm start
 ```
 
@@ -54,9 +55,13 @@ and `errorCode`. Health is available at
 ## Production notes
 
 Set a strong, unique `JWT_SECRET` and configure Supabase before deployment.
-Code execution is isolated by the backend code-runner service; do not expose
-the development fallback storage mode to production traffic. Restrict CORS to
-the deployed frontend origin in the deployment environment.
+Production code execution requires a private, isolated Judge0-compatible
+service configured with the server-only `JUDGE0_URL` and optional
+`JUDGE0_AUTH_TOKEN`. The API refuses to execute submitted code on its own host
+in production, and no public execution service is used as a fallback. Configure
+the sandbox before enabling production assessments. Run and submit endpoints
+require an authenticated application token. Restrict CORS to the deployed
+frontend origin in the deployment environment.
 
 The production database is identified by both `SUPABASE_URL` and
 `SUPABASE_EXPECTED_PROJECT_REF`; the backend exits before serving requests if

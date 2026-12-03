@@ -38,7 +38,7 @@ import {
 import { executeCodeInSandbox, executeCustomInput, SingleExecutionResult } from '../../services/codeRunner';
 import { Assessment, CandidateSession, CodeExecutionResult, Question, Submission, StudentSettings } from '../../types';
 
-const SUPPORTED_LANGUAGES = ['c', 'cpp', 'java', 'python', 'javascript', 'typescript', 'go', 'rust'] as const;
+const SUPPORTED_LANGUAGES = ['c', 'cpp', 'java', 'python', 'javascript', 'typescript', 'go', 'rust', 'csharp', 'kotlin'] as const;
 import { Socket } from 'socket.io-client';
 import { createResilientSocket, getOrCreateSessionSocket, closeSessionSocket } from '../../services/socketClient';
 import { CandidateWebRTCPublisher } from '../../services/webrtcProctor';
@@ -46,7 +46,7 @@ import { FrameTelemetry, LocalProctorDetector } from '../../services/proctorDete
 import { ProctorCamera } from './ProctorCamera';
 import { storeSessionVideo } from '../../services/videoStorage';
 import { saveAttemptToFirestore } from '../../services/firebase';
-import { getCandidateAssignedQuestions, calculateQuestionScore } from '../../utils/submissionUtils';
+import { getCandidateAssignedQuestions, getQuestionMaxMarks, getAssessmentTotalMaxMarks } from '../../utils/submissionUtils';
 import { setAssessmentActiveState, ensureAuthToken } from '../../services/supabaseDatabase';
 import {
   uploadRecordingApi,
@@ -77,7 +77,7 @@ interface AssessmentWorkspaceProps {
 }
 
 export interface QuestionStatusItem {
-  status: 'Accepted' | 'Wrong Answer' | 'Compilation Error' | 'Runtime Error' | 'Submitted' | 'Unattempted';
+  status: 'Accepted' | 'Wrong Answer' | 'Compilation Error' | 'Runtime Error' | 'Time Limit Exceeded' | 'Memory Limit Exceeded' | 'Compiler Unavailable' | 'Submitted' | 'Unattempted';
   score?: number;
   testCasesPassed?: number;
   totalTestCases?: number;
@@ -1199,7 +1199,13 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
 
   // Editor states (strictly loaded from student's individual attempt)
   const configuredLanguages = (safeAssessment.allowedLanguages || [])
-    .map((language: string) => language.toLowerCase() === 'c++' ? 'cpp' : language.toLowerCase())
+    .map((language: string) => ({
+      'c++': 'cpp',
+      'c#': 'csharp',
+      cs: 'csharp',
+      kt: 'kotlin',
+    }[language.toLowerCase()] || language.toLowerCase())
+    )
     .filter((language: string): language is typeof SUPPORTED_LANGUAGES[number] =>
       SUPPORTED_LANGUAGES.includes(language as typeof SUPPORTED_LANGUAGES[number])
     );
@@ -1288,6 +1294,7 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
   // Execution & Status states
   const [isRunning, setIsRunning] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const questionSubmissionInProgressRef = useRef(false);
   const [runResultMap, setRunResultMap] = useState<Record<string, CodeExecutionResult | null>>({});
   const [activeTab, setActiveTab] = useState<'TESTS' | 'OUTPUT'>('TESTS');
   const [tcFilter, setTcFilter] = useState<'ALL' | 'PASSED' | 'FAILED'>('ALL');
@@ -2614,7 +2621,11 @@ fn main() {
       const res = await executeCodeInSandbox(
         activeQuesLang,
         currentCode,
-        allCases
+        allCases,
+        3000,
+        256,
+        currentQuestion.comparisonMode || 'TRIM_WHITESPACE',
+        currentQuestion.id
       );
       updateRunResult(currentQuestion.id, res);
       setTcFilter('ALL');
@@ -2634,7 +2645,8 @@ fn main() {
   };
 
   const handleSubmitSolution = async () => {
-    if (isSubmitting) return;
+    if (questionSubmissionInProgressRef.current) return;
+    questionSubmissionInProgressRef.current = true;
     setIsSubmitting(true);
     updateRunResult(currentQuestion.id, null); // Clear old results on submission
     try {
@@ -2650,29 +2662,10 @@ fn main() {
       // Check if test cases passed or status is Accepted
       const testResults = res.testCaseResults || [];
       const passedCount = res.testCasesPassed ?? (testResults.length > 0 ? testResults.filter((tc: any) => tc.passed).length : 0);
-      const totalCount = res.totalTestCases || (testResults.length > 0 ? testResults.length : 1);
-      const isAccepted = passedCount === totalCount && totalCount > 0;
+      const totalCount = res.totalTestCases ?? testResults.length;
+      const statusLabel: QuestionStatusItem['status'] = res.status;
 
-      const statusLabel: QuestionStatusItem['status'] = isAccepted
-        ? 'Accepted'
-        : res.status === 'Compilation Error'
-        ? 'Compilation Error'
-        : res.status === 'Runtime Error'
-        ? 'Runtime Error'
-        : res.status === 'Time Limit Exceeded'
-        ? 'Time Limit Exceeded' as any
-        : 'Wrong Answer';
-
-      const qMax = assessment.isEqualMarks
-        ? (Number(assessment.marksPerQuestion) || Number(currentQuestion.points) || 10)
-        : (Number(currentQuestion.points) || 10);
-
-      // Score: Authoritative from backend response if present, otherwise calculateQuestionScore
-      const computedScore = (res.score !== undefined && res.score !== null)
-        ? Number(res.score)
-        : (res.marks !== undefined && res.marks !== null)
-        ? Number(res.marks)
-        : calculateQuestionScore({ passedTestCases: passedCount, totalTestCases: totalCount, maxMarks: qMax });
+      const computedScore = Number(res.score ?? res.marks ?? 0);
 
       // Sync code & language ONLY when code was submitted (not on every letter typed)
       submittedCodeMapRef.current[currentQuestion.id] = currentCode;
@@ -2693,9 +2686,7 @@ fn main() {
       setQuestionStatuses(updatedStatuses);
 
       const currentTotalScore = Object.values(updatedStatuses).reduce((acc: number, qs: any) => acc + (qs.score || 0), 0);
-      const totalMaxScore = assessment.isEqualMarks && assessment.marksPerQuestion
-        ? (candidateQuestions.length * Number(assessment.marksPerQuestion))
-        : (candidateQuestions.reduce((a, b) => a + (b.points || 10), 0) || assessment.totalPoints || 100);
+      const totalMaxScore = getAssessmentTotalMaxMarks(assessment, session, candidateQuestions);
 
       const updatedLangMap = { ...languageMap, [currentQuestion.id]: activeQuesLang };
       setLanguageMap(updatedLangMap);
@@ -2731,6 +2722,7 @@ fn main() {
         totalTestCases: currentQuestion.testCases?.length || 0,
       });
     } finally {
+      questionSubmissionInProgressRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -3230,6 +3222,10 @@ fn main() {
                       ? 'Go (Golang)'
                       : lang === 'rust'
                       ? 'Rust'
+                        : lang === 'csharp'
+                          ? 'C#'
+                          : lang === 'kotlin'
+                            ? 'Kotlin'
                       : lang.toUpperCase()}
                   </option>
                 ))}
@@ -3338,7 +3334,7 @@ fn main() {
             <div className="flex items-center justify-between gap-3">
               <button
                 onClick={showCustomInput ? handleRunCustomCode : handleRunCode}
-                disabled={isCustomRunning || isRunning}
+                disabled={isCustomRunning || isRunning || isSubmitting}
                 className="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs flex items-center justify-center space-x-2 transition border border-slate-700 cursor-pointer shadow-md"
               >
                 <Play className="w-4 h-4 text-emerald-400" />
@@ -3347,7 +3343,7 @@ fn main() {
 
               <button
                 onClick={handleSubmitSolution}
-                disabled={isSubmitting}
+                disabled={isSubmitting || isRunning || isCustomRunning}
                 className="flex-1 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs flex items-center justify-center space-x-2 transition shadow-lg shadow-indigo-600/20 cursor-pointer"
               >
                 <Send className="w-4 h-4" />
@@ -3410,43 +3406,11 @@ fn main() {
 
             {/* Submission Test Cases Result Box */}
             {runResult && (() => {
-              const resolvedAllTestCases = (runResult.testCaseResults && runResult.testCaseResults.length > 0)
-                ? runResult.testCaseResults
-                : (function getFallbackCases() {
-                    const sampleCases = (currentQuestion.sampleTestCases || []).map((stc, i) => ({
-                      id: `tc-sample-${i}`,
-                      input: stc.input,
-                      expectedOutput: stc.output,
-                      actualOutput: runResult.status === 'Accepted' || (runResult.testCasesPassed ?? 0) > i ? stc.output : (runResult.stderr || ''),
-                      passed: runResult.status === 'Accepted' || (runResult.testCasesPassed ?? 0) > i,
-                      isPublic: true,
-                      error: (runResult.status !== 'Accepted' && (runResult.testCasesPassed ?? 0) <= i) ? (runResult.stderr || 'Output mismatch') : undefined,
-                    }));
-                    const hiddenCases = (currentQuestion.hiddenTestCases || []).map((htc, i) => ({
-                      id: `tc-hidden-${i}`,
-                      input: '[Concealed]',
-                      expectedOutput: '[Concealed]',
-                      actualOutput: '[Concealed]',
-                      passed: runResult.status === 'Accepted' || (runResult.testCasesPassed ?? 0) > (sampleCases.length + i),
-                      isPublic: false,
-                    }));
-                    if (sampleCases.length === 0 && hiddenCases.length === 0 && currentQuestion.testCases) {
-                      return currentQuestion.testCases.map((tc, i) => ({
-                        id: tc.id || `tc-${i}`,
-                        input: tc.isPublic ? tc.input : '[Concealed]',
-                        expectedOutput: tc.isPublic ? tc.expectedOutput : '[Concealed]',
-                        actualOutput: tc.isPublic ? (runResult.status === 'Accepted' ? tc.expectedOutput : '') : '[Concealed]',
-                        passed: runResult.status === 'Accepted' || (runResult.testCasesPassed ?? 0) > i,
-                        isPublic: tc.isPublic ?? true,
-                      }));
-                    }
-                    return [...sampleCases, ...hiddenCases];
-                  })();
-
-              const totalCount = resolvedAllTestCases.length || (runResult.totalTestCases || 1);
+              const resolvedAllTestCases = runResult.testCaseResults || [];
+              const totalCount = runResult.totalTestCases ?? resolvedAllTestCases.length;
               const passedCount = resolvedAllTestCases.filter(tc => tc.passed).length;
               const failedCount = totalCount - passedCount;
-              const isAccepted = passedCount === totalCount && totalCount > 0;
+              const isAccepted = runResult.status === 'Accepted' && passedCount === totalCount && totalCount > 0;
 
               const filteredCases = resolvedAllTestCases.filter(tc => {
                 if (tcFilter === 'PASSED') return tc.passed;
@@ -3454,15 +3418,9 @@ fn main() {
                 return true;
               });
 
-              const maxMarks = assessment.isEqualMarks
-                ? (Number(assessment.marksPerQuestion) || Number(currentQuestion.points) || 10)
-                : (Number(currentQuestion.points) || 10);
-
-              const currentMarks = questionStatuses[currentQuestion.id]?.score ?? (
-                isAccepted
-                  ? maxMarks
-                  : calculateQuestionScore({ passedTestCases: passedCount, totalTestCases: totalCount, maxMarks })
-              );
+              const maxMarks = runResult.maxScore ?? getQuestionMaxMarks(currentQuestion, assessment);
+              const submittedScore = runResult.score ?? questionStatuses[currentQuestion.id]?.score;
+              const hasAuthoritativeScore = submittedScore !== undefined && submittedScore !== null;
 
               return (
                 <div ref={resultsRef} className="p-4 rounded-2xl bg-slate-950 border border-slate-800 space-y-4 font-mono text-xs animate-fadeIn shadow-xl">
@@ -3505,7 +3463,9 @@ fn main() {
                       <div className="text-right">
                         <span className="text-[10px] text-slate-400 uppercase font-bold block">Marks Earned</span>
                         <span className={`font-mono text-sm font-bold ${isAccepted ? 'text-emerald-400' : 'text-amber-400'}`}>
-                          Score: {currentMarks}/{maxMarks} pts ({passedCount}/{totalCount} test cases)
+                          {hasAuthoritativeScore
+                            ? `Score: ${submittedScore}/${maxMarks} pts (${passedCount}/${totalCount} test cases)`
+                            : `Run Preview (${passedCount}/${totalCount} test cases) — Submit to score`}
                         </span>
                       </div>
                       <div className="w-px h-8 bg-slate-800" />

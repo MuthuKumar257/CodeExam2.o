@@ -188,33 +188,35 @@ export async function syncFromSupabaseOnStartup() {
     return;
   }
   try {
-    let { data, error } = await supabase.from('users').select('*');
-    if (error && error.code === 'PGRST205') {
-      const pRes = await supabase.from('profiles').select('*');
-      if (!pRes.error && Array.isArray(pRes.data)) {
-        data = pRes.data;
-        error = null;
-      } else if (production) {
-        throw pRes.error || error;
+    const loadUserRows = async (table) => {
+      const rows = [];
+      const pageSize = 1000;
+      for (let offset = 0; ; offset += pageSize) {
+        const { data: page, count, error } = await supabase
+          .from(table)
+          .select('*', { count: 'exact' })
+          .range(offset, offset + pageSize - 1);
+        if (error) return { rows, error };
+        if (!Array.isArray(page) || page.length === 0) break;
+        rows.push(...page);
+        if (rows.length >= (count ?? 0) || page.length < pageSize) break;
       }
+      return { rows, error: null };
+    };
+
+    let userLoad = await loadUserRows('users');
+    if (userLoad.error?.code === 'PGRST205') {
+      userLoad = await loadUserRows('profiles');
     }
 
-    if (error) {
-      logger.error(`[StartupSync] Could not load users from Supabase: ${error.message}`);
-      if (production) throw error;
-    }
-
-    if (!error && Array.isArray(data) && data.length > 0) {
-      logger.info(`[StartupSync] Successfully synced ${data.length} users from Supabase PostgreSQL.`);
-      for (const sbUser of data) {
-        const unpacked = sbUser.data && typeof sbUser.data === 'object' ? { ...sbUser.data, ...sbUser } : sbUser;
-        const existingIdx = memoryStore.users.findIndex((u) => u.id === unpacked.id || (unpacked.email && u.email === unpacked.email));
-        if (existingIdx !== -1) {
-          memoryStore.users[existingIdx] = { ...memoryStore.users[existingIdx], ...unpacked };
-        } else {
-          memoryStore.users.push(unpacked);
-        }
-      }
+    if (userLoad.error) {
+      logger.error(`[StartupSync] Could not load users from Supabase: ${userLoad.error.message}`);
+      if (production) throw userLoad.error;
+    } else {
+      memoryStore.users = userLoad.rows.map((sbUser) =>
+        sbUser.data && typeof sbUser.data === 'object' ? { ...sbUser.data, ...sbUser } : sbUser
+      );
+      logger.info(`[StartupSync] Successfully synced ${memoryStore.users.length} users from Supabase PostgreSQL.`);
     }
 
     // Session and submission endpoints read from memoryStore. Reload their
@@ -259,17 +261,27 @@ export async function syncFromSupabaseOnStartup() {
       ['testcases', 'testcases'],
     ]) {
       try {
-        const { data: rows, error: tableError } = await supabase.from(table).select('*');
-        if (tableError) {
-          logger.warn(`[StartupSync] Could not load ${table} from Supabase: ${tableError.message}`);
-          continue;
+        const rows = [];
+        const pageSize = 1000;
+        let loadSucceeded = true;
+        for (let offset = 0; ; offset += pageSize) {
+          const { data: page, error: tableError } = await supabase
+            .from(table)
+            .select('*')
+            .range(offset, offset + pageSize - 1);
+          if (tableError) {
+            loadSucceeded = false;
+            logger.warn(`[StartupSync] Could not load ${table} from Supabase: ${tableError.message}`);
+            break;
+          }
+          if (!Array.isArray(page) || page.length === 0) break;
+          rows.push(...page);
+          if (page.length < pageSize) break;
         }
-        if (Array.isArray(rows) && rows.length > 0) {
+        if (loadSucceeded) {
           const unpacked = rows.map((r) => (r.data && typeof r.data === 'object' ? { ...r.data, ...r } : r));
           memoryStore[memoryKey] = unpacked;
           logger.info(`[StartupSync] Restored ${unpacked.length} ${table} from Supabase.`);
-        } else {
-          logger.info(`[StartupSync] Supabase ${table} query succeeded with no rows; existing in-memory records were retained.`);
         }
       } catch (tableErr) {
         logger.warn(`[StartupSync] Failed to load ${table} from Supabase: ${tableErr.message}`);

@@ -1,7 +1,49 @@
 import { memoryStore, supabase, isSupabaseConfigured } from './supabaseService.js';
 import { logger } from '../utils/logger.js';
+import { getAuthoritativeAssessmentMaxMarks, getAuthoritativeQuestionMaxMarks, roundMarks } from './scoringService.js';
 
 const GRACE_PERIOD_MS = 0;
+
+function computeAuthoritativeSessionScore(session, test) {
+  const studentTestSubs = memoryStore.submissions.filter(
+    (s) =>
+      (s.student_id === session.student_id || s.candidateId === session.student_id) &&
+      (s.test_id === session.test_id || s.assessmentId === session.test_id)
+  );
+
+  // Pick the latest backend-evaluated submission per question
+  const latestByQuestion = new Map();
+  for (const sub of studentTestSubs) {
+    const qId = sub.question_id || sub.questionId;
+    if (!qId) continue;
+    const prev = latestByQuestion.get(qId);
+    const subTime = new Date(sub.submitted_at || sub.submittedAt || 0).getTime();
+    const prevTime = prev ? new Date(prev.submitted_at || prev.submittedAt || 0).getTime() : -1;
+    if (!prev || subTime >= prevTime) {
+      latestByQuestion.set(qId, sub);
+    }
+  }
+
+  let totalScore = 0;
+  for (const [qId, sub] of latestByQuestion.entries()) {
+    const qObj = memoryStore.questions.find((q) => q.id === qId);
+    const qTcs = memoryStore.testcases.filter((tc) => tc.question_id === qId);
+    const qMax = getAuthoritativeQuestionMaxMarks(qObj, qTcs, test);
+    totalScore += Math.max(0, Math.min(Number(sub.score || 0), qMax));
+  }
+
+  const totalMarks = test
+    ? getAuthoritativeAssessmentMaxMarks(test, memoryStore.questions, memoryStore.testcases)
+    : roundMarks(session.total_marks || 100);
+  const clampedScore = Math.max(0, Math.min(roundMarks(totalScore), totalMarks));
+  const percentage = totalMarks > 0 ? roundMarks((clampedScore / totalMarks) * 100) : 0;
+
+  return {
+    score: clampedScore,
+    totalMarks,
+    percentage,
+  };
+}
 
 export class SessionService {
   static getServerTime() {
@@ -181,28 +223,11 @@ export class SessionService {
     const endTime = new Date(now.getTime() + durationMinutes * 60000).toISOString();
     const sessionId = `sess-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
 
-    const isEqualMarks = Boolean(test.is_equal_marks ?? test.isEqualMarks ?? true);
-    const testQuestionIds = Array.isArray(test.question_ids) ? test.question_ids : [];
-    let calculatedTotalMarks = Number(test.total_marks || 100);
-    if (isEqualMarks) {
-      const marksPerQ = Number(test.marks_per_question ?? test.marksPerQuestion ?? 20);
-      if (testQuestionIds.length > 0) {
-        calculatedTotalMarks = testQuestionIds.length * marksPerQ;
-      }
-    } else {
-      let sumTcMax = 0;
-      for (const qId of testQuestionIds) {
-        const qObj = memoryStore.questions.find((x) => x.id === qId);
-        const qTcs = memoryStore.testcases.filter((tc) => tc.question_id === qId);
-        const hasCustom = qTcs.some((tc) => tc.marks !== undefined || tc.points !== undefined);
-        if (hasCustom && qTcs.length > 0) {
-          sumTcMax += qTcs.reduce((acc, tc) => acc + Number(tc.marks ?? tc.points ?? 0), 0);
-        } else if (qObj) {
-          sumTcMax += Number(qObj.marks || qObj.points || 20);
-        }
-      }
-      if (sumTcMax > 0) calculatedTotalMarks = sumTcMax;
-    }
+    const calculatedTotalMarks = getAuthoritativeAssessmentMaxMarks(
+      test,
+      memoryStore.questions,
+      memoryStore.testcases
+    );
 
     const newSession = {
       id: sessionId,
@@ -367,53 +392,10 @@ export class SessionService {
     if (session.attempt_status && session.attempt_status !== 'IN_PROGRESS') return session;
 
     const test = memoryStore.tests.find((t) => t.id === session.test_id);
-    const studentTestSubs = memoryStore.submissions.filter(
-      (s) => s.student_id === session.student_id && s.test_id === session.test_id
-    );
-
-    let totalScore = 0;
-    if (studentTestSubs.length > 0) {
-      const questionScoreMap = new Map();
-      for (const sub of studentTestSubs) {
-        const existing = questionScoreMap.get(sub.question_id) || 0;
-        questionScoreMap.set(sub.question_id, Math.max(existing, Number(sub.score || 0)));
-      }
-      for (const sScore of questionScoreMap.values()) {
-        totalScore += sScore;
-      }
-    } else if (submission.score !== undefined && submission.score !== null) {
-      totalScore = Number(submission.score);
-    }
-    session.score = Math.round((totalScore + Number.EPSILON) * 100) / 100;
-
-    let totalMarks = Number(session.total_marks || test?.total_marks || 100);
-    if (test) {
-      const isEqualMarks = Boolean(test.is_equal_marks ?? test.isEqualMarks ?? true);
-      const testQuestionIds = Array.isArray(test.question_ids) ? test.question_ids : [];
-      if (isEqualMarks) {
-        const marksPerQ = Number(test.marks_per_question ?? test.marksPerQuestion ?? 20);
-        if (testQuestionIds.length > 0) {
-          totalMarks = testQuestionIds.length * marksPerQ;
-        }
-      } else {
-        let sumTcMax = 0;
-        for (const qId of testQuestionIds) {
-          const qObj = memoryStore.questions.find((x) => x.id === qId);
-          const qTcs = memoryStore.testcases.filter((tc) => tc.question_id === qId);
-          const hasCustom = qTcs.some((tc) => tc.marks !== undefined || tc.points !== undefined);
-          if (hasCustom && qTcs.length > 0) {
-            sumTcMax += qTcs.reduce((acc, tc) => acc + Number(tc.marks ?? tc.points ?? 0), 0);
-          } else if (qObj) {
-            sumTcMax += Number(qObj.marks || qObj.points || 20);
-          }
-        }
-        if (sumTcMax > 0) totalMarks = sumTcMax;
-      }
-    }
-    session.total_marks = Math.round((totalMarks + Number.EPSILON) * 100) / 100;
-    session.percentage = session.total_marks > 0
-      ? Math.round(((session.score / session.total_marks) * 100) * 100) / 100
-      : 0;
+    const computed = computeAuthoritativeSessionScore(session, test);
+    session.score = computed.score;
+    session.total_marks = computed.totalMarks;
+    session.percentage = computed.percentage;
 
     if (submission.state !== undefined) session.latest_submission = submission.state;
     session.status = 'SUBMITTED';
@@ -458,53 +440,10 @@ export class SessionService {
     const now = currentTime.toISOString();
 
     const test = memoryStore.tests.find((t) => t.id === session.test_id);
-    const studentTestSubs = memoryStore.submissions.filter(
-      (s) => s.student_id === session.student_id && s.test_id === session.test_id
-    );
-
-    let totalScore = 0;
-    if (studentTestSubs.length > 0) {
-      const questionScoreMap = new Map();
-      for (const sub of studentTestSubs) {
-        const existing = questionScoreMap.get(sub.question_id) || 0;
-        questionScoreMap.set(sub.question_id, Math.max(existing, Number(sub.score || 0)));
-      }
-      for (const sScore of questionScoreMap.values()) {
-        totalScore += sScore;
-      }
-    } else if (submission.score !== undefined && submission.score !== null) {
-      totalScore = Number(submission.score);
-    }
-    session.score = Math.round((totalScore + Number.EPSILON) * 100) / 100;
-
-    let totalMarks = Number(session.total_marks || test?.total_marks || 100);
-    if (test) {
-      const isEqualMarks = Boolean(test.is_equal_marks ?? test.isEqualMarks ?? true);
-      const testQuestionIds = Array.isArray(test.question_ids) ? test.question_ids : [];
-      if (isEqualMarks) {
-        const marksPerQ = Number(test.marks_per_question ?? test.marksPerQuestion ?? 20);
-        if (testQuestionIds.length > 0) {
-          totalMarks = testQuestionIds.length * marksPerQ;
-        }
-      } else {
-        let sumTcMax = 0;
-        for (const qId of testQuestionIds) {
-          const qObj = memoryStore.questions.find((x) => x.id === qId);
-          const qTcs = memoryStore.testcases.filter((tc) => tc.question_id === qId);
-          const hasCustom = qTcs.some((tc) => tc.marks !== undefined || tc.points !== undefined);
-          if (hasCustom && qTcs.length > 0) {
-            sumTcMax += qTcs.reduce((acc, tc) => acc + Number(tc.marks ?? tc.points ?? 0), 0);
-          } else if (qObj) {
-            sumTcMax += Number(qObj.marks || qObj.points || 20);
-          }
-        }
-        if (sumTcMax > 0) totalMarks = sumTcMax;
-      }
-    }
-    session.total_marks = Math.round((totalMarks + Number.EPSILON) * 100) / 100;
-    session.percentage = session.total_marks > 0
-      ? Math.round(((session.score / session.total_marks) * 100) * 100) / 100
-      : 0;
+    const computed = computeAuthoritativeSessionScore(session, test);
+    session.score = computed.score;
+    session.total_marks = computed.totalMarks;
+    session.percentage = computed.percentage;
 
     if (submission.state !== undefined) session.latest_submission = submission.state;
     session.status = 'EXPIRED';

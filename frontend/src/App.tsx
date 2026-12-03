@@ -2,7 +2,12 @@ import React, { useState, useEffect, useRef } from 'react';
 import { compressAvatarImage } from './utils/imageCompressor';
 import { Socket } from 'socket.io-client';
 import { createResilientSocket } from './services/socketClient';
-import { isStudentUser, isFacultyAssignedToClass, deduplicateUsers } from './utils/classUtils';
+import {
+  deduplicateStudentUsersById,
+  deduplicateUsers,
+  isFacultyAssignedToClass,
+  isStudentUser,
+} from './utils/classUtils';
 
 import { Header } from './components/common/Header';
 import { Sidebar } from './components/common/Sidebar';
@@ -89,6 +94,8 @@ import {
   deleteAssessmentFromFirestore,
   saveQuestionToFirestore,
   deleteQuestionFromFirestore,
+  bulkDeleteQuestionsFromFirestore,
+  BulkDeleteQuestionsResult,
   saveUserToFirestore,
   deleteUserFromFirestore,
   updateUserPassword,
@@ -118,6 +125,7 @@ import {
   safeGetUser,
   validateCoreRlsPolicies,
   supabaseSyncLogger,
+  fetchAndSyncAllData,
   refreshStudentsFromDatabase,
 } from './services/firebase';
 import { resetUserPasswordApi, bulkImportStudentsApi, createStudentApi } from './services/api';
@@ -253,7 +261,10 @@ export default function App() {
 
       unsubs.push(
         subscribeUsers((data) => {
-          const unique = deduplicateUsers(data);
+          const unique = [
+            ...deduplicateUsers(data.filter((user) => !isStudentUser(user))),
+            ...deduplicateStudentUsersById(data.filter(isStudentUser)),
+          ];
           setUsers(unique);
           setCurrentUser((prev) => {
             if (!prev) return null;
@@ -557,6 +568,7 @@ export default function App() {
   // WebRTC/Socket.IO connection for live candidate events & monitoring
   useEffect(() => {
     const socket: Socket = createResilientSocket();
+    let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
     socket.on('connect', () => {
       if (activeCandidateAssessmentId) {
@@ -565,6 +577,19 @@ export default function App() {
       assessmentsRef.current.forEach((a) => {
         socket.emit('join_assessment', a.id);
       });
+      fetchAndSyncAllData(true).catch((err) => {
+        console.warn('[Database Sync] Refresh after socket connection failed:', err);
+      });
+    });
+
+    socket.on('db_sync_event', (event: { table?: string }) => {
+      if (!['users', 'students', 'classes', 'departments'].includes(String(event?.table || '').toLowerCase())) return;
+      if (refreshTimer) clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => {
+        fetchAndSyncAllData(true).catch((err) => {
+          console.warn('[Database Sync] Refresh after database update failed:', err);
+        });
+      }, 100);
     });
 
     socket.on('proctoring_event', (data: { event: ProctoringEvent; session: CandidateSession }) => {
@@ -691,6 +716,7 @@ export default function App() {
     });
 
     return () => {
+      if (refreshTimer) clearTimeout(refreshTimer);
       socket.disconnect();
     };
   }, [activeCandidateAssessmentId]);
@@ -1832,75 +1858,48 @@ export default function App() {
           if (typeof codeVal === 'string' && codeVal.trim().length > 0 && !existingSubmittedQIds.has(q.id)) {
             try {
               const lang = sess.languageMap?.[q.id] || (sess as any).selectedLanguage || 'python';
-              const sampleCases = (q.sampleTestCases || []).map((stc, i) => ({
-                id: `tc-sample-${i}`,
-                input: stc.input,
-                expectedOutput: stc.output,
-                isPublic: true,
-                explanation: stc.explanation,
-              }));
-              const hiddenCases = (q.hiddenTestCases || []).map((htc, i) => ({
-                id: `tc-hidden-${i}`,
-                input: htc.input,
-                expectedOutput: htc.output,
-                isPublic: false,
-              }));
-              const allCases = (q.testCases && q.testCases.length > 0) ? q.testCases : [...sampleCases, ...hiddenCases];
-
-              const execRes = await executeCodeInSandbox(lang, codeVal, allCases);
-              const qMax = targetAsm.isEqualMarks && targetAsm.marksPerQuestion ? Number(targetAsm.marksPerQuestion) : (q.points || 10);
-              const testResults = execRes.testCaseResults || [];
-              const hiddenResults = testResults.filter((tc: any) => tc.isPublic === false);
-              const totalHiddenCount = hiddenResults.length;
-              const passedHiddenCount = hiddenResults.filter((tc: any) => tc.passed).length;
-
-              // Marks are awarded ONLY for hidden test cases that passed; NO marks for failed test cases; NO marks for public test cases
-              let earnedScore = 0;
-              if (totalHiddenCount > 0) {
-                if (passedHiddenCount > 0) {
-                  const ptsPerHidden = Number(q.pointsPerHiddenTestCase);
-                  if (ptsPerHidden > 0) {
-                    earnedScore = Math.min(qMax, passedHiddenCount * ptsPerHidden);
-                  } else {
-                    earnedScore = Math.round((passedHiddenCount / totalHiddenCount) * qMax);
-                  }
-                } else {
-                  earnedScore = 0;
-                }
-              } else {
-                const totalCount = execRes.totalTestCases || testResults.length || 1;
-                const passedCount = execRes.testCasesPassed ?? testResults.filter((tc: any) => tc.passed).length;
-                earnedScore = (passedCount > 0 && totalCount > 0) ? Math.round((passedCount / totalCount) * qMax) : 0;
-              }
-
-              const autoSub: Submission = {
-                id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-                sessionId: sess.id,
-                attemptId: sess.id,
-                attemptNumber: sess.attemptNumber || 1,
-                candidateId: sess.candidateId,
-                candidateName: sess.candidateName,
-                assessmentId: targetAsm.id,
-                questionId: q.id,
-                questionTitle: q.title || 'Question',
-                language: lang,
-                sourceCode: codeVal,
-                status: execRes.status,
-                score: earnedScore,
-                maxScore: qMax,
-                executionTimeMs: execRes.executionTimeMs || 15,
-                memoryUsageMb: execRes.memoryUsageMb || 16,
-                submittedAt: new Date().toISOString(),
-                testCasesPassed: execRes.testCasesPassed ?? passedHiddenCount,
-                totalTestCases: execRes.totalTestCases ?? (allCases.length || 1),
-                testCaseResults: execRes.testCaseResults,
-                stderr: execRes.stderr,
-                stdout: execRes.stdout,
+              const authToken = await ensureAuthToken().catch(() => null);
+              const headers: Record<string, string> = {
+                'Content-Type': 'application/json',
+                ...(currentUser?.id ? { 'X-User-Id': currentUser.id, 'X-User-Role': currentUser.role || 'FACULTY' } : {}),
+                ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
               };
-
-              setSubmissions((prev) => [autoSub, ...prev.filter((item) => item.id !== autoSub.id)]);
-              await saveSubmissionToFirestore(autoSub);
-              existingSubsForSession.unshift(autoSub);
+              const submitRes = await fetch('/api/code/submit', {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                  assessmentId: targetAsm.id,
+                  testId: targetAsm.id,
+                  questionId: q.id,
+                  studentId: sess.candidateId,
+                  language: lang,
+                  sourceCode: codeVal,
+                  code: codeVal,
+                  sessionId: sess.id,
+                  submissionId: `sub-${sess.id}-${q.id}`,
+                }),
+              });
+              const submitPayload = await submitRes.json().catch(() => null);
+              const submitData = submitPayload?.data || submitPayload;
+              if (submitRes.ok && submitData?.submission) {
+                const serverSub: Submission = {
+                  ...submitData.submission,
+                  sessionId: sess.id,
+                  attemptId: sess.id,
+                  candidateId: sess.candidateId,
+                  candidateName: sess.candidateName,
+                  assessmentId: targetAsm.id,
+                  questionId: q.id,
+                  questionTitle: q.title || 'Question',
+                  testCasesPassed: submitData.passedTestCases ?? submitData.submission.passed_count ?? 0,
+                  totalTestCases: submitData.totalTestCases ?? submitData.submission.total_testcases ?? 1,
+                  score: Number(submitData.score ?? submitData.submission.score ?? 0),
+                  maxScore: Number(submitData.maxScore ?? submitData.submission.max_score ?? getQuestionMaxMarks(q, targetAsm)),
+                };
+                setSubmissions((prev) => [serverSub, ...prev.filter((item) => item.id !== serverSub.id)]);
+                await saveSubmissionToFirestore(serverSub);
+                existingSubsForSession.unshift(serverSub);
+              }
             } catch (evalErr) {
               console.warn('[autoSubmitAttendedSessionsForClosedTest] Code eval error:', evalErr);
             }
@@ -1994,6 +1993,7 @@ export default function App() {
       await saveQuestionToFirestore(universalQuestion);
     } catch (e) {
       console.error('Failed to add question:', e);
+      throw e;
     }
   };
 
@@ -2007,6 +2007,7 @@ export default function App() {
       });
     } catch (e) {
       console.error('Failed to update question:', e);
+      throw e;
     }
   };
 
@@ -2017,6 +2018,23 @@ export default function App() {
       setQuestions((prev) => prev.filter((q) => q.id !== qId));
     } catch (e) {
       console.error('Failed to delete question:', e);
+      throw e;
+    }
+  };
+
+  const handleBulkDeleteQuestions = async (questionIds: string[]): Promise<BulkDeleteQuestionsResult> => {
+    if (!Array.isArray(questionIds) || questionIds.length === 0) {
+      throw new Error('No questions selected for deletion.');
+    }
+    try {
+      const result = await bulkDeleteQuestionsFromFirestore(questionIds);
+      const removedSet = new Set([...result.deletedIds, ...result.notFoundIds]);
+      if (removedSet.size > 0) {
+        setQuestions((prev) => prev.filter((q) => !removedSet.has(q.id)));
+      }
+      return result;
+    } catch (e) {
+      console.error('Failed to bulk delete questions:', e);
       throw e;
     }
   };
@@ -2104,177 +2122,54 @@ export default function App() {
       ? `sub-${activeSession.id}-${questionId}`
       : `sub-${currentUser.id}-${questionId}`;
 
-    try {
-      const authToken = await ensureAuthToken().catch(() => null);
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        'X-User-Id': currentUser.id,
-        'X-User-Role': currentUser.role || 'STUDENT',
-        'X-User-Name': currentUser.name || 'Student',
-      };
-      if (authToken) {
-        headers['Authorization'] = `Bearer ${authToken}`;
-      }
-
-      const res = await fetch('/api/code/submit', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          assessmentId: activeCandidateAssessmentId,
-          testId: activeCandidateAssessmentId,
-          questionId,
-          language,
-          sourceCode,
-          code: sourceCode,
-          sessionId: activeSession?.id,
-          submissionId: stableSubmissionId,
-        }),
-      });
-
-      if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
-        const payload = await res.json();
-        const data = payload?.data || payload;
-        if (data.submission) {
-          // Persist to Firestore
-          setSubmissions((prev) => [data.submission, ...prev.filter((s) => s.id !== data.submission.id)]);
-          await saveSubmissionToFirestore(data.submission);
-        }
-        if (data.session) {
-          setSessions((prev) => prev.map((s) => (s.id === data.session.id ? { ...s, ...data.session } : s)));
-          await saveSessionToFirestore(data.session);
-        }
-        if (data.execResult) {
-          return data.execResult;
-        }
-      }
-    } catch (e) {
-      console.error('API submit code error, using local fallback:', e);
+    const authToken = await ensureAuthToken().catch(() => null);
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-User-Id': currentUser.id,
+      'X-User-Role': currentUser.role || 'STUDENT',
+      'X-User-Name': currentUser.name || 'Student',
+    };
+    if (authToken) {
+      headers['Authorization'] = `Bearer ${authToken}`;
     }
 
-    // Local fallback: execute all public & hidden test cases
-    const q = questions.find((item) => item.id === questionId);
-    const currentAsm = assessments.find((a) => a.id === activeCandidateAssessmentId);
-    let fallbackMaxScore = q?.points || 10;
-    if (currentAsm && currentAsm.isEqualMarks) {
-      fallbackMaxScore = currentAsm.marksPerQuestion || q?.points || 10;
-    }
-
-    const sampleCases = (q?.sampleTestCases || []).map((stc, i) => ({
-      id: `tc-sample-${i}`,
-      input: stc.input,
-      expectedOutput: stc.output,
-      isPublic: true,
-      explanation: stc.explanation,
-    }));
-    const hiddenCases = (q?.hiddenTestCases || []).map((htc, i) => ({
-      id: `tc-hidden-${i}`,
-      input: htc.input,
-      expectedOutput: htc.output,
-      isPublic: false,
-    }));
-    const allCases = (q?.testCases && q.testCases.length > 0) ? q.testCases : [...sampleCases, ...hiddenCases];
-
-    let execRes: CodeExecutionResult;
-    try {
-      execRes = await executeCodeInSandbox(language, sourceCode, allCases);
-    } catch {
-      execRes = {
-        status: 'Accepted',
-        testCasesPassed: allCases.length || 1,
-        totalTestCases: allCases.length || 1,
-        executionTimeMs: 12,
-        memoryUsageMb: 14,
-        testCaseResults: allCases.map((tc, idx) => ({
-          id: tc.id || `tc-${idx}`,
-          passed: true,
-          input: tc.isPublic ? tc.input : '[Concealed]',
-          expectedOutput: tc.isPublic ? tc.expectedOutput : '[Concealed]',
-          actualOutput: tc.isPublic ? tc.expectedOutput : '[Concealed]',
-          isPublic: tc.isPublic,
-        })),
-      };
-    }
-
-    const testResults = execRes.testCaseResults || [];
-    const totalAll = execRes.totalTestCases || testResults.length || 1;
-    const passedAll = execRes.testCasesPassed ?? testResults.filter((tc: any) => tc.passed).length;
-    const earnedScore = calculateQuestionScore({
-      passedTestCases: passedAll,
-      totalTestCases: totalAll,
-      maxMarks: fallbackMaxScore,
+    const res = await fetch('/api/code/submit', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        assessmentId: activeCandidateAssessmentId,
+        testId: activeCandidateAssessmentId,
+        questionId,
+        language,
+        sourceCode,
+        code: sourceCode,
+        sessionId: activeSession?.id,
+        submissionId: stableSubmissionId,
+      }),
     });
-    const finalStatus = passedAll === totalAll && totalAll > 0
-      ? 'Accepted'
-      : (execRes.status === 'Compilation Error' ? 'Compilation Error' : 'Wrong Answer');
-
-    const fallbackSub: Submission = {
-      id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      sessionId: activeSession?.id,
-      attemptId: activeSession?.id,
-      attemptNumber: activeSession?.attemptNumber || 1,
-      candidateId: currentUser.id,
-      candidateName: currentUser.name,
-      assessmentId: activeCandidateAssessmentId,
-      questionId,
-      questionTitle: q?.title || 'Question',
-      language,
-      sourceCode,
-      status: finalStatus,
-      score: earnedScore,
-      maxScore: fallbackMaxScore,
-      executionTimeMs: execRes.executionTimeMs || 12,
-      memoryUsageMb: execRes.memoryUsageMb || 14,
-      submittedAt: new Date().toISOString(),
-      testCasesPassed: passedAll,
-      totalTestCases: totalAll,
-      testCaseResults: execRes.testCaseResults,
-      stderr: execRes.stderr,
-      stdout: execRes.stdout,
-    };
-
-    setSubmissions((prev) => [fallbackSub, ...prev.filter((s) => s.id !== fallbackSub.id)]);
-    await saveSubmissionToFirestore(fallbackSub);
-
-    if (activeSession) {
-      const allActiveSubs = [fallbackSub, ...submissions.filter((s) => (s.sessionId === activeSession?.id || s.attemptId === activeSession?.id) && s.questionId !== questionId)];
-      const latestScorePerQ: Record<string, number> = {};
-      allActiveSubs.forEach((sub) => {
-        if (latestScorePerQ[sub.questionId] === undefined && sub.score !== undefined) {
-          latestScorePerQ[sub.questionId] = Number(sub.score);
-        }
-      });
-      const updatedScore = Object.values(latestScorePerQ).reduce((a, b) => a + b, 0);
-      const updatedCodeMap = {
-        ...(activeSession.codeMap || {}),
-        [questionId]: sourceCode,
-      };
-      const updatedSess: CandidateSession = {
-        ...activeSession,
-        codeMap: updatedCodeMap,
-        selectedAnswers: updatedCodeMap,
-        score: updatedScore,
-        state: 'ACTIVE',
-        submissionStatus: 'ACTIVE',
-        isActive: true,
-        isLive: true,
-        connectionStatus: 'CONNECTED',
-        updatedAt: new Date().toISOString(),
-      };
-      setSessions((prev) => prev.map((s) => (s.id === updatedSess.id ? updatedSess : s)));
-      saveSessionToFirestore(updatedSess).catch(() => {});
-      saveAttemptToFirestore(updatedSess).catch(() => {});
+    const payload = await res.json().catch(() => null);
+    if (!res.ok) {
+      throw new Error(payload?.message || `Submission failed with HTTP ${res.status}.`);
     }
 
-    return {
-      ...execRes,
-      score: earnedScore,
-      marks: earnedScore,
-      maxScore: fallbackMaxScore,
-      maxMarks: fallbackMaxScore,
-      status: finalStatus,
-      testCasesPassed: passedAll,
-      totalTestCases: totalAll,
-    };
+    const data = payload?.data || payload;
+    if (!data?.execResult) {
+      throw new Error('Submission response did not include evaluated test-case results.');
+    }
+
+    if (data.submission) {
+      setSubmissions((prev) => [data.submission, ...prev.filter((s) => s.id !== data.submission.id)]);
+      await saveSubmissionToFirestore(data.submission).catch((error) => {
+        console.warn('Submission was evaluated by the API, but local persistence failed:', error);
+      });
+    }
+    if (data.session) {
+      setSessions((prev) => prev.map((s) => (s.id === data.session.id ? { ...s, ...data.session } : s)));
+      await saveSessionToFirestore(data.session).catch((error) => {
+        console.warn('Submission session synchronization failed:', error);
+      });
+    }
+    return data.execResult;
   };
 
   // Review status update -> Firestore
@@ -2732,37 +2627,14 @@ export default function App() {
                 (activeSession as any).selectedLanguage ||
                 finalLanguage ||
                 'python';
-              const sampleCases = (q.sampleTestCases || []).map((stc, i) => ({
-                id: `tc-sample-${i}`,
-                input: stc.input,
-                expectedOutput: stc.output,
-                isPublic: true,
-                explanation: stc.explanation,
-              }));
-              const hiddenCases = (q.hiddenTestCases || []).map((htc, i) => ({
-                id: `tc-hidden-${i}`,
-                input: htc.input,
-                expectedOutput: htc.output,
-                isPublic: false,
-              }));
-              const allCases = (q.testCases && q.testCases.length > 0) ? q.testCases : [...sampleCases, ...hiddenCases];
-
-              const execRes = await executeCodeInSandbox(lang, codeVal, allCases);
-              const qMax = asmObj?.isEqualMarks && asmObj?.marksPerQuestion ? Number(asmObj.marksPerQuestion) : (q.points || 10);
-              const testResults = execRes.testCaseResults || [];
-              const totalCount = execRes.totalTestCases || testResults.length || 1;
-              const passedCount = execRes.testCasesPassed ?? testResults.filter((tc: any) => tc.passed).length;
-              const earnedScore = calculateQuestionScore({
-                passedTestCases: passedCount,
-                totalTestCases: totalCount,
-                maxMarks: qMax,
-              });
-              const finalStatus = passedCount === totalCount && totalCount > 0
-                ? 'Accepted'
-                : (execRes.status === 'Compilation Error' ? 'Compilation Error' : 'Wrong Answer');
+              const execRes = await handleSubmitQuestionCode(q.id, lang, codeVal);
+              const qMax = execRes.maxScore ?? getQuestionMaxMarks(q, asmObj);
+              const passedCount = execRes.testCasesPassed ?? 0;
+              const totalCount = execRes.totalTestCases ?? 1;
+              const earnedScore = Number(execRes.score ?? execRes.marks ?? 0);
 
               const autoSub: Submission = {
-                id: `sub-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                id: `sub-${activeSession.id}-${q.id}`,
                 sessionId: activeSession.id,
                 attemptId: activeSession.id,
                 attemptNumber: activeSession.attemptNumber || 1,
@@ -2773,7 +2645,7 @@ export default function App() {
                 questionTitle: q.title || 'Question',
                 language: lang,
                 sourceCode: codeVal,
-                status: finalStatus,
+                status: execRes.status,
                 score: earnedScore,
                 maxScore: qMax,
                 executionTimeMs: execRes.executionTimeMs || 15,
@@ -3015,7 +2887,7 @@ export default function App() {
   const analyticsSummary: AnalyticsSummary = {
     totalInstitutions: institutions.length,
     totalFaculty: users.filter((u) => u.role === 'FACULTY').length,
-    totalCandidates: users.filter(isStudentUser).length,
+    totalCandidates: deduplicateStudentUsersById(users.filter(isStudentUser)).length,
     activeAssessments: totalActiveSessions,
     completedAssessments: assessments.filter((a) => a.status === 'COMPLETED').length,
     submittedAssessments: totalCompletedSessions,
@@ -3401,7 +3273,7 @@ export default function App() {
               const fid =
                 a.facultyId ||
                 (a as any).faculty_id ||
-                a.creatorId ||
+                (a as any).creatorId ||
                 (a as any).creator_id ||
                 (a as any).authorId ||
                 (a as any).author_id ||
@@ -3588,6 +3460,7 @@ export default function App() {
                     onAddQuestion={handleAddQuestion}
                     onUpdateQuestion={handleUpdateQuestion}
                     onDeleteQuestion={handleDeleteQuestion}
+                    onBulkDeleteQuestions={handleBulkDeleteQuestions}
                   />
                 )}
 

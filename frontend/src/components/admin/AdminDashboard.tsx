@@ -1,5 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { isStudentAssignedToClass, isFacultyAssignedToClass, isStudentUser, deduplicateUsers } from '../../utils/classUtils';
+import {
+  deduplicateStudentUsersById,
+  deduplicateUsers,
+  isActiveStudentUser,
+  isStudentAssignedToClass,
+  isFacultyAssignedToClass,
+  isStudentUser,
+} from '../../utils/classUtils';
 export { isStudentAssignedToClass, isFacultyAssignedToClass };
 import { UserAvatar } from '../common/UserAvatar';
 import {
@@ -397,8 +404,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   );
 
   const facultyMembers = deduplicateUsers(users.filter((u) => u.role === 'FACULTY'));
-  const candidateMembers = deduplicateUsers(users.filter(isStudentUser));
-  const activeCandidateMembers = candidateMembers.filter((u) => u.isActive !== false && u.status !== 'INACTIVE' && (u as any).accountStatus !== 'disabled');
+  const candidateMembers = deduplicateStudentUsersById(users.filter(isStudentUser));
+  const activeCandidateMembers = candidateMembers.filter(isActiveStudentUser);
 
   // Compute Real Programming Language Distribution strictly from actual submissions
   const realLanguageDistribution = React.useMemo(() => {
@@ -2067,7 +2074,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           {classes.map((cls) => {
             const assignedStaff = users.filter((u) => u.role === 'FACULTY' && isFacultyAssignedToClass(cls, u));
-            const assignedStudents = deduplicateUsers(users.filter((u) => isStudentUser(u) && isStudentAssignedToClass(cls, u)));
+            const assignedStudents = deduplicateStudentUsersById(users.filter((u) => isStudentUser(u) && isStudentAssignedToClass(cls, u)));
 
             return (
               <div
@@ -2594,7 +2601,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3 text-xs">
           {classes.slice(0, 6).map((c) => {
-            const stuCount = deduplicateUsers(users.filter((u) => isStudentUser(u) && isStudentAssignedToClass(c, u))).length;
+            const stuCount = deduplicateStudentUsersById(users.filter((u) => isStudentUser(u) && isStudentAssignedToClass(c, u))).length;
             const staffCount = users.filter((u) => u.role === 'FACULTY' && isFacultyAssignedToClass(c, u)).length;
             return (
               <div key={c.id} className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">

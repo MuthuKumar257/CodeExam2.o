@@ -102,6 +102,8 @@ export interface SampleTestCase {
 export interface HiddenTestCase {
   input: string;
   output: string;
+  marks?: number;
+  points?: number;
 }
 
 export interface TestCase {
@@ -110,6 +112,8 @@ export interface TestCase {
   expectedOutput: string;
   isPublic: boolean;
   explanation?: string;
+  marks?: number;
+  points?: number;
 }
 
 export interface MCQOption {
@@ -138,6 +142,7 @@ export interface Question {
   comparisonMode?: 'EXACT' | 'TRIM_WHITESPACE' | 'TOKEN_BASED';
   inputsCount?: number; // No. of inputs per testcase
   pointsPerHiddenTestCase?: number; // Points awarded per hidden testcase passed
+  marksMode?: 'EQUAL' | 'CUSTOM';
   enableStarterCode?: boolean; // Default false (empty editor)
   starterCodeEnabled?: boolean; // Required alias
   starterCode?: string;
@@ -505,9 +510,13 @@ export interface CandidateSession {
 }
 
 export interface CodeExecutionResult {
-  status: 'Accepted' | 'Wrong Answer' | 'Compilation Error' | 'Runtime Error' | 'Time Limit Exceeded' | 'Memory Limit Exceeded';
+  status: 'Accepted' | 'Wrong Answer' | 'Compilation Error' | 'Runtime Error' | 'Time Limit Exceeded' | 'Memory Limit Exceeded' | 'Compiler Unavailable';
   stdout?: string;
   stderr?: string;
+  compilationStatus?: 'completed' | 'not_required' | 'failed' | 'unavailable';
+  compilationError?: string;
+  executionStatus?: string;
+  runtimeError?: string;
   executionTimeMs?: number;
   memoryUsageMb?: number;
   testCasesPassed?: number;
@@ -524,6 +533,9 @@ export interface CodeExecutionResult {
     actualOutput: string;
     isPublic: boolean;
     error?: string;
+    executionStatus?: string;
+    marksAwarded?: number;
+    maxMarks?: number;
   }[];
 }
 

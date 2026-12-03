@@ -133,6 +133,64 @@ export type DeletableResource =
   | 'tests'
   | 'testcases';
 
+export interface BulkDeleteQuestionsFailure {
+  id: string;
+  error: string;
+}
+
+export interface BulkDeleteQuestionsResult {
+  deletedIds: string[];
+  notFoundIds: string[];
+  failed: BulkDeleteQuestionsFailure[];
+  deletedCount: number;
+  requestedCount: number;
+  partial?: boolean;
+}
+
+export async function bulkDeleteQuestionsApi(
+  questionIds: string[]
+): Promise<BulkDeleteQuestionsResult> {
+  if (!Array.isArray(questionIds) || questionIds.length === 0) {
+    throw new Error('Select at least one question to delete.');
+  }
+  const uniqueIds = Array.from(new Set(questionIds.map((id) => String(id).trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) {
+    throw new Error('Select at least one valid question to delete.');
+  }
+  for (const id of uniqueIds) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(id)) {
+      throw new Error(`Invalid question ID: ${id}`);
+    }
+  }
+
+  const response = await request<{
+    success: boolean;
+    partial?: boolean;
+    data?: BulkDeleteQuestionsResult;
+    message?: string;
+  }>('/api/questions/bulk-delete', {
+    method: 'POST',
+    body: JSON.stringify({ questionIds: uniqueIds }),
+  });
+
+  const payload = response.data || {
+    deletedIds: [],
+    notFoundIds: [],
+    failed: [],
+    deletedCount: 0,
+    requestedCount: uniqueIds.length,
+  };
+
+  return {
+    deletedIds: Array.isArray(payload.deletedIds) ? payload.deletedIds : [],
+    notFoundIds: Array.isArray(payload.notFoundIds) ? payload.notFoundIds : [],
+    failed: Array.isArray(payload.failed) ? payload.failed : [],
+    deletedCount: Number(payload.deletedCount ?? payload.deletedIds?.length ?? 0),
+    requestedCount: Number(payload.requestedCount ?? uniqueIds.length),
+    partial: Boolean(response.partial || (payload.failed && payload.failed.length > 0)),
+  };
+}
+
 export async function deleteResource(resource: DeletableResource, id: string): Promise<{ success: boolean; id: string; alreadyDeleted?: boolean }> {
   if (!id || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(id)) {
     throw new Error(`Invalid ${resource} ID.`);

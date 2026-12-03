@@ -1,4 +1,5 @@
 import { memoryStore } from './supabaseService.js';
+import { roundMarks } from './scoringService.js';
 
 export class RankingService {
   /**
@@ -26,7 +27,7 @@ export class RankingService {
     for (const session of candidateSessions) {
       const studentId = session.student_id;
       const test = memoryStore.tests.find((t) => t.id === session.test_id);
-      const testMaxMarks = test?.total_marks || 100;
+      const testMaxMarks = Number(session.total_marks || test?.total_marks || 100);
 
       if (!studentMap.has(studentId)) {
         studentMap.set(studentId, {
@@ -40,18 +41,21 @@ export class RankingService {
 
       const rec = studentMap.get(studentId);
       rec.total_score += Number(session.score || 0);
-      rec.total_max_marks += Number(testMaxMarks);
+      rec.total_max_marks += testMaxMarks;
       rec.tests_completed += 1;
     }
 
     const rankings = Array.from(studentMap.values()).map((item) => {
-      const percentage = item.total_max_marks > 0
-        ? Math.round((item.total_score / item.total_max_marks) * 10000) / 100
+      const roundedScore = roundMarks(item.total_score);
+      const roundedMax = roundMarks(item.total_max_marks);
+      const percentage = roundedMax > 0
+        ? roundMarks((roundedScore / roundedMax) * 100)
         : 0;
       return {
         ...item,
-        total_score: Math.round(item.total_score * 100) / 100,
-        score: Math.round(item.total_score * 100) / 100,
+        total_score: roundedScore,
+        total_max_marks: roundedMax,
+        score: roundedScore,
         percentage,
       };
     });

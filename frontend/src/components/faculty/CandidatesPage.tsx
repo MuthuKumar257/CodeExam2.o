@@ -195,25 +195,6 @@ export const CandidatesPage: React.FC<CandidatesPageProps> = ({
     XLSX.writeFile(workbook, 'student_import_template.xlsx');
   };
 
-  if (!selectedClass) {
-    return (
-      <div className="p-6 text-center">
-        <div className="max-w-md mx-auto bg-slate-900 border border-slate-800 p-8 rounded-2xl space-y-4">
-          <GraduationCap className="w-12 h-12 text-slate-500 mx-auto" />
-          <h3 className="text-base font-bold text-white">No Classroom Selected</h3>
-          <p className="text-xs text-slate-400">
-            Please select an assigned classroom from the top filter bar to manage student rosters and register candidates.
-          </p>
-        </div>
-      </div>
-    );
-  }
-
-  // Find users belonging to this class
-  const classStudents = users.filter(
-    (u) => isStudentUser(u) && isStudentAssignedToClass(selectedClass, u)
-  );
-
   // Auto sync roster whenever selectedClass or users list changes
   const lastAutoSyncedKey = useRef<string>('');
   useEffect(() => {
@@ -258,6 +239,25 @@ export const CandidatesPage: React.FC<CandidatesPageProps> = ({
       isMounted = false;
     };
   }, [selectedClass, users, onUpdateClass, onUpdateUser]);
+
+  if (!selectedClass) {
+    return (
+      <div className="p-6 text-center">
+        <div className="max-w-md mx-auto bg-slate-900 border border-slate-800 p-8 rounded-2xl space-y-4">
+          <GraduationCap className="w-12 h-12 text-slate-500 mx-auto" />
+          <h3 className="text-base font-bold text-white">No Classroom Selected</h3>
+          <p className="text-xs text-slate-400">
+            Please select an assigned classroom from the top filter bar to manage student rosters and register candidates.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // Find users belonging to this class
+  const classStudents = users.filter(
+    (u) => isStudentUser(u) && isStudentAssignedToClass(selectedClass, u)
+  );
 
   const filteredStudents = classStudents.filter((student) => {
     const reg = student.registerNumber || student.registerNo || (student as any).register_number || '';

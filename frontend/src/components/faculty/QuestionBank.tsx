@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import {
   HelpCircle,
@@ -11,6 +11,7 @@ import {
   Layers,
   CheckCircle2,
   AlertCircle,
+  AlertTriangle,
   Hash,
   Eye,
   EyeOff,
@@ -21,15 +22,20 @@ import {
   Upload,
   Download,
   FileSpreadsheet,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import { Question, QuestionDifficulty, TestCase } from '../../types';
+import { BulkDeleteQuestionsResult } from '../../services/api';
 import { QuestionDetailModal } from '../common/QuestionDetailModal';
 
 interface QuestionBankProps {
   questions: Question[];
   onAddQuestion: (q: Question) => void;
   onUpdateQuestion?: (q: Question) => void;
-  onDeleteQuestion?: (id: string) => void;
+  onDeleteQuestion?: (id: string) => Promise<void> | void;
+  onBulkDeleteQuestions?: (ids: string[]) => Promise<BulkDeleteQuestionsResult>;
+  pageSize?: number;
 }
 
 interface TestCaseDraft {
@@ -37,13 +43,22 @@ interface TestCaseDraft {
   inputs: string[]; // Separate input box for each input in a testcase
   expectedOutput: string;
   explanation?: string;
+  marks?: string;
 }
+
+const roundMarks = (value: number): number => {
+  const num = Number(value ?? 0);
+  if (!Number.isFinite(num)) return 0;
+  return Math.round((num + Number.EPSILON) * 100) / 100;
+};
 
 export const QuestionBank: React.FC<QuestionBankProps> = ({
   questions,
   onAddQuestion,
   onUpdateQuestion,
   onDeleteQuestion,
+  onBulkDeleteQuestions,
+  pageSize = 12,
 }) => {
   const [showModal, setShowModal] = useState(false);
   const [showConfirmSaveModal, setShowConfirmSaveModal] = useState(false);
@@ -52,13 +67,22 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
   const [editingQuestionId, setEditingQuestionId] = useState<string | null>(null);
   const [selectedQuestionForDetail, setSelectedQuestionForDetail] = useState<Question | null>(null);
   const [deletingQuestionId, setDeletingQuestionId] = useState<string | null>(null);
+  const [selectedQuestionIds, setSelectedQuestionIds] = useState<string[]>([]);
+  const [showBulkDeleteConfirmModal, setShowBulkDeleteConfirmModal] = useState(false);
+  const [isBulkDeleting, setIsBulkDeleting] = useState(false);
+  const [bulkDeleteModalError, setBulkDeleteModalError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [itemsPerPage, setItemsPerPage] = useState<number>(pageSize);
   const [deleteMessage, setDeleteMessage] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [importMessage, setImportMessage] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [isImporting, setIsImporting] = useState(false);
-  const questionFileInputRef = React.useRef<HTMLInputElement>(null);
+  const questionFileInputRef = useRef<HTMLInputElement>(null);
+  const selectPageCheckboxRef = useRef<HTMLInputElement>(null);
+
+  const canDelete = Boolean(onBulkDeleteQuestions || onDeleteQuestion);
 
   const handleDeleteQuestionClick = async (q: Question) => {
     if (!onDeleteQuestion) return;
@@ -68,6 +92,7 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
       setDeleteError(null);
       try {
         await onDeleteQuestion(q.id);
+        setSelectedQuestionIds((prev) => prev.filter((id) => id !== q.id));
         setDeleteMessage(`Question "${q.title}" deleted successfully.`);
       } catch (err) {
         setDeleteError(err instanceof Error ? err.message : 'Failed to delete question.');
@@ -114,13 +139,20 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
     try {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        return parsed.map((testCase, index) => ({
-          id: `${isPublic ? 'pub' : 'hid'}-import-${Date.now()}-${index}`,
-          input: String(testCase.input ?? testCase.inputs ?? ''),
-          expectedOutput: String(testCase.expectedOutput ?? testCase.output ?? ''),
-          isPublic,
-          explanation: testCase.explanation || 'Imported test case',
-        }));
+        return parsed.map((testCase, index) => {
+          const rawMark = testCase.marks ?? testCase.points;
+          const numericMark = rawMark !== undefined && rawMark !== null && rawMark !== '' ? Number(rawMark) : undefined;
+          return {
+            id: `${isPublic ? 'pub' : 'hid'}-import-${Date.now()}-${index}`,
+            input: String(testCase.input ?? testCase.inputs ?? ''),
+            expectedOutput: String(testCase.expectedOutput ?? testCase.output ?? ''),
+            isPublic,
+            explanation: testCase.explanation || 'Imported test case',
+            ...(!isPublic && numericMark !== undefined && Number.isFinite(numericMark)
+              ? { marks: numericMark, points: numericMark }
+              : {}),
+          };
+        });
       }
     } catch {
       // Fall through to the compact input=>output format.
@@ -241,6 +273,15 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
           const publicTestCases = parseTestCases(value(row, 'publictestcases', 'sampletestcases', 'testcases', 'samplecases'), true);
           const hiddenTestCases = parseTestCases(value(row, 'hiddentestcases', 'hiddencases', 'hidden'), false);
           const testCases = [...publicTestCases, ...hiddenTestCases];
+          const explicitMaxPoints = Number(value(row, 'points', 'score', 'maxmarks', 'marks'));
+          const hiddenHasCustomMarks = hiddenTestCases.some((tc) => tc.marks !== undefined);
+          const customHiddenSum = hiddenHasCustomMarks
+            ? roundMarks(hiddenTestCases.reduce((sum, tc) => sum + Number(tc.marks ?? 0), 0))
+            : 0;
+          const resolvedPoints =
+            hiddenHasCustomMarks && customHiddenSum > 0
+              ? customHiddenSum
+              : Math.max(1, Number.isFinite(explicitMaxPoints) && explicitMaxPoints > 0 ? explicitMaxPoints : 20);
           importedQuestions.push({
             id: `q-${Date.now()}-${rowIndex}-${Math.random().toString(36).slice(2, 6)}`,
             type: 'CODING',
@@ -252,11 +293,19 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
             explanation: value(row, 'explanation', 'notes'),
             difficulty: difficultyValueSafe,
             tags: value(row, 'tags', 'tag', 'category').split('|').map((tag) => tag.trim()).filter(Boolean),
-            points: Math.max(1, Number(value(row, 'points', 'score')) || 10),
+            points: resolvedPoints,
+            marksMode: hiddenHasCustomMarks ? 'CUSTOM' : 'EQUAL',
             inputsCount: Math.max(1, Number(value(row, 'inputscount', 'inputs')) || 1),
-            pointsPerHiddenTestCase: Math.max(1, Number(value(row, 'pointsperhiddentestcase')) || 10),
+            pointsPerHiddenTestCase:
+              hiddenTestCases.length > 0
+                ? roundMarks(resolvedPoints / hiddenTestCases.length)
+                : Math.max(1, Number(value(row, 'pointsperhiddentestcase')) || 10),
             sampleTestCases: publicTestCases.map((testCase) => ({ input: testCase.input, output: testCase.expectedOutput, explanation: testCase.explanation })),
-            hiddenTestCases: hiddenTestCases.map((testCase) => ({ input: testCase.input, output: testCase.expectedOutput, explanation: testCase.explanation })),
+            hiddenTestCases: hiddenTestCases.map((testCase) => ({
+              input: testCase.input,
+              output: testCase.expectedOutput,
+              ...(testCase.marks !== undefined ? { marks: testCase.marks, points: testCase.marks } : {}),
+            })),
             testCases,
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
@@ -308,6 +357,8 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
   const [enableStarterCode, setEnableStarterCode] = useState(false);
   const [difficulty, setDifficulty] = useState<QuestionDifficulty>('EASY');
   const [inputsCount, setInputsCount] = useState<number>(2);
+  const [questionMaxMarks, setQuestionMaxMarks] = useState<number>(20);
+  const [marksMode, setMarksMode] = useState<'EQUAL' | 'CUSTOM'>('EQUAL');
   const [pointsPerHiddenTestCase, setPointsPerHiddenTestCase] = useState<number>(10);
   const [tags, setTags] = useState('');
 
@@ -405,7 +456,9 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
     setEnableStarterCode(false);
     setDifficulty('EASY');
     setInputsCount(1);
-    setPointsPerHiddenTestCase(10);
+    setQuestionMaxMarks(20);
+    setMarksMode('EQUAL');
+    setPointsPerHiddenTestCase(20);
     setTags('');
     setPublicTCs([
       {
@@ -455,14 +508,35 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
         expectedOutput: tc.expectedOutput,
         explanation: tc.explanation,
       }));
-    const existingHids = (q.testCases || [])
+    const existingHids: TestCaseDraft[] = (q.testCases || [])
       .filter((tc) => !tc.isPublic)
-      .map((tc) => ({
-        id: tc.id,
-        inputs: parseInputs(tc.input, count),
-        expectedOutput: tc.expectedOutput,
-        explanation: tc.explanation,
-      }));
+      .map((tc) => {
+        const rawMark = tc.marks ?? tc.points;
+        return {
+          id: tc.id,
+          inputs: parseInputs(tc.input, count),
+          expectedOutput: tc.expectedOutput,
+          explanation: tc.explanation,
+          marks: rawMark !== undefined && rawMark !== null ? String(rawMark) : '',
+        };
+      });
+
+    const hasCustomMarks =
+      q.marksMode === 'CUSTOM' ||
+      existingHids.some((tc) => tc.marks !== undefined && tc.marks !== '');
+    const resolvedMaxMarks =
+      Number(q.points) > 0
+        ? Number(q.points)
+        : existingHids.length > 0
+        ? existingHids.length * (q.pointsPerHiddenTestCase || 10)
+        : 20;
+    setQuestionMaxMarks(roundMarks(resolvedMaxMarks));
+    setMarksMode(hasCustomMarks ? 'CUSTOM' : 'EQUAL');
+    setPointsPerHiddenTestCase(
+      existingHids.length > 0
+        ? roundMarks(resolvedMaxMarks / existingHids.length)
+        : (q.pointsPerHiddenTestCase || 10)
+    );
 
     // Ensure at least 1 compulsory public testcase
     if (existingPubs.length === 0) {
@@ -564,9 +638,23 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
   };
 
   // Update Hidden Test Case General Field
-  const handleUpdateHiddenTCField = (index: number, field: 'expectedOutput' | 'explanation', value: string) => {
+  const handleUpdateHiddenTCField = (index: number, field: 'expectedOutput' | 'explanation' | 'marks', value: string) => {
     setHiddenTCs((prev) =>
       prev.map((tc, i) => (i === index ? { ...tc, [field]: value } : tc))
+    );
+  };
+
+  // Auto-distribute questionMaxMarks equally across all hidden test cases in Custom mode
+  const handleAutoDistributeHiddenMarks = () => {
+    if (hiddenTCs.length === 0) return;
+    const count = hiddenTCs.length;
+    const base = Math.floor((questionMaxMarks / count) * 100) / 100;
+    const remainder = roundMarks(questionMaxMarks - base * count);
+    setHiddenTCs((prev) =>
+      prev.map((tc, idx) => ({
+        ...tc,
+        marks: String(idx === count - 1 ? roundMarks(base + remainder) : base),
+      }))
     );
   };
 
@@ -583,6 +671,12 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
 
     if (!problemStatement.trim()) {
       setErrorMessage('Problem Statement is required.');
+      setActiveFormTab('GENERAL');
+      return;
+    }
+
+    if (!Number.isFinite(questionMaxMarks) || questionMaxMarks <= 0) {
+      setErrorMessage('Question Maximum Marks must be greater than 0.');
       setActiveFormTab('GENERAL');
       return;
     }
@@ -613,7 +707,35 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
       (tc) => tc.inputs.some((i) => i.trim() !== '') && tc.expectedOutput.trim() !== ''
     );
 
-    const computedTotalPoints = validHiddenTCs.length * pointsPerHiddenTestCase;
+    const roundedQuestionMax = roundMarks(questionMaxMarks);
+    if (marksMode === 'CUSTOM') {
+      let assignedSum = 0;
+      for (let i = 0; i < validHiddenTCs.length; i++) {
+        const rawMark = validHiddenTCs[i].marks;
+        if (rawMark === undefined || rawMark === null || String(rawMark).trim() === '') {
+          setErrorMessage(`Hidden Test Case #${i + 1} is missing an assigned mark.`);
+          setActiveFormTab('HIDDEN_TC');
+          return;
+        }
+        const parsedMark = Number(rawMark);
+        if (!Number.isFinite(parsedMark) || parsedMark < 0) {
+          setErrorMessage(`Hidden Test Case #${i + 1} must have a valid non-negative mark.`);
+          setActiveFormTab('HIDDEN_TC');
+          return;
+        }
+        assignedSum += parsedMark;
+      }
+      const roundedSum = roundMarks(assignedSum);
+      if (Math.abs(roundedSum - roundedQuestionMax) > 0.01) {
+        setErrorMessage(
+          `Sum of hidden test case marks (${roundedSum}) must equal Question Maximum Marks (${roundedQuestionMax}).`
+        );
+        setActiveFormTab('HIDDEN_TC');
+        return;
+      }
+    }
+
+    const equalPerHidden = validHiddenTCs.length > 0 ? roundMarks(roundedQuestionMax / validHiddenTCs.length) : 0;
 
     // Combine test cases
     const compiledTestCases: TestCase[] = [
@@ -624,13 +746,17 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
         isPublic: true,
         explanation: tc.explanation,
       })),
-      ...validHiddenTCs.map((tc) => ({
-        id: tc.id,
-        input: formatInputsToString(tc.inputs),
-        expectedOutput: tc.expectedOutput.trim(),
-        isPublic: false,
-        explanation: tc.explanation,
-      })),
+      ...validHiddenTCs.map((tc) => {
+        const customMark = marksMode === 'CUSTOM' ? roundMarks(Number(tc.marks)) : undefined;
+        return {
+          id: tc.id,
+          input: formatInputsToString(tc.inputs),
+          expectedOutput: tc.expectedOutput.trim(),
+          isPublic: false,
+          explanation: tc.explanation,
+          ...(customMark !== undefined ? { marks: customMark, points: customMark } : {}),
+        };
+      }),
     ];
 
     const sampleTestCases = validPublicTCs.map((tc) => ({
@@ -639,10 +765,14 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
       explanation: tc.explanation,
     }));
 
-    const hiddenTestCasesList = validHiddenTCs.map((tc) => ({
-      input: formatInputsToString(tc.inputs),
-      output: tc.expectedOutput.trim(),
-    }));
+    const hiddenTestCasesList = validHiddenTCs.map((tc) => {
+      const customMark = marksMode === 'CUSTOM' ? roundMarks(Number(tc.marks)) : undefined;
+      return {
+        input: formatInputsToString(tc.inputs),
+        output: tc.expectedOutput.trim(),
+        ...(customMark !== undefined ? { marks: customMark, points: customMark } : {}),
+      };
+    });
 
     const questionObj: Question = {
       id: editingQuestionId || `q-${Date.now()}`,
@@ -658,8 +788,9 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
       enableStarterCode,
       difficulty,
       inputsCount,
-      pointsPerHiddenTestCase,
-      points: computedTotalPoints,
+      marksMode,
+      pointsPerHiddenTestCase: equalPerHidden,
+      points: roundedQuestionMax,
       tags: tags
         .split(',')
         .map((t) => t.trim())
@@ -672,43 +803,258 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
   };
 
   // Execute actual save after confirmation
-  const handleConfirmSaveQuestion = () => {
+  const handleConfirmSaveQuestion = async () => {
     if (!pendingQuestionObj) return;
 
-    if (editingQuestionId) {
-      if (onUpdateQuestion) {
-        onUpdateQuestion(pendingQuestionObj);
+    try {
+      if (editingQuestionId) {
+        if (onUpdateQuestion) {
+          await onUpdateQuestion(pendingQuestionObj);
+        } else {
+          await onAddQuestion(pendingQuestionObj);
+        }
       } else {
-        onAddQuestion(pendingQuestionObj);
+        await onAddQuestion(pendingQuestionObj);
       }
-    } else {
-      onAddQuestion(pendingQuestionObj);
-    }
 
-    setShowConfirmSaveModal(false);
-    setShowModal(false);
-    setPendingQuestionObj(null);
+      setShowConfirmSaveModal(false);
+      setShowModal(false);
+      setPendingQuestionObj(null);
+    } catch (err) {
+      setShowConfirmSaveModal(false);
+      setErrorMessage(err instanceof Error ? err.message : 'Failed to save question.');
+    }
   };
 
   // Filtered questions
-  const filteredQuestions = questions.filter((q) => {
-    const tags = Array.isArray(q?.tags)
-      ? q.tags
-      : typeof q?.tags === 'string'
-      ? q.tags.split('|').map((tag) => tag.trim()).filter(Boolean)
-      : [];
-    const matchesSearch =
-      (q?.title || '').toLowerCase().includes(search.toLowerCase()) ||
-      tags.some((t) => (t || '').toLowerCase().includes(search.toLowerCase()));
-    const matchesDiff = difficultyFilter === 'ALL' || q.difficulty === difficultyFilter;
-    return matchesSearch && matchesDiff;
-  });
+  const filteredQuestions = useMemo(
+    () =>
+      questions.filter((q) => {
+        const qTags = Array.isArray(q?.tags)
+          ? q.tags
+          : typeof q?.tags === 'string'
+          ? String(q.tags)
+              .split('|')
+              .map((tag) => tag.trim())
+              .filter(Boolean)
+          : [];
+        const matchesSearch =
+          (q?.title || '').toLowerCase().includes(search.toLowerCase()) ||
+          qTags.some((t) => (t || '').toLowerCase().includes(search.toLowerCase()));
+        const matchesDiff = difficultyFilter === 'ALL' || q.difficulty === difficultyFilter;
+        return matchesSearch && matchesDiff;
+      }),
+    [questions, search, difficultyFilter]
+  );
+
+  // Sync selection against existing questions so deleted/removed IDs are pruned immediately
+  useEffect(() => {
+    const validIds = new Set(questions.map((q) => q.id));
+    setSelectedQuestionIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [questions]);
+
+  // Reset to page 1 when search/filter/pageSize changes
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [search, difficultyFilter, itemsPerPage]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredQuestions.length / itemsPerPage));
+  const safeCurrentPage = Math.min(currentPage, totalPages);
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
+
+  const paginatedQuestions = useMemo(() => {
+    const start = (safeCurrentPage - 1) * itemsPerPage;
+    return filteredQuestions.slice(start, start + itemsPerPage);
+  }, [filteredQuestions, safeCurrentPage, itemsPerPage]);
+
+  const selectedSet = useMemo(() => new Set(selectedQuestionIds), [selectedQuestionIds]);
+  const selectedCount = selectedQuestionIds.length;
+  const selectedQuestionsList = useMemo(
+    () => questions.filter((q) => selectedSet.has(q.id)),
+    [questions, selectedSet]
+  );
+
+  const allPageSelected =
+    paginatedQuestions.length > 0 && paginatedQuestions.every((q) => selectedSet.has(q.id));
+  const somePageSelected =
+    paginatedQuestions.some((q) => selectedSet.has(q.id)) && !allPageSelected;
+  const allFilteredSelected =
+    filteredQuestions.length > 0 && filteredQuestions.every((q) => selectedSet.has(q.id));
+  const filteredSelectedCount = useMemo(
+    () => filteredQuestions.filter((q) => selectedSet.has(q.id)).length,
+    [filteredQuestions, selectedSet]
+  );
+  const hiddenSelectedCount = selectedCount - filteredSelectedCount;
+
+  useEffect(() => {
+    if (selectPageCheckboxRef.current) {
+      selectPageCheckboxRef.current.indeterminate = somePageSelected;
+    }
+  }, [somePageSelected]);
+
+  const toggleQuestionSelection = (id: string) => {
+    if (isBulkDeleting) return;
+    setSelectedQuestionIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleToggleSelectPage = () => {
+    if (isBulkDeleting || paginatedQuestions.length === 0) return;
+    const pageIds = paginatedQuestions.map((q) => q.id);
+    if (allPageSelected) {
+      const pageIdSet = new Set<string>(pageIds);
+      setSelectedQuestionIds((prev) => prev.filter((id) => !pageIdSet.has(id)));
+    } else {
+      setSelectedQuestionIds((prev) => Array.from(new Set<string>([...prev, ...pageIds])));
+    }
+  };
+
+  const handleSelectAllFiltered = () => {
+    if (isBulkDeleting || filteredQuestions.length === 0) return;
+    const filteredIds = filteredQuestions.map((q) => q.id);
+    setSelectedQuestionIds((prev) => Array.from(new Set<string>([...prev, ...filteredIds])));
+  };
+
+  const handleDeselectAll = () => {
+    if (isBulkDeleting) return;
+    setSelectedQuestionIds([]);
+  };
+
+  const handleOpenBulkDeleteModal = () => {
+    setDeleteMessage(null);
+    setDeleteError(null);
+    setBulkDeleteModalError(null);
+    if (selectedQuestionIds.length === 0) {
+      setDeleteError('Please select at least one question to delete.');
+      return;
+    }
+    if (!canDelete) {
+      setDeleteError('You do not have permission to delete questions.');
+      return;
+    }
+    setShowBulkDeleteConfirmModal(true);
+  };
+
+  const handleExecuteBulkDelete = async () => {
+    const validIds = new Set<string>(questions.map((q) => q.id));
+    const targetIds: string[] = Array.from(new Set<string>(selectedQuestionIds)).filter((id) => validIds.has(id));
+
+    if (targetIds.length === 0) {
+      setShowBulkDeleteConfirmModal(false);
+      setDeleteError('No valid questions selected for deletion.');
+      return;
+    }
+
+    if (!canDelete) {
+      setBulkDeleteModalError('You do not have permission to delete questions.');
+      return;
+    }
+
+    setIsBulkDeleting(true);
+    setDeleteMessage(null);
+    setDeleteError(null);
+    setBulkDeleteModalError(null);
+
+    try {
+      let result: BulkDeleteQuestionsResult;
+
+      if (onBulkDeleteQuestions) {
+        result = await onBulkDeleteQuestions(targetIds);
+      } else if (onDeleteQuestion) {
+        const deletedIds: string[] = [];
+        const failed: Array<{ id: string; error: string }> = [];
+        for (const id of targetIds) {
+          try {
+            await onDeleteQuestion(id);
+            deletedIds.push(id);
+          } catch (err) {
+            failed.push({
+              id,
+              error: err instanceof Error ? err.message : 'Failed to delete question.',
+            });
+          }
+        }
+        result = {
+          deletedIds,
+          notFoundIds: [],
+          failed,
+          deletedCount: deletedIds.length,
+          requestedCount: targetIds.length,
+          partial: deletedIds.length > 0 && failed.length > 0,
+        };
+      } else {
+        throw new Error('Bulk deletion is not available.');
+      }
+
+      const removedSet = new Set([...result.deletedIds, ...result.notFoundIds]);
+      if (removedSet.size > 0) {
+        setSelectedQuestionIds((prev) => prev.filter((id) => !removedSet.has(id)));
+      }
+
+      if (result.failed.length === 0) {
+        setShowBulkDeleteConfirmModal(false);
+        if (result.deletedCount > 0) {
+          setDeleteMessage(
+            `${result.deletedCount} question${result.deletedCount === 1 ? '' : 's'} deleted successfully.`
+          );
+        } else if (result.notFoundIds.length > 0) {
+          setDeleteMessage('Selected question(s) were already removed from the database.');
+        }
+      } else if (result.deletedIds.length > 0 || result.notFoundIds.length > 0) {
+        setShowBulkDeleteConfirmModal(false);
+        setDeleteMessage(
+          `${result.deletedCount} question${result.deletedCount === 1 ? '' : 's'} deleted.`
+        );
+        const failurePreview = result.failed
+          .slice(0, 2)
+          .map((f) => f.error)
+          .join('; ');
+        setDeleteError(
+          `${result.failed.length} question${result.failed.length === 1 ? '' : 's'} failed to delete (${failurePreview}). Failed items remain selected so you can retry.`
+        );
+      } else {
+        const failureMsg =
+          result.failed[0]?.error || 'Failed to delete selected questions from the database.';
+        setBulkDeleteModalError(failureMsg);
+        setDeleteError(failureMsg);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete selected questions.';
+      setBulkDeleteModalError(msg);
+      setDeleteError(msg);
+    } finally {
+      setIsBulkDeleting(false);
+    }
+  };
 
   // Calculate live total points preview for the form
-  const validHiddenCountPreview = hiddenTCs.filter(
+  const validHiddenTCsPreview = hiddenTCs.filter(
     (tc) => tc.inputs.some((i) => i.trim() !== '') && tc.expectedOutput.trim() !== ''
-  ).length;
-  const liveTotalPoints = validHiddenCountPreview * pointsPerHiddenTestCase;
+  );
+  const validHiddenCountPreview = validHiddenTCsPreview.length;
+  const hiddenCountForPreview = Math.max(1, validHiddenCountPreview || hiddenTCs.length);
+  const equalPerHiddenPreview = roundMarks(questionMaxMarks / hiddenCountForPreview);
+  const customHiddenSumPreview = roundMarks(
+    hiddenTCs.reduce((acc, tc) => {
+      const val = Number(tc.marks);
+      return acc + (Number.isFinite(val) && val >= 0 ? val : 0);
+    }, 0)
+  );
+  const isCustomSumValid =
+    marksMode !== 'CUSTOM' || Math.abs(customHiddenSumPreview - roundMarks(questionMaxMarks)) <= 0.01;
+  const liveTotalPoints = roundMarks(questionMaxMarks);
+
+  const pageStartIndex = filteredQuestions.length === 0 ? 0 : (safeCurrentPage - 1) * itemsPerPage + 1;
+  const pageEndIndex = Math.min(filteredQuestions.length, safeCurrentPage * itemsPerPage);
 
   return (
     <div className="p-6 space-y-6">
@@ -791,42 +1137,159 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
         </div>
       </div>
 
+      {/* Bulk Selection & Count Toolbar */}
+      <div
+        className={`p-3.5 px-4 rounded-2xl border flex flex-wrap items-center justify-between gap-3 transition ${
+          selectedCount > 0
+            ? 'bg-slate-900 border-indigo-500/40 shadow-lg shadow-indigo-950/30'
+            : 'bg-slate-900/70 border-slate-800'
+        }`}
+      >
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <label className="flex items-center gap-2 text-slate-200 font-semibold cursor-pointer select-none">
+            <input
+              ref={selectPageCheckboxRef}
+              type="checkbox"
+              checked={allPageSelected}
+              disabled={paginatedQuestions.length === 0 || isBulkDeleting}
+              onChange={handleToggleSelectPage}
+              aria-label={totalPages > 1 ? 'Select all questions on current page' : 'Select all questions'}
+              className="w-4 h-4 rounded bg-slate-800 border-slate-700 accent-indigo-600 text-indigo-600 focus:ring-indigo-500 cursor-pointer disabled:opacity-40"
+            />
+            <span>{totalPages > 1 ? 'Select Page' : 'Select All'}</span>
+          </label>
+
+          {filteredQuestions.length > 0 && !allFilteredSelected && (
+            <button
+              type="button"
+              disabled={isBulkDeleting}
+              onClick={handleSelectAllFiltered}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-indigo-300 font-semibold border border-slate-700 transition cursor-pointer disabled:opacity-50"
+            >
+              Select All ({filteredQuestions.length})
+            </button>
+          )}
+
+          {selectedCount > 0 && (
+            <button
+              type="button"
+              disabled={isBulkDeleting}
+              onClick={handleDeselectAll}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white font-semibold border border-slate-700 transition cursor-pointer disabled:opacity-50"
+            >
+              Deselect All
+            </button>
+          )}
+
+          <span className="text-slate-700">|</span>
+
+          <span className="font-mono text-slate-300" data-testid="selected-question-count">
+            <strong className={selectedCount > 0 ? 'text-indigo-400' : 'text-slate-400'}>
+              {selectedCount}
+            </strong>{' '}
+            selected
+          </span>
+
+          {hiddenSelectedCount > 0 && (
+            <span className="text-[11px] text-amber-300/90 font-medium">
+              ({hiddenSelectedCount} outside current filter)
+            </span>
+          )}
+
+          <span className="text-slate-700 hidden sm:inline">|</span>
+
+          <span className="text-slate-400 font-mono" data-testid="total-question-count">
+            {filteredQuestions.length === questions.length
+              ? `${questions.length} question${questions.length === 1 ? '' : 's'}`
+              : `${filteredQuestions.length} matching of ${questions.length} total`}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-2">
+          {canDelete && (
+            <button
+              type="button"
+              disabled={selectedCount === 0 || isBulkDeleting}
+              onClick={handleOpenBulkDeleteModal}
+              className={`flex items-center space-x-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
+                selectedCount > 0
+                  ? 'bg-rose-600 hover:bg-rose-500 text-white shadow-md shadow-rose-600/20 cursor-pointer'
+                  : 'bg-slate-800 text-slate-500 border border-slate-700/70 cursor-not-allowed opacity-60'
+              }`}
+            >
+              {isBulkDeleting ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {isBulkDeleting
+                  ? `Deleting (${selectedCount})...`
+                  : selectedCount > 0
+                  ? `Delete Selected (${selectedCount})`
+                  : 'Delete Selected'}
+              </span>
+            </button>
+          )}
+        </div>
+      </div>
+
       {/* Questions Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {filteredQuestions.map((q) => {
+        {paginatedQuestions.map((q) => {
           const publicCount = (q.testCases || []).filter((tc) => tc.isPublic).length;
           const hiddenCount = (q.testCases || []).filter((tc) => !tc.isPublic).length;
           const ptsPerHidden =
             q.pointsPerHiddenTestCase || (hiddenCount > 0 ? Math.round(q.points / hiddenCount) : 10);
+          const isSelected = selectedSet.has(q.id);
 
           return (
             <div
               key={q.id}
               onClick={() => setSelectedQuestionForDetail(q)}
-              className="bg-slate-900 border border-slate-800 hover:border-indigo-500/50 hover:bg-slate-900/90 p-5 rounded-2xl space-y-4 transition shadow-lg relative group cursor-pointer"
+              className={`p-5 rounded-2xl space-y-4 transition shadow-lg relative group cursor-pointer border ${
+                isSelected
+                  ? 'bg-indigo-950/20 border-indigo-500/70 ring-1 ring-indigo-500/30'
+                  : 'bg-slate-900 border-slate-800 hover:border-indigo-500/50 hover:bg-slate-900/90'
+              }`}
             >
               <div className="flex items-start justify-between gap-3">
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span
-                      className={`text-[10px] font-mono font-bold px-2.5 py-0.5 rounded border ${
-                        q.difficulty === 'EASY'
-                          ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
-                          : q.difficulty === 'MEDIUM'
-                          ? 'bg-amber-500/10 text-amber-400 border-amber-500/20'
-                          : 'bg-rose-500/10 text-rose-400 border-rose-500/20'
-                      }`}
-                    >
-                      {q.difficulty}
-                    </span>
-                    <span className="text-[10px] font-mono bg-indigo-500/10 text-indigo-400 font-bold px-2 py-0.5 rounded border border-indigo-500/20">
-                      {q.inputsCount || 2} Inputs/Testcase
-                    </span>
-                  </div>
+                <div className="flex items-start gap-3 min-w-0">
+                  <label
+                    className="flex items-center pt-0.5 shrink-0 cursor-pointer"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      disabled={isBulkDeleting}
+                      onChange={() => toggleQuestionSelection(q.id)}
+                      aria-label={`Select question ${q?.title || 'Untitled Question'}`}
+                      className="w-4 h-4 rounded bg-slate-800 border-slate-700 accent-indigo-600 text-indigo-600 focus:ring-indigo-500 cursor-pointer disabled:opacity-50"
+                    />
+                  </label>
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`text-[10px] font-mono font-bold px-2.5 py-0.5 rounded border ${
+                          q.difficulty === 'EASY'
+                            ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                            : q.difficulty === 'MEDIUM'
+                            ? 'bg-amber-500/10 text-amber-400 border-amber-500/20'
+                            : 'bg-rose-500/10 text-rose-400 border-rose-500/20'
+                        }`}
+                      >
+                        {q.difficulty}
+                      </span>
+                      <span className="text-[10px] font-mono bg-indigo-500/10 text-indigo-400 font-bold px-2 py-0.5 rounded border border-indigo-500/20">
+                        {q.inputsCount || 2} Inputs/Testcase
+                      </span>
+                    </div>
 
-                  <h3 className="text-sm font-bold text-white group-hover:text-indigo-200 transition leading-snug">
-                    {q?.title || 'Untitled Question'}
-                  </h3>
+                    <h3 className="text-sm font-bold text-white group-hover:text-indigo-200 transition leading-snug">
+                      {q?.title || 'Untitled Question'}
+                    </h3>
+                  </div>
                 </div>
 
                 {/* Score badge */}
@@ -876,7 +1339,7 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
                     <button
                       type="button"
                       onClick={() => handleDeleteQuestionClick(q)}
-                      disabled={deletingQuestionId === q.id}
+                      disabled={deletingQuestionId === q.id || isBulkDeleting}
                       className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 transition cursor-pointer disabled:opacity-50"
                       title="Delete Question"
                     >
@@ -895,7 +1358,10 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
                 {(Array.isArray(q.tags)
                   ? q.tags
                   : typeof q.tags === 'string'
-                  ? q.tags.split('|').map((tag) => tag.trim()).filter(Boolean)
+                  ? String(q.tags)
+                      .split('|')
+                      .map((tag) => tag.trim())
+                      .filter(Boolean)
                   : []
                 ).map((tag) => (
                   <span key={tag} className="text-[10px] bg-slate-950 text-slate-400 px-2 py-0.5 rounded font-mono">
@@ -917,6 +1383,146 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
           </div>
         )}
       </div>
+
+      {/* Pagination Controls */}
+      {filteredQuestions.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-white/10 text-xs text-slate-400">
+          <div className="flex items-center gap-3">
+            <span className="font-mono">
+              Showing <strong className="text-slate-200">{pageStartIndex}</strong>–
+              <strong className="text-slate-200">{pageEndIndex}</strong> of{' '}
+              <strong className="text-slate-200">{filteredQuestions.length}</strong>
+            </span>
+            <select
+              aria-label="Questions per page"
+              value={itemsPerPage}
+              onChange={(e) => setItemsPerPage(Number(e.target.value))}
+              className="bg-slate-950 border border-slate-800 text-xs text-slate-300 rounded-lg px-2 py-1 focus:outline-none focus:border-indigo-500"
+            >
+              <option value={10}>10 / page</option>
+              <option value={12}>12 / page</option>
+              <option value={20}>20 / page</option>
+              <option value={50}>50 / page</option>
+            </select>
+          </div>
+
+          {totalPages > 1 && (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={safeCurrentPage <= 1}
+                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 hover:bg-slate-800 text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer flex items-center gap-1"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Prev</span>
+              </button>
+
+              <span className="px-2.5 py-1 font-mono text-slate-300">
+                Page {safeCurrentPage} of {totalPages}
+              </span>
+
+              <button
+                type="button"
+                disabled={safeCurrentPage >= totalPages}
+                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-slate-800 hover:bg-slate-800 text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer flex items-center gap-1"
+              >
+                <span>Next</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* BULK DELETE CONFIRMATION MODAL */}
+      {showBulkDeleteConfirmModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bulk-delete-modal-title"
+        >
+          <div className="bg-slate-900 border border-slate-800 p-6 rounded-2xl max-w-md w-full space-y-4 shadow-2xl">
+            <div className="flex items-center space-x-3 text-rose-400">
+              <div className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/20 shrink-0">
+                <AlertTriangle className="w-6 h-6" />
+              </div>
+              <div>
+                <h3 id="bulk-delete-modal-title" className="text-base font-bold text-white">
+                  Delete {selectedQuestionsList.length} Selected Question{selectedQuestionsList.length === 1 ? '' : 's'}?
+                </h3>
+                <p className="text-xs text-slate-400">This action is permanent and cannot be undone.</p>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-300 leading-relaxed">
+              You are about to permanently delete{' '}
+              <strong className="text-rose-400 font-mono">{selectedQuestionsList.length}</strong>{' '}
+              selected question{selectedQuestionsList.length === 1 ? '' : 's'} and their associated test cases from Supabase.
+              Unselected questions will not be affected.
+            </p>
+
+            {selectedQuestionsList.length > 0 && (
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-1.5 max-h-36 overflow-y-auto">
+                {selectedQuestionsList.slice(0, 5).map((q) => (
+                  <div key={q.id} className="flex items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-200 truncate">{q.title || 'Untitled Question'}</span>
+                    <span className="text-[10px] font-mono text-slate-400 shrink-0">{q.difficulty}</span>
+                  </div>
+                ))}
+                {selectedQuestionsList.length > 5 && (
+                  <div className="text-[11px] font-mono text-slate-400 pt-1 border-t border-slate-800">
+                    + {selectedQuestionsList.length - 5} more selected question(s)
+                  </div>
+                )}
+              </div>
+            )}
+
+            {bulkDeleteModalError && (
+              <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{bulkDeleteModalError}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end space-x-3 pt-2">
+              <button
+                type="button"
+                disabled={isBulkDeleting}
+                onClick={() => {
+                  setShowBulkDeleteConfirmModal(false);
+                  setBulkDeleteModalError(null);
+                }}
+                className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-300 text-xs font-bold transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isBulkDeleting || selectedQuestionsList.length === 0}
+                onClick={handleExecuteBulkDelete}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-bold transition flex items-center space-x-1.5 shadow-lg shadow-rose-600/20 cursor-pointer"
+              >
+                {isBulkDeleting ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Deleting...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>
+                      Delete {selectedQuestionsList.length} Question{selectedQuestionsList.length === 1 ? '' : 's'}
+                    </span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* CREATE / EDIT QUESTION MODAL */}
       {showModal && (
@@ -1118,35 +1724,85 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
                       <span className="text-[10px] text-slate-500">Generates {inputsCount} separate input box(es)</span>
                     </div>
 
-                    {/* Points per hidden testcase passed */}
+                    {/* Question Maximum Marks */}
                     <div className="space-y-1">
                       <label className="text-slate-300 font-bold flex items-center justify-between">
-                        <span>Pts per Hidden Testcase *</span>
+                        <span>Question Max Marks *</span>
                       </label>
                       <input
                         type="number"
-                        min={1}
-                        value={pointsPerHiddenTestCase}
-                        onChange={(e) => setPointsPerHiddenTestCase(Math.max(1, Number(e.target.value)))}
+                        min={0.5}
+                        step="0.5"
+                        value={questionMaxMarks}
+                        onChange={(e) => setQuestionMaxMarks(Math.max(0.5, Number(e.target.value) || 0))}
                         className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-emerald-400 font-mono focus:outline-none focus:border-emerald-500 text-xs font-black"
                       />
-                      <span className="text-[10px] text-slate-500">Awarded per hidden TC passed</span>
+                      <span className="text-[10px] text-slate-500">Maximum score for this question</span>
+                    </div>
+                  </div>
+
+                  {/* Hidden Testcase Marking Mode */}
+                  <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="font-bold text-white block text-xs">Hidden Test Case Marks Distribution</span>
+                        <span className="text-[10px] text-slate-400">
+                          Public test cases carry 0 marks. Only passed hidden test cases award marks.
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800">
+                        <button
+                          type="button"
+                          onClick={() => setMarksMode('EQUAL')}
+                          className={`px-3 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                            marksMode === 'EQUAL'
+                              ? 'bg-indigo-600 text-white'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Auto-Distribute Equally
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMarksMode('CUSTOM');
+                            if (hiddenTCs.every((tc) => !tc.marks)) {
+                              handleAutoDistributeHiddenMarks();
+                            }
+                          }}
+                          className={`px-3 py-1 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                            marksMode === 'CUSTOM'
+                              ? 'bg-purple-600 text-white'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Custom Marks per Hidden TC
+                        </button>
+                      </div>
                     </div>
                   </div>
 
                   {/* Calculated Points Banner */}
-                  <div className="p-3.5 rounded-xl bg-emerald-950/40 border border-emerald-500/30 flex items-center justify-between text-xs">
-                    <div className="flex items-center space-x-2 text-emerald-300">
-                      <Award className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <div className={`p-3.5 rounded-xl border flex items-center justify-between text-xs ${
+                    isCustomSumValid
+                      ? 'bg-emerald-950/40 border-emerald-500/30'
+                      : 'bg-rose-950/40 border-rose-500/40'
+                  }`}>
+                    <div className={`flex items-center space-x-2 ${isCustomSumValid ? 'text-emerald-300' : 'text-rose-300'}`}>
+                      <Award className={`w-4 h-4 shrink-0 ${isCustomSumValid ? 'text-emerald-400' : 'text-rose-400'}`} />
                       <div>
-                        <span className="font-bold">Total Calculated Score: </span>
-                        <span className="font-mono text-emerald-200">
-                          {validHiddenCountPreview} valid hidden testcases × {pointsPerHiddenTestCase} pts
+                        <span className="font-bold">
+                          {marksMode === 'EQUAL' ? 'Auto-Distributed Hidden Marks: ' : 'Custom Hidden Marks Sum: '}
+                        </span>
+                        <span className="font-mono">
+                          {marksMode === 'EQUAL'
+                            ? `${liveTotalPoints} pts ÷ ${hiddenCountForPreview} hidden TC(s) = ${equalPerHiddenPreview} pts each`
+                            : `${customHiddenSumPreview} / ${liveTotalPoints} pts assigned across ${hiddenTCs.length} hidden TC(s)`}
                         </span>
                       </div>
                     </div>
-                    <div className="text-base font-black font-mono text-emerald-400">
-                      = {liveTotalPoints} Points
+                    <div className={`text-base font-black font-mono ${isCustomSumValid ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      Max {liveTotalPoints} Pts
                     </div>
                   </div>
 
@@ -1322,16 +1978,44 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
                         </p>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={handleAddHiddenTC}
-                      disabled={hiddenTCs.length >= 9}
-                      className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-white font-bold text-xs flex items-center space-x-1 cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Add Hidden TC ({hiddenTCs.length}/9)</span>
-                    </button>
+                    <div className="flex items-center gap-2">
+                      {marksMode === 'CUSTOM' && (
+                        <button
+                          type="button"
+                          onClick={handleAutoDistributeHiddenMarks}
+                          className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs border border-slate-700 cursor-pointer"
+                        >
+                          Auto-Distribute ({liveTotalPoints} pts)
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={handleAddHiddenTC}
+                        disabled={hiddenTCs.length >= 9}
+                        className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-white font-bold text-xs flex items-center space-x-1 cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Add Hidden TC ({hiddenTCs.length}/9)</span>
+                      </button>
+                    </div>
                   </div>
+
+                  {marksMode === 'CUSTOM' && (
+                    <div
+                      className={`p-3 rounded-xl border flex items-center justify-between text-xs ${
+                        isCustomSumValid
+                          ? 'bg-emerald-950/40 border-emerald-500/30 text-emerald-300'
+                          : 'bg-rose-950/40 border-rose-500/40 text-rose-300'
+                      }`}
+                    >
+                      <span>
+                        Sum of hidden test case marks must equal Question Max Marks (<strong>{liveTotalPoints}</strong>).
+                      </span>
+                      <span className="font-mono font-bold">
+                        Assigned: {customHiddenSumPreview} / {liveTotalPoints}
+                      </span>
+                    </div>
+                  )}
 
                   {/* Hidden Testcases List */}
                   <div className="space-y-4">
@@ -1362,7 +2046,9 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
                                 </span>
                               )}
                               <span className="text-[10px] text-emerald-400 font-mono font-bold">
-                                +{pointsPerHiddenTestCase} Pts on Pass
+                                {marksMode === 'CUSTOM'
+                                  ? `${tc.marks !== undefined && tc.marks !== '' ? tc.marks : 0} Pts on Pass`
+                                  : `+${equalPerHiddenPreview} Pts on Pass (Auto)`}
                               </span>
                             </div>
 
@@ -1422,20 +2108,42 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
                           </div>
 
                           {/* Expected Return Output */}
-                          <div className="space-y-1">
-                            <label className="text-slate-400 font-medium text-[11px]">
-                              Expected Output {isCompulsory && '*'}
-                            </label>
-                            <input
-                              type="text"
-                              required={isCompulsory}
-                              placeholder="Expected return output (e.g. [0, 1])"
-                              value={tc.expectedOutput}
-                              onChange={(e) =>
-                                handleUpdateHiddenTCField(index, 'expectedOutput', e.target.value)
-                              }
-                              className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-emerald-400 font-mono focus:outline-none focus:border-emerald-500 text-xs"
-                            />
+                          <div className={`grid gap-3 ${marksMode === 'CUSTOM' ? 'grid-cols-1 sm:grid-cols-3' : 'grid-cols-1'}`}>
+                            <div className={`space-y-1 ${marksMode === 'CUSTOM' ? 'sm:col-span-2' : ''}`}>
+                              <label className="text-slate-400 font-medium text-[11px]">
+                                Expected Output {isCompulsory && '*'}
+                              </label>
+                              <input
+                                type="text"
+                                required={isCompulsory}
+                                placeholder="Expected return output (e.g. [0, 1])"
+                                value={tc.expectedOutput}
+                                onChange={(e) =>
+                                  handleUpdateHiddenTCField(index, 'expectedOutput', e.target.value)
+                                }
+                                className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-emerald-400 font-mono focus:outline-none focus:border-emerald-500 text-xs"
+                              />
+                            </div>
+
+                            {marksMode === 'CUSTOM' && (
+                              <div className="space-y-1">
+                                <label className="text-purple-300 font-bold text-[11px]">
+                                  Marks for Hidden TC #{index + 1} *
+                                </label>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  step="0.01"
+                                  required
+                                  placeholder="e.g. 4"
+                                  value={tc.marks ?? ''}
+                                  onChange={(e) =>
+                                    handleUpdateHiddenTCField(index, 'marks', e.target.value)
+                                  }
+                                  className="w-full bg-slate-900 border border-purple-500/40 rounded-xl px-3 py-2 text-emerald-400 font-mono focus:outline-none focus:border-purple-400 text-xs font-bold"
+                                />
+                              </div>
+                            )}
                           </div>
 
                           <div className="space-y-1">
@@ -1463,7 +2171,10 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
               <div className="text-xs text-slate-400 flex items-center space-x-2">
                 <Info className="w-4 h-4 text-indigo-400" />
                 <span>
-                  <strong>Score:</strong> {validHiddenCountPreview} Hidden TCs × {pointsPerHiddenTestCase} pts ={' '}
+                  <strong>Max Score:</strong>{' '}
+                  {marksMode === 'EQUAL'
+                    ? `${validHiddenCountPreview} Hidden TCs × ${equalPerHiddenPreview} pts = `
+                    : `Custom Hidden Sum (${customHiddenSumPreview} pts) / `}
                   <strong className="text-emerald-400 font-mono">{liveTotalPoints} Pts</strong>
                 </span>
               </div>
@@ -1554,9 +2265,11 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
                   </div>
                 </div>
                 <div className="p-2.5 bg-slate-900 rounded-lg border border-slate-800">
-                  <span className="text-[10px] text-slate-400 font-mono">Marks per Hidden Case:</span>
+                  <span className="text-[10px] text-slate-400 font-mono">Hidden Marks Mode:</span>
                   <div className="font-bold text-emerald-400 font-mono text-xs mt-0.5">
-                    {pendingQuestionObj.pointsPerHiddenTestCase} Points
+                    {pendingQuestionObj.marksMode === 'CUSTOM'
+                      ? 'Custom per Hidden TC'
+                      : `${pendingQuestionObj.pointsPerHiddenTestCase} Pts each (Equal)`}
                   </div>
                 </div>
               </div>
@@ -1591,8 +2304,9 @@ export const QuestionBank: React.FC<QuestionBankProps> = ({
                   <div>
                     <div className="font-bold text-white text-xs">Total Calculated Marks</div>
                     <div className="text-[11px] font-mono text-emerald-300">
-                      {(pendingQuestionObj.testCases || []).filter((tc) => !tc.isPublic).length} Hidden TCs ×{' '}
-                      {pendingQuestionObj.pointsPerHiddenTestCase} Pts each
+                      {pendingQuestionObj.marksMode === 'CUSTOM'
+                        ? `${(pendingQuestionObj.testCases || []).filter((tc) => !tc.isPublic).length} Hidden TCs with custom individual marks`
+                        : `${(pendingQuestionObj.testCases || []).filter((tc) => !tc.isPublic).length} Hidden TCs × ${pendingQuestionObj.pointsPerHiddenTestCase} Pts each`}
                     </div>
                   </div>
                 </div>

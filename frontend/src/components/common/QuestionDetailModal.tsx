@@ -53,15 +53,29 @@ export const QuestionDetailModal: React.FC<QuestionDetailModalProps> = ({
     explanation: tc.explanation,
   }));
 
-  const hiddenCases = question.hiddenTestCases || (question.testCases || []).filter((tc) => !tc.isPublic).map((tc) => ({
+  const hiddenCases = (
+    question.hiddenTestCases && question.hiddenTestCases.length > 0
+      ? question.hiddenTestCases
+      : (question.testCases || [])
+          .filter((tc) => !tc.isPublic)
+          .map((tc) => ({
+            input: tc.input,
+            output: tc.expectedOutput,
+            marks: tc.marks ?? tc.points,
+          }))
+  ).map((tc: any) => ({
     input: tc.input,
-    output: tc.expectedOutput,
+    output: tc.output ?? tc.expectedOutput ?? '',
+    marks: tc.marks ?? tc.points,
   }));
 
   const totalHiddenCount = hiddenCases.length;
+  const hasCustomHiddenMarks = hiddenCases.some((tc) => tc.marks !== undefined && tc.marks !== null);
+  const equalShare = totalHiddenCount > 0 ? Math.round(((question.points || 0) / totalHiddenCount + Number.EPSILON) * 100) / 100 : 0;
   const ptsPerHidden =
-    question.pointsPerHiddenTestCase ||
-    (totalHiddenCount > 0 ? Math.round(question.points / totalHiddenCount) : 10);
+    totalHiddenCount > 0
+      ? equalShare
+      : (question.pointsPerHiddenTestCase || 10);
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6 overflow-y-auto">
@@ -154,7 +168,9 @@ export const QuestionDetailModal: React.FC<QuestionDetailModalProps> = ({
 
             <div className="p-3 rounded-xl bg-slate-950 border border-slate-800">
               <span className="text-[10px] uppercase font-bold text-slate-500 block">Hidden TC Value</span>
-              <span className="text-base font-bold text-amber-400 font-mono">{ptsPerHidden} pts each</span>
+              <span className="text-base font-bold text-amber-400 font-mono">
+                {hasCustomHiddenMarks ? 'Custom / TC' : `${ptsPerHidden} pts each`}
+              </span>
             </div>
           </div>
 
@@ -317,19 +333,23 @@ export const QuestionDetailModal: React.FC<QuestionDetailModalProps> = ({
                   Hidden Evaluation Test Cases ({hiddenCases.length})
                 </h3>
                 <span className="text-[10px] text-purple-400 font-mono font-semibold bg-purple-500/10 px-2 py-0.5 rounded border border-purple-500/20">
-                  {ptsPerHidden} pts awarded per passed hidden TC
+                  {hasCustomHiddenMarks
+                    ? 'Custom marks per hidden TC'
+                    : `${ptsPerHidden} pts awarded per passed hidden TC`}
                 </span>
               </div>
 
               <div className="space-y-2">
-                {hiddenCases.map((tc, idx) => (
+                {hiddenCases.map((tc, idx) => {
+                  const caseMarks = tc.marks !== undefined && tc.marks !== null ? tc.marks : ptsPerHidden;
+                  return (
                   <div key={idx} className="p-3 rounded-xl bg-slate-950 border border-slate-800/90 space-y-2">
                     <div className="flex items-center justify-between text-xs">
                       <span className="font-mono text-slate-400 font-semibold flex items-center gap-1.5 text-[11px]">
                         <span className="w-4 h-4 rounded bg-purple-500/20 text-purple-400 text-[10px] flex items-center justify-center font-bold">
                           {idx + 1}
                         </span>
-                        Hidden Case {idx + 1} ({ptsPerHidden} pts)
+                        Hidden Case {idx + 1} ({caseMarks} pts)
                       </span>
                       <button
                         type="button"
@@ -356,7 +376,8 @@ export const QuestionDetailModal: React.FC<QuestionDetailModalProps> = ({
                       </div>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}

@@ -6,7 +6,7 @@ const router = Router();
 
 router.get('/', authenticate, SubmissionController.getSubmissions);
 router.post('/', authenticate, SubmissionController.submitCode);
-router.post('/run', SubmissionController.runCode);
+router.post('/run', authenticate, SubmissionController.runCode);
 router.get('/student/:studentId', authenticate, SubmissionController.getStudentSubmissions);
 router.get('/test/:testId', authenticate, SubmissionController.getTestSubmissions);
 router.get('/:id', authenticate, SubmissionController.getSubmissionById);

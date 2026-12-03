@@ -70,7 +70,7 @@ function spawnProcess(command, args, options, input, timeoutMs = 5000) {
       finish({
         success: false,
         status: 'time_limit_exceeded',
-        stdout: stdout.trim(),
+        stdout,
         stderr: `Time Limit Exceeded: Execution took longer than ${timeoutMs}ms.`,
       });
     }, timeoutMs);
@@ -108,7 +108,7 @@ function spawnProcess(command, args, options, input, timeoutMs = 5000) {
         finish({
           success: false,
           status: 'output_limit_exceeded',
-          stdout: stdout.slice(0, MAX_OUTPUT_BYTES).trim(),
+          stdout: stdout.slice(0, MAX_OUTPUT_BYTES),
           stderr: `Output Limit Exceeded: Output exceeded ${Math.round(MAX_OUTPUT_BYTES / 1024)}KB limit. Check for infinite loops with print statements.`,
         });
       }
@@ -131,7 +131,7 @@ function spawnProcess(command, args, options, input, timeoutMs = 5000) {
         finish({
           success: false,
           status: 'runtime_error',
-          stdout: stdout.trim(),
+          stdout,
           stderr: err.message,
         });
       }
@@ -143,7 +143,7 @@ function spawnProcess(command, args, options, input, timeoutMs = 5000) {
         finish({
           success: false,
           status: 'time_limit_exceeded',
-          stdout: stdout.trim(),
+          stdout,
           stderr: 'Process terminated due to timeout or signal.',
         });
         return;
@@ -152,7 +152,7 @@ function spawnProcess(command, args, options, input, timeoutMs = 5000) {
       finish({
         success: exitCode === 0,
         status: exitCode === 0 ? 'passed' : 'runtime_error',
-        stdout: stdout.trim(),
+        stdout,
         stderr: exitCode === 0 ? '' : (stderr.trim() || `Process exited with error code ${exitCode}`),
         exitCode,
       });
@@ -173,6 +173,19 @@ function spawnProcess(command, args, options, input, timeoutMs = 5000) {
 async function executeViaCloudSandbox(spec, code, testCases = [], timeoutMs = 5000) {
   if (!spec.judge0Id) {
     throw new Error(`Cloud sandbox has no language mapping for ${spec.id}`);
+  }
+  const sandboxBaseUrl = process.env.JUDGE0_URL;
+  if (!sandboxBaseUrl) {
+    throw new Error('Code execution requires a configured private Judge0 sandbox (JUDGE0_URL).');
+  }
+  let sandboxUrl;
+  try {
+    sandboxUrl = new URL('/submissions?wait=true', sandboxBaseUrl);
+  } catch {
+    throw new Error('JUDGE0_URL must be a valid URL.');
+  }
+  if (!['https:', 'http:'].includes(sandboxUrl.protocol)) {
+    throw new Error('JUDGE0_URL must use HTTP or HTTPS.');
   }
 
   // Adjust Java code for single-class execution if necessary
@@ -199,9 +212,14 @@ async function executeViaCloudSandbox(spec, code, testCases = [], timeoutMs = 50
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), Math.max(timeoutMs + 3000, 8000));
 
-      const response = await fetch('https://ce.judge0.com/submissions?wait=true', {
+      const headers = { 'Content-Type': 'application/json' };
+      if (process.env.JUDGE0_AUTH_TOKEN) {
+        headers['X-Auth-Token'] = process.env.JUDGE0_AUTH_TOKEN;
+      }
+      const response = await fetch(sandboxUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
+        redirect: 'error',
         body: JSON.stringify({
           language_id: spec.judge0Id,
           source_code: sourceToSubmit,
@@ -233,7 +251,7 @@ async function executeViaCloudSandbox(spec, code, testCases = [], timeoutMs = 50
         results.push({
           success: false,
           status: 'time_limit_exceeded',
-          stdout: (data.stdout || '').trim(),
+          stdout: data.stdout || '',
           stderr: 'Time Limit Exceeded: Process exceeded time limit.',
           executionTime: execTime,
         });
@@ -241,7 +259,7 @@ async function executeViaCloudSandbox(spec, code, testCases = [], timeoutMs = 50
         results.push({
           success: false,
           status: 'runtime_error',
-          stdout: (data.stdout || '').trim(),
+          stdout: data.stdout || '',
           stderr: data.stderr || data.message || `Runtime Error (Status ${statusId})`,
           executionTime: execTime,
         });
@@ -249,7 +267,7 @@ async function executeViaCloudSandbox(spec, code, testCases = [], timeoutMs = 50
         results.push({
           success: true,
           status: 'passed',
-          stdout: (data.stdout || '').trim(),
+          stdout: data.stdout || '',
           stderr: '',
           executionTime: execTime,
         });
@@ -285,6 +303,27 @@ export async function executeCodeBatchInSandbox(language, code, testCases = [], 
   const spec = getLanguageSpec(language);
   const cases = Array.isArray(testCases) ? testCases : [];
   const startedAt = Date.now();
+
+  if (!['development', 'test'].includes(process.env.NODE_ENV)) {
+    try {
+      return await executeViaCloudSandbox(spec, code, cases, timeoutMs);
+    } catch (sandboxErr) {
+      logger.error(`[CodeRunner] Isolated sandbox unavailable for ${spec.name}: ${sandboxErr.message}`);
+      return {
+        results: cases.map(() => ({
+          success: false,
+          status: 'compiler_unavailable',
+          stdout: '',
+          stderr: 'Secure code execution is unavailable. Please contact the system administrator.',
+          executionTime: 0,
+          memory: 0,
+        })),
+        metrics: { workerCount: 0, compileTime: 0, executionTime: 0, totalTime: Date.now() - startedAt },
+        language: spec.id,
+        toolchainError: sandboxErr.message,
+      };
+    }
+  }
 
   // 1. Resolve compiler and runtime executables
   let compilerBin = null;
@@ -346,6 +385,13 @@ export async function executeCodeBatchInSandbox(language, code, testCases = [], 
   try {
     // Write student's source code safely
     await fs.writeFile(sourceFile, String(code ?? ''), 'utf8');
+    if (spec.id === 'csharp') {
+      await fs.writeFile(
+        path.join(rootDir, 'CodeExamRunner.csproj'),
+        '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup></Project>',
+        'utf8'
+      );
+    }
 
     // Safe isolated environment: NEVER leak database or server credentials!
     const safeEnv = {

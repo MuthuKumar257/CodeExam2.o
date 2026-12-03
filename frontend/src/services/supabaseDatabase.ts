@@ -1,7 +1,7 @@
 import { SupabaseClient, User as SupabaseAuthUser } from '@supabase/supabase-js';
 import { io as createSocketClient } from 'socket.io-client';
 import { compressAvatarImage } from '../utils/imageCompressor';
-import { deduplicateUsers } from '../utils/classUtils';
+import { deduplicateStudentUsersById, deduplicateUsers, isStudentUser } from '../utils/classUtils';
 import {
   supabase,
   isSupabaseClientConfigured as isSupabaseConfigured,
@@ -13,7 +13,8 @@ import {
 } from './supabase';
 import { supabaseSyncLogger } from './supabaseSyncLogger';
 import { clientWriteQueue } from './clientWriteQueue';
-import { deleteResource, DeletableResource } from './api';
+import { deleteResource, DeletableResource, bulkDeleteQuestionsApi, BulkDeleteQuestionsResult } from './api';
+export type { BulkDeleteQuestionsResult };
 export { clientWriteQueue };
 export {
   supabase,
@@ -397,15 +398,17 @@ function notify<T>(listenersSet: Set<SubCallback<T>>, data: T) {
 }
 
 // Helper for backend-authenticated persistence with serialized request queueing, payload auditing & concurrency control
-async function persistToBackend(table: string, id: string, data: any) {
+async function persistToBackend(table: string, id: string, data: any, required = false) {
   try {
-    await clientWriteQueue.enqueueWrite(table, id, data, { action: 'UPSERT' });
+    const result = await clientWriteQueue.enqueueWrite(table, id, data, { action: 'UPSERT' });
+    if (!result.success) throw new Error(result.error || `Unable to save ${table} record ${id}.`);
   } catch (err) {
     console.warn(`[persistToBackend] Unhandled write error for [${table}:${id}]:`, err);
+    if (required) throw err;
   }
 }
 
-async function deleteFromBackend(table: string, id: string) {
+async function deleteFromBackend(table: string, id: string, required = false) {
   try {
     const validResources: Record<string, DeletableResource> = {
       users: 'users',
@@ -420,15 +423,18 @@ async function deleteFromBackend(table: string, id: string) {
       testcases: 'testcases',
     };
     if (validResources[table]) {
-      await deleteResource(validResources[table], id);
+      const result = await deleteResource(validResources[table], id);
+      if (!result.success) throw new Error(`Unable to delete ${table} record ${id}.`);
     } else {
-      await clientWriteQueue.enqueueDelete(table, id);
+      const result = await clientWriteQueue.enqueueDelete(table, id);
+      if (!result.success) throw new Error(result.error || `Unable to delete ${table} record ${id}.`);
     }
   } catch (err: any) {
     if (err?.status === 404 || err?.alreadyDeleted) {
       return;
     }
     console.warn(`[deleteFromBackend] Unhandled delete error for [${table}:${id}]:`, err);
+    if (required) throw err;
   }
 }
 
@@ -453,9 +459,9 @@ try {
       },
     });
 
-    syncSocket.on('db_sync_event', (event: { table: string; id?: string; data?: any; action: 'save' | 'delete' | 'clear_all' | 'clear' }) => {
+    syncSocket.on('db_sync_event', (event: { table: string; id?: string; ids?: string[]; data?: any; action: 'save' | 'delete' | 'clear_all' | 'clear' }) => {
       if (!event || !event.table) return;
-      const { table, id, data, action } = event;
+      const { table, id, ids, data, action } = event;
 
       if (table === 'all') {
         fetchAndSyncAllData().catch(() => {});
@@ -482,7 +488,15 @@ try {
         saveStorage(STORAGE_KEYS.ASSESSMENTS, localAssessments);
         notify(listeners.assessments, localAssessments);
       } else if (table === 'questions') {
-        if (action === 'delete') localQuestions = localQuestions.filter((q) => q.id !== id);
+        if (action === 'delete') {
+          const deletedIdsSet = new Set<string>([
+            ...(id ? [String(id)] : []),
+            ...(Array.isArray(ids) ? ids.map(String) : []),
+          ]);
+          if (deletedIdsSet.size > 0) {
+            localQuestions = localQuestions.filter((q) => !deletedIdsSet.has(String(q.id)));
+          }
+        }
         else if (action === 'clear_all' || action === 'clear') localQuestions = [];
         else if (data) {
           localQuestions = mergeArraySmart(localQuestions, Array.isArray(data) ? data : [data]);
@@ -594,21 +608,36 @@ export function isAssessmentActive(): boolean {
 
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
 
+async function fetchAllPaginatedRecords<T>(path: string, limit: number): Promise<T[]> {
+  const records: T[] = [];
+  const headers = typeof window !== 'undefined' ? getAuthHeaders() : undefined;
+  for (let page = 1; ; page += 1) {
+    const res = await fetch(`${API_BASE}${path}?page=${page}&limit=${limit}`, { headers });
+    if (!res.ok) throw new Error(`${path} returned status ${res.status}`);
+    const json = await res.json();
+    if (!json.success || !Array.isArray(json.data)) {
+      throw new Error(json.message || `The ${path} response was invalid.`);
+    }
+    records.push(...json.data);
+    const hasMore = typeof json.pagination?.hasMore === 'boolean'
+      ? json.pagination.hasMore
+      : json.data.length === limit;
+    if (!hasMore) return records;
+  }
+}
+
 // Modular database fetching helpers to prevent monolithic /api/db/all loads
-let isFetchingUsers = false;
-let isFetchingClasses = false;
-let isFetchingDepartments = false;
+let studentFetchPromise: Promise<void> | null = null;
+let studentFetchRequestedAfterFlight = false;
+let classFetchPromise: Promise<void> | null = null;
+let departmentFetchPromise: Promise<void> | null = null;
+let classFetchRequestedAfterFlight = false;
+let departmentFetchRequestedAfterFlight = false;
 let isFetchingInstitutions = false;
 let isFetchingAssessments = false;
 let isFetchingQuestions = false;
 let isFetchingSessions = false;
 let isFetchingSubmissions = false;
-
-export function isStudentUser(user: any): boolean {
-  if (!user) return false;
-  const role = String(user.role || '').trim().toUpperCase();
-  return role === 'CANDIDATE' || role === 'STUDENT';
-}
 
 export function getAuthHeaders(): Record<string, string> {
   const headers: Record<string, string> = {
@@ -689,19 +718,26 @@ export function normalizeUserFields(user: any): User {
   const unpacked = user.data && typeof user.data === 'object' ? { ...user.data, ...user } : user;
   const rawReg = unpacked.registerNumber ?? unpacked.register_number ?? unpacked.registerNo ?? unpacked.rollNumber;
   const regNumber = rawReg !== undefined && rawReg !== null ? String(rawReg).trim() : '';
-  const classIds = Array.isArray(unpacked.classIds)
-    ? unpacked.classIds
-    : Array.isArray(unpacked.class_ids)
+  const canonicalClassIds = Array.isArray(unpacked.class_ids)
     ? unpacked.class_ids
-    : [];
+    : Array.isArray(unpacked.classIds)
+    ? unpacked.classIds
+    : null;
+  const legacyClassIds = [
+    unpacked.data?.classIds,
+    unpacked.data?.class_ids,
+  ].filter(Array.isArray).flat();
+  const hasClassAssignments = canonicalClassIds !== null ||
+    Array.isArray(unpacked.data?.classIds) ||
+    Array.isArray(unpacked.data?.class_ids);
+  const classIds = Array.from(new Set((canonicalClassIds ?? legacyClassIds).map(String)));
 
   return {
     ...unpacked,
     registerNumber: regNumber,
     registerNo: regNumber,
     register_number: regNumber,
-    classIds,
-    class_ids: classIds,
+    ...(hasClassAssignments ? { classIds, class_ids: classIds } : {}),
     email: unpacked.email ? String(unpacked.email).trim().toLowerCase() : '',
   };
 }
@@ -709,11 +745,12 @@ export function normalizeUserFields(user: any): User {
 export function normalizeClassFields(cls: any): Classroom {
   if (!cls || typeof cls !== 'object') return cls;
   const unpacked = cls.data && typeof cls.data === 'object' ? { ...cls.data, ...cls } : cls;
-  const studentIds = Array.isArray(unpacked.studentIds)
-    ? unpacked.studentIds
-    : Array.isArray(unpacked.student_ids)
-    ? unpacked.student_ids
-    : [];
+  const studentIds = Array.from(new Set([
+    ...(Array.isArray(unpacked.studentIds) ? unpacked.studentIds : []),
+    ...(Array.isArray(unpacked.student_ids) ? unpacked.student_ids : []),
+    ...(Array.isArray(unpacked.data?.studentIds) ? unpacked.data.studentIds : []),
+    ...(Array.isArray(unpacked.data?.student_ids) ? unpacked.data.student_ids : []),
+  ].map(String)));
   const staffIds = Array.isArray(unpacked.staffIds)
     ? unpacked.staffIds
     : Array.isArray(unpacked.staff_ids)
@@ -737,33 +774,41 @@ export function normalizeClassFields(cls: any): Classroom {
 }
 
 export async function fetchModularStudents(): Promise<void> {
-  if (isAssessmentActive() || isFetchingUsers) return;
-  isFetchingUsers = true;
+  if (isAssessmentActive()) return;
+  if (studentFetchPromise) {
+    studentFetchRequestedAfterFlight = true;
+    return studentFetchPromise;
+  }
+  const fetchPromise = (async () => {
+    do {
+      studentFetchRequestedAfterFlight = false;
+      try {
+        const records = await fetchAllPaginatedRecords<any>('/api/students', 1000);
+        const serverStudents = records.map(normalizeUserFields);
+        const nonStudents = localUsers.filter((user) => !isStudentUser(user));
+        localUsers = [
+          ...deduplicateUsers(nonStudents),
+          ...deduplicateStudentUsersById(serverStudents),
+        ];
+        saveStorage(STORAGE_KEYS.USERS, localUsers);
+        notify(listeners.users, localUsers);
+      } catch (err) {
+        console.warn('[Modular Fetch Exception]: /api/students failed', err);
+      }
+    } while (studentFetchRequestedAfterFlight && !isAssessmentActive());
+  })();
+  studentFetchPromise = fetchPromise;
+
   try {
-    const res = await fetch(`${API_BASE}/api/students?limit=1000`);
-    if (!res.ok) {
-      console.warn('[Modular Fetch Error]: /api/students returned status', res.status);
-      return;
-    }
-    const json = await res.json();
-    if (json.success && Array.isArray(json.data)) {
-      const serverStudents = json.data.map(normalizeUserFields);
-      const nonStudents = localUsers.filter((u) => !isStudentUser(u));
-      localUsers = deduplicateUsers([...nonStudents, ...serverStudents]);
-      saveStorage(STORAGE_KEYS.USERS, localUsers);
-      notify(listeners.users, localUsers);
-    }
-  } catch (err) {
-    console.warn('[Modular Fetch Exception]: /api/students failed', err);
+    await fetchPromise;
   } finally {
-    isFetchingUsers = false;
+    if (studentFetchPromise === fetchPromise) studentFetchPromise = null;
   }
 }
 
 export async function refreshStudentsFromDatabase(): Promise<User[]> {
-  isFetchingUsers = false;
   await fetchModularStudents();
-  return deduplicateUsers(localUsers.filter(isStudentUser));
+  return deduplicateStudentUsersById(localUsers.filter(isStudentUser));
 }
 export async function fetchStudentStats(): Promise<{
   total: number;
@@ -805,41 +850,57 @@ export async function fetchModularFaculty(): Promise<void> {
 }
 
 export async function fetchModularClasses(): Promise<void> {
-  if (isAssessmentActive() || isFetchingClasses) return;
-  isFetchingClasses = true;
+  if (isAssessmentActive()) return;
+  if (classFetchPromise) {
+    classFetchRequestedAfterFlight = true;
+    return classFetchPromise;
+  }
+  const fetchPromise = (async () => {
+    do {
+      classFetchRequestedAfterFlight = false;
+      try {
+        const classes = await fetchAllPaginatedRecords<any>('/api/classes', 500);
+        const serverClasses = classes.map(normalizeClassFields);
+        localClasses = deduplicateById(serverClasses.filter((c: any) => !LEGACY_DEMO_CLASS_IDS.has(c.id)));
+        saveStorage(STORAGE_KEYS.CLASSES, localClasses);
+        notify(listeners.classes, localClasses);
+      } catch (err) {
+        console.warn('[Modular Fetch Exception]: /api/classes failed', err);
+      }
+    } while (classFetchRequestedAfterFlight && !isAssessmentActive());
+  })();
+  classFetchPromise = fetchPromise;
   try {
-    const res = await fetch(`${API_BASE}/api/classes?limit=500`);
-    if (!res.ok) return;
-    const json = await res.json();
-    if (json.success && Array.isArray(json.data)) {
-      const serverClasses = json.data.map(normalizeClassFields);
-      localClasses = deduplicateById(serverClasses.filter((c: any) => !LEGACY_DEMO_CLASS_IDS.has(c.id)));
-      saveStorage(STORAGE_KEYS.CLASSES, localClasses);
-      notify(listeners.classes, localClasses);
-    }
-  } catch (err) {
-    console.warn('[Modular Fetch Exception]: /api/classes failed', err);
+    await fetchPromise;
   } finally {
-    isFetchingClasses = false;
+    if (classFetchPromise === fetchPromise) classFetchPromise = null;
   }
 }
 
 export async function fetchModularDepartments(): Promise<void> {
-  if (isAssessmentActive() || isFetchingDepartments) return;
-  isFetchingDepartments = true;
+  if (isAssessmentActive()) return;
+  if (departmentFetchPromise) {
+    departmentFetchRequestedAfterFlight = true;
+    return departmentFetchPromise;
+  }
+  const fetchPromise = (async () => {
+    do {
+      departmentFetchRequestedAfterFlight = false;
+      try {
+        const departments = await fetchAllPaginatedRecords<any>('/api/departments', 100);
+        localDepartments = deduplicateById(departments.filter((d: any) => !LEGACY_DEMO_DEPARTMENT_IDS.has(d.id)));
+        saveStorage(STORAGE_KEYS.DEPARTMENTS, localDepartments);
+        notify(listeners.departments, localDepartments);
+      } catch (err) {
+        console.warn('[Modular Fetch Exception]: /api/departments failed', err);
+      }
+    } while (departmentFetchRequestedAfterFlight && !isAssessmentActive());
+  })();
+  departmentFetchPromise = fetchPromise;
   try {
-    const res = await fetch(`${API_BASE}/api/departments?limit=100`);
-    if (!res.ok) return;
-    const json = await res.json();
-    if (json.success && Array.isArray(json.data)) {
-      localDepartments = deduplicateById(json.data.filter((d: any) => !LEGACY_DEMO_DEPARTMENT_IDS.has(d.id)));
-      saveStorage(STORAGE_KEYS.DEPARTMENTS, localDepartments);
-      notify(listeners.departments, localDepartments);
-    }
-  } catch (err) {
-    console.warn('[Modular Fetch Exception]: /api/departments failed', err);
+    await fetchPromise;
   } finally {
-    isFetchingDepartments = false;
+    if (departmentFetchPromise === fetchPromise) departmentFetchPromise = null;
   }
 }
 
@@ -866,7 +927,11 @@ export async function fetchModularAssessments(): Promise<void> {
   if (isAssessmentActive() || isFetchingAssessments) return;
   isFetchingAssessments = true;
   try {
-    const res = await fetch(`${API_BASE}/api/tests?limit=500`);
+    if (typeof window !== 'undefined' && getLocalStoredUser()) {
+      await ensureAuthToken().catch(() => null);
+    }
+    const headers = typeof window !== 'undefined' ? getAuthHeaders() : undefined;
+    const res = await fetch(`${API_BASE}/api/tests?limit=500`, { headers });
     if (!res.ok) return;
     const json = await res.json();
     if (json.success && Array.isArray(json.data)) {
@@ -888,15 +953,16 @@ export async function fetchModularQuestions(): Promise<void> {
   if (isAssessmentActive() || isFetchingQuestions) return;
   isFetchingQuestions = true;
   try {
-    const res = await fetch(`${API_BASE}/api/questions?limit=500`);
-    if (!res.ok) return;
-    const json = await res.json();
-    if (json.success && Array.isArray(json.data)) {
-      const validQuestions = json.data.filter((q: any) => !LEGACY_DEMO_QUESTION_IDS.has(q.id));
-      localQuestions = deduplicateById(validQuestions);
-      saveStorage(STORAGE_KEYS.QUESTIONS, localQuestions);
-      notify(listeners.questions, localQuestions);
+    if (typeof window !== 'undefined' && getLocalStoredUser()) {
+      await ensureAuthToken().catch(() => null);
     }
+    const serverQuestions = await fetchAllPaginatedRecords<any>('/api/questions', 500);
+    const validQuestions = serverQuestions
+      .map((q: any) => (q?.data && typeof q.data === 'object' ? { ...q.data, ...q } : q))
+      .filter((q: any) => !LEGACY_DEMO_QUESTION_IDS.has(q.id));
+    localQuestions = deduplicateById(validQuestions);
+    saveStorage(STORAGE_KEYS.QUESTIONS, localQuestions);
+    notify(listeners.questions, localQuestions);
   } catch (err) {
     console.warn('[Modular Fetch Exception]: /api/questions failed', err);
   } finally {
@@ -1629,16 +1695,31 @@ export async function saveUserToFirestore(user: User): Promise<void> {
   localUsers = deduplicateById([cleaned, ...localUsers.filter((u) => u.id !== user.id)]);
   saveStorage(STORAGE_KEYS.USERS, localUsers);
   notify(listeners.users, localUsers);
-
-  persistToBackend('users', user.id, cleaned);
+  try {
+    await persistToBackend('users', user.id, cleaned, true);
+    if (isStudentUser(cleaned)) {
+      await Promise.all([fetchModularClasses(), fetchModularDepartments()]);
+    }
+  } catch (err) {
+    await Promise.all([fetchModularStudents(), fetchModularClasses(), fetchModularDepartments()]);
+    throw err;
+  }
 }
 
 export async function deleteUserFromFirestore(userId: string): Promise<void> {
+  const wasStudent = localUsers.some((user) => user.id === userId && isStudentUser(user));
   localUsers = localUsers.filter((u) => u.id !== userId);
   saveStorage(STORAGE_KEYS.USERS, localUsers);
   notify(listeners.users, localUsers);
-
-  await deleteFromBackend('users', userId);
+  try {
+    await deleteFromBackend('users', userId, true);
+    if (wasStudent) {
+      await Promise.all([fetchModularClasses(), fetchModularDepartments()]);
+    }
+  } catch (err) {
+    await Promise.all([fetchModularStudents(), fetchModularClasses(), fetchModularDepartments()]);
+    throw err;
+  }
 }
 
 // CLASSES SUBSCRIPTION & PERSISTENCE
@@ -1661,8 +1742,13 @@ export async function saveClassToFirestore(cls: Classroom): Promise<void> {
   localClasses = deduplicateById([cleaned, ...localClasses.filter((c) => c.id !== cls.id)]);
   saveStorage(STORAGE_KEYS.CLASSES, localClasses);
   notify(listeners.classes, localClasses);
-
-  await persistToBackend('classes', cls.id, cleaned);
+  try {
+    await persistToBackend('classes', cls.id, cleaned, true);
+    await fetchModularClasses();
+  } catch (err) {
+    await fetchModularClasses();
+    throw err;
+  }
 }
 
 export async function deleteClassFromFirestore(classId: string): Promise<void> {
@@ -1670,15 +1756,22 @@ export async function deleteClassFromFirestore(classId: string): Promise<void> {
   saveStorage(STORAGE_KEYS.CLASSES, localClasses);
   notify(listeners.classes, localClasses);
 
-  // Clean up classId from local users
+  const previousUsers = localUsers;
   localUsers = localUsers.map((u) => ({
     ...u,
     classIds: (u.classIds || []).filter((id) => id !== classId),
   }));
   saveStorage(STORAGE_KEYS.USERS, localUsers);
   notify(listeners.users, localUsers);
-
-  await deleteFromBackend('classes', classId);
+  try {
+    await deleteFromBackend('classes', classId, true);
+  } catch (err) {
+    localUsers = previousUsers;
+    saveStorage(STORAGE_KEYS.USERS, localUsers);
+    notify(listeners.users, localUsers);
+    await fetchModularClasses();
+    throw err;
+  }
 }
 
 // DEPARTMENTS SUBSCRIPTION & PERSISTENCE
@@ -1701,16 +1794,25 @@ export async function saveDepartmentToFirestore(dept: Department): Promise<void>
   localDepartments = deduplicateById([cleaned, ...localDepartments.filter((d) => d.id !== dept.id)]);
   saveStorage(STORAGE_KEYS.DEPARTMENTS, localDepartments);
   notify(listeners.departments, localDepartments);
-
-  persistToBackend('departments', dept.id, cleaned);
+  try {
+    await persistToBackend('departments', dept.id, cleaned, true);
+    await fetchModularDepartments();
+  } catch (err) {
+    await fetchModularDepartments();
+    throw err;
+  }
 }
 
 export async function deleteDepartmentFromFirestore(deptId: string): Promise<void> {
   localDepartments = localDepartments.filter((d) => d.id !== deptId);
   saveStorage(STORAGE_KEYS.DEPARTMENTS, localDepartments);
   notify(listeners.departments, localDepartments);
-
-  await deleteFromBackend('departments', deptId);
+  try {
+    await deleteFromBackend('departments', deptId, true);
+  } catch (err) {
+    await fetchModularDepartments();
+    throw err;
+  }
 }
 
 // ASSESSMENTS SUBSCRIPTION & PERSISTENCE
@@ -1799,19 +1901,36 @@ export function subscribeQuestions(callback: (questions: Question[]) => void): U
 
 export async function saveQuestionToFirestore(q: Question): Promise<void> {
   const cleaned = cleanObject(q);
+  await ensureAuthToken().catch(() => null);
+  await persistToBackend('questions', q.id, cleaned, true);
   localQuestions = deduplicateById([cleaned, ...localQuestions.filter((item) => item.id !== q.id)]);
   saveStorage(STORAGE_KEYS.QUESTIONS, localQuestions);
   notify(listeners.questions, localQuestions);
-
-  persistToBackend('questions', q.id, cleaned);
 }
 
 export async function deleteQuestionFromFirestore(qId: string): Promise<void> {
+  await ensureAuthToken().catch(() => null);
+  await deleteFromBackend('questions', qId, true);
   localQuestions = localQuestions.filter((q) => q.id !== qId);
   saveStorage(STORAGE_KEYS.QUESTIONS, localQuestions);
   notify(listeners.questions, localQuestions);
+}
 
-  await deleteFromBackend('questions', qId);
+export async function bulkDeleteQuestionsFromFirestore(
+  questionIds: string[]
+): Promise<BulkDeleteQuestionsResult> {
+  if (!Array.isArray(questionIds) || questionIds.length === 0) {
+    throw new Error('Select at least one question to delete.');
+  }
+  await ensureAuthToken().catch(() => null);
+  const result = await bulkDeleteQuestionsApi(questionIds);
+  const removedIds = new Set([...result.deletedIds, ...result.notFoundIds]);
+  if (removedIds.size > 0) {
+    localQuestions = localQuestions.filter((q) => !removedIds.has(String(q.id)));
+    saveStorage(STORAGE_KEYS.QUESTIONS, localQuestions);
+    notify(listeners.questions, localQuestions);
+  }
+  return result;
 }
 
 // SESSIONS & ATTEMPTS SUBSCRIPTION & PERSISTENCE

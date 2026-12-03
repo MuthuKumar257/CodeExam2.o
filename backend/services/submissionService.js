@@ -2,15 +2,22 @@ import { memoryStore, supabase, isSupabaseConfigured } from './supabaseService.j
 import { QuestionService } from './questionService.js';
 import { executeCodeInSandbox } from './codeRunnerService.js';
 import { executeCodeBatchInSandbox, getLanguageConfig } from './codeRunnerService.js';
-import { calculateQuestionScore, calculateTestcaseScore, calculateTestCaseBasedScore, evaluateOutput } from './scoringService.js';
+import {
+  calculateTestCaseBasedScore,
+  resolveHiddenTestCaseWeights,
+  getAuthoritativeQuestionMaxMarks,
+  getAuthoritativeAssessmentMaxMarks,
+  roundMarks,
+  isHiddenTestCase,
+  evaluateOutput,
+} from './scoringService.js';
 import { logger } from '../utils/logger.js';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 
 let supabaseSubmissionsAvailable = Boolean(isSupabaseConfigured && supabase);
 
 export class SubmissionService {
   static inFlight = new Map();
-  static completed = new Map();
 
   static async submitQuestionCode({
     studentId,
@@ -23,21 +30,21 @@ export class SubmissionService {
     submissionId = randomUUID(),
   }) {
     const { language: normalizedLanguage } = getLanguageConfig(language);
-    const existing = this.completed.get(submissionId);
-    if (existing) return existing;
-    const pending = this.inFlight.get(submissionId);
+    const requestFingerprint = createHash('sha256')
+      .update(JSON.stringify([studentId, testId, questionId, sessionId, normalizedLanguage, code]))
+      .digest('hex');
+    const requestKey = `${submissionId}:${requestFingerprint}`;
+    const pending = this.inFlight.get(requestKey);
     if (pending) return pending;
 
     const execution = this.processSubmission({
       studentId, studentName, testId, questionId, sessionId, code, language: normalizedLanguage, submissionId,
     });
-    this.inFlight.set(submissionId, execution);
+    this.inFlight.set(requestKey, execution);
     try {
-      const result = await execution;
-      this.completed.set(submissionId, result);
-      return result;
+      return await execution;
     } finally {
-      this.inFlight.delete(submissionId);
+      this.inFlight.delete(requestKey);
     }
   }
 
@@ -56,20 +63,22 @@ export class SubmissionService {
     if (!question) {
       throw new Error('Question not found.');
     }
+    const { config: languageConfig } = getLanguageConfig(language);
 
     const testcases = await QuestionService.getAllTestcasesForEvaluation(questionId);
-    const totalCount = testcases.length > 0 ? testcases.length : 1;
-
-    let questionMarks = Number(question.marks || question.points || 20);
-    const test = testId ? memoryStore.tests.find((t) => t.id === testId) : null;
-    let isEqualMarks = true;
-    if (test) {
-      isEqualMarks = Boolean(test.is_equal_marks ?? test.isEqualMarks ?? true);
-      const marksPerQ = test.marks_per_question ?? test.marksPerQuestion;
-      if (isEqualMarks && marksPerQ) {
-        questionMarks = Number(marksPerQ);
-      }
+    if (testcases.length === 0) {
+      throw new Error('No test cases are configured for this question.');
     }
+    const totalCount = testcases.length;
+    const comparisonMode = question.comparisonMode || question.comparison_mode || 'TRIM_WHITESPACE';
+
+    const test = testId ? memoryStore.tests.find((t) => t.id === testId) : null;
+    const isEqualMarks = test ? Boolean(test.is_equal_marks ?? test.isEqualMarks ?? false) : false;
+    const questionMarks = getAuthoritativeQuestionMaxMarks(question, testcases, test);
+    const { weights: testcaseWeights, effectiveMaxMarks } = resolveHiddenTestCaseWeights({
+      testcases,
+      totalQuestionMarks: questionMarks,
+    });
 
     const testcaseResults = [];
     let passedCount = 0;
@@ -77,38 +86,42 @@ export class SubmissionService {
     const batch = await executeCodeBatchInSandbox(language, code, testcases);
     const hasCompilationError = batch.results.some((result) => result.status === 'compilation_error');
     const isToolchainUnavailable = batch.results.some((result) => result.status === 'compiler_unavailable');
-
-    const tcMarksConfigured = testcases.some(
-      (tc) => (tc.marks !== undefined && tc.marks !== null) || (tc.points !== undefined && tc.points !== null)
+    const hasTimeLimitExceeded = batch.results.some((result) => result.status === 'time_limit_exceeded');
+    const hasRuntimeError = batch.results.some((result) =>
+      result.status === 'runtime_error' || result.status === 'output_limit_exceeded'
     );
-    const defaultMarkPerTc = totalCount > 0 ? questionMarks / totalCount : 0;
 
     for (let i = 0; i < testcases.length; i++) {
       const tc = testcases[i];
       const runResult = batch.results[i] || {};
-      const isPassed = !hasCompilationError && !isToolchainUnavailable && runResult.success && evaluateOutput(runResult.stdout, tc.expected_output);
+      const isHidden = isHiddenTestCase(tc);
+      const isPassed = !hasCompilationError &&
+        !isToolchainUnavailable &&
+        runResult.success &&
+        evaluateOutput(runResult.stdout, tc.expected_output, comparisonMode);
 
       if (isPassed) {
         passedCount++;
       }
 
-      const tcWeight = (!isEqualMarks && tcMarksConfigured)
-        ? Number(tc.marks ?? tc.points ?? 0)
-        : defaultMarkPerTc;
-      const marksAwarded = isPassed ? tcWeight : 0;
+      const tcWeight = testcaseWeights[i] || 0;
+      const marksAwarded = isPassed && !hasRuntimeError && !hasCompilationError && !isToolchainUnavailable
+        ? tcWeight
+        : 0;
 
       testcaseResults.push({
         testcase_id: tc.id,
         index: i + 1,
-        is_hidden: Boolean(tc.is_hidden),
+        is_hidden: isHidden,
         passed: isPassed,
-        input: tc.is_hidden ? '[Hidden]' : tc.input,
-        expected_output: tc.is_hidden ? '[Hidden]' : tc.expected_output,
-        actual_output: tc.is_hidden ? (isPassed ? '[Matched]' : '[Mismatch]') : runResult.stdout,
+        execution_status: runResult.status || 'runtime_error',
+        input: isHidden ? '[Hidden]' : tc.input,
+        expected_output: isHidden ? '[Hidden]' : tc.expected_output,
+        actual_output: isHidden ? (isPassed ? '[Matched]' : '[Mismatch]') : runResult.stdout,
         error: runResult.stderr || null,
         execution_time: runResult.executionTime || 0,
-        marks_awarded: Math.round((marksAwarded + Number.EPSILON) * 100) / 100,
-        max_marks: Math.round((tcWeight + Number.EPSILON) * 100) / 100,
+        marks_awarded: roundMarks(marksAwarded),
+        max_marks: roundMarks(tcWeight),
       });
     }
 
@@ -117,31 +130,21 @@ export class SubmissionService {
     }
 
     let score = 0;
-    let maxScore = questionMarks;
+    let maxScore = effectiveMaxMarks;
+    let hiddenPassedCount = 0;
+    let hiddenTotalCount = testcases.filter(isHiddenTestCase).length;
 
-    if (!hasCompilationError && !isToolchainUnavailable) {
-      if (isEqualMarks) {
-        // Equal Marks per Question is ON: standard ratio formula
-        score = calculateQuestionScore({
-          passedTestCases: passedCount,
-          totalTestCases: totalCount,
-          maxMarks: questionMarks,
-        });
-        maxScore = questionMarks;
-      } else {
-        // Equal Marks per Question is OFF: Sum of marks for all passed test cases
-        const tcBased = calculateTestCaseBasedScore({
-          testcases,
-          testcaseResults,
-          totalQuestionMarks: questionMarks,
-        });
-        score = tcBased.score;
-        maxScore = tcBased.maxScore;
-      }
+    if (!hasCompilationError && !isToolchainUnavailable && !hasRuntimeError) {
+      const tcBased = calculateTestCaseBasedScore({
+        testcases,
+        testcaseResults,
+        totalQuestionMarks: questionMarks,
+      });
+      score = tcBased.score;
+      maxScore = tcBased.maxScore;
+      hiddenPassedCount = tcBased.hiddenPassedCount;
+      hiddenTotalCount = tcBased.hiddenTotalCount;
     }
-
-    const hasTimeLimitExceeded = batch.results.some((result) => result.status === 'time_limit_exceeded');
-    const hasRuntimeError = batch.results.some((result) => result.status === 'runtime_error');
 
     const calculatedStatus = isToolchainUnavailable
       ? 'COMPILER_UNAVAILABLE'
@@ -149,9 +152,21 @@ export class SubmissionService {
         ? 'COMPILATION_ERROR'
         : hasTimeLimitExceeded
           ? 'TIME_LIMIT_EXCEEDED'
-          : hasRuntimeError && passedCount === 0
+          : hasRuntimeError
             ? 'RUNTIME_ERROR'
             : (passedCount === totalCount && totalCount > 0 ? 'ACCEPTED' : (passedCount > 0 ? 'PARTIAL' : 'WRONG_ANSWER'));
+    const compilationStatus = isToolchainUnavailable
+      ? 'unavailable'
+      : hasCompilationError
+        ? 'failed'
+        : languageConfig.isCompiled
+          ? 'completed'
+          : 'not_required';
+    const executionStatus = hasTimeLimitExceeded
+      ? 'time_limit_exceeded'
+      : hasRuntimeError
+        ? 'runtime_error'
+        : 'completed';
 
     const newSubmission = {
       id: submissionId,
@@ -167,11 +182,19 @@ export class SubmissionService {
       testcase_results: testcaseResults,
       passed_count: passedCount,
       total_testcases: totalCount,
+      hidden_passed_count: hiddenPassedCount,
+      hidden_total_count: hiddenTotalCount,
       score,
+      awarded_marks: score,
       max_score: maxScore,
       is_equal_marks: isEqualMarks,
       status: calculatedStatus,
       resultStatus: calculatedStatus,
+      compilationStatus,
+      compilationError: hasCompilationError
+        ? batch.results.find((result) => result.status === 'compilation_error')?.stderr
+        : undefined,
+      executionStatus,
       submitted_at: new Date().toISOString(),
       execution_metrics: {
         requestTime: executionStarted - requestStarted,
@@ -214,35 +237,14 @@ export class SubmissionService {
         }
 
         // Determine authoritative maximum marks for the assessment
-        let assessmentTotalMarks = Number(test?.total_marks || 100);
-        if (test) {
-          const testQuestionIds = Array.isArray(test.question_ids) ? test.question_ids : [];
-          if (isEqualMarks) {
-            const marksPerQ = Number(test.marks_per_question ?? test.marksPerQuestion ?? questionMarks);
-            if (testQuestionIds.length > 0) {
-              assessmentTotalMarks = testQuestionIds.length * marksPerQ;
-            }
-          } else {
-            // When Equal Marks is OFF, sum configured question test-case marks
-            let calculatedMax = 0;
-            for (const qId of testQuestionIds) {
-              const qObj = memoryStore.questions.find((x) => x.id === qId);
-              const qTcs = memoryStore.testcases.filter((tc) => tc.question_id === qId);
-              const hasCustom = qTcs.some((tc) => tc.marks !== undefined || tc.points !== undefined);
-              if (hasCustom && qTcs.length > 0) {
-                calculatedMax += qTcs.reduce((acc, tc) => acc + Number(tc.marks ?? tc.points ?? 0), 0);
-              } else if (qObj) {
-                calculatedMax += Number(qObj.marks || qObj.points || 20);
-              }
-            }
-            if (calculatedMax > 0) assessmentTotalMarks = calculatedMax;
-          }
-        }
+        const assessmentTotalMarks = test
+          ? getAuthoritativeAssessmentMaxMarks(test, memoryStore.questions, memoryStore.testcases)
+          : roundMarks(session.total_marks || 100);
 
-        session.score = Math.round((totalSessionScore + Number.EPSILON) * 100) / 100;
-        session.total_marks = Math.round((assessmentTotalMarks + Number.EPSILON) * 100) / 100;
+        session.score = Math.min(roundMarks(totalSessionScore), assessmentTotalMarks);
+        session.total_marks = assessmentTotalMarks;
         session.percentage = session.total_marks > 0
-          ? Math.round(((session.score / session.total_marks) * 100) * 100) / 100
+          ? roundMarks((session.score / session.total_marks) * 100)
           : 0;
         session.updated_at = new Date().toISOString();
         logger.info(`Updated session ${sessionId} total score to: ${session.score}/${session.total_marks} (${session.percentage}%)`);
@@ -280,6 +282,8 @@ export class SubmissionService {
           max_score: newSubmission.max_score,
           test_cases_passed: newSubmission.passed_count,
           total_test_cases: newSubmission.total_testcases,
+          hidden_passed_count: newSubmission.hidden_passed_count,
+          hidden_total_count: newSubmission.hidden_total_count,
           execution_time_ms: newSubmission.execution_metrics?.executionTime || 0,
           test_case_results: newSubmission.testcase_results || [],
           data: newSubmission,
@@ -287,6 +291,24 @@ export class SubmissionService {
         };
         const { error } = await supabase.from('submissions').upsert(sbSubmissionRow);
         if (error) throw error;
+        if (newSubmission.session_id) {
+          const { error: qrErr } = await supabase.from('question_results').upsert({
+            id: `qr-${newSubmission.session_id}-${newSubmission.question_id}`,
+            attempt_id: newSubmission.session_id,
+            session_id: newSubmission.session_id,
+            question_id: newSubmission.question_id,
+            latest_submission_id: newSubmission.id,
+            passed_testcases: newSubmission.passed_count,
+            total_testcases: newSubmission.total_testcases,
+            score: newSubmission.score,
+            max_score: newSubmission.max_score,
+            status: newSubmission.status,
+            updated_at: newSubmission.submitted_at,
+          });
+          if (qrErr && qrErr.code !== 'PGRST205') {
+            logger.warn(`[Submission ${submissionId}] question_results upsert warning:`, qrErr.message);
+          }
+        }
         newSubmission.execution_metrics.databaseTime = Date.now() - databaseStarted;
       } catch (err) {
         logger.error(`[Submission ${submissionId}] Supabase persistence failed:`, err.message);

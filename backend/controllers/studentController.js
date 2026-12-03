@@ -129,14 +129,16 @@ export class StudentController {
         updated_at: new Date().toISOString(),
       };
 
-      memoryStore.users[index] = updated;
-
       if (isSupabaseConfigured && supabase) {
-        try {
-          await supabase.from('users').update(updated).eq('id', req.params.id);
-        } catch {}
+        let { error: dbError } = await supabase.from('users').update(updated).eq('id', req.params.id);
+        if (dbError && ['PGRST205', 'PGRST204', '42703'].includes(dbError.code)) {
+          const profileResult = await supabase.from('profiles').update(updated).eq('id', req.params.id);
+          dbError = profileResult.error;
+        }
+        if (dbError) throw dbError;
       }
 
+      memoryStore.users[index] = updated;
       savePersistentStore();
 
       const { password: _, ...safeStudent } = updated;
@@ -168,18 +170,23 @@ export class StudentController {
         return sendError(res, 'Student not found.', 404, 'NOT_FOUND', requestId);
       }
 
-      memoryStore.users.splice(index, 1);
-      memoryStore.deletedUserIds.add(studentId);
-
       if (isSupabaseConfigured && supabase) {
-        try {
-          await supabase.from('users').delete().eq('id', studentId);
-          await supabase.from('profiles').delete().eq('id', studentId);
-        } catch {}
+        const usersDelete = await supabase.from('users').delete().eq('id', studentId);
+        if (usersDelete.error && usersDelete.error.code !== 'PGRST205') throw usersDelete.error;
+        if (usersDelete.error?.code === 'PGRST205') {
+          const profilesDelete = await supabase.from('profiles').delete().eq('id', studentId);
+          if (profilesDelete.error) throw profilesDelete.error;
+        } else {
+          const profilesDelete = await supabase.from('profiles').delete().eq('id', studentId);
+          if (profilesDelete.error && profilesDelete.error.code !== 'PGRST205') throw profilesDelete.error;
+        }
         if (supabase.auth?.admin?.deleteUser) {
           try { await supabase.auth.admin.deleteUser(studentId); } catch {}
         }
       }
+
+      memoryStore.users.splice(index, 1);
+      memoryStore.deletedUserIds.add(studentId);
 
       // Cascade remove student from classes
       if (Array.isArray(memoryStore.classes)) {

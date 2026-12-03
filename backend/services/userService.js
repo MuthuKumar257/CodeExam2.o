@@ -16,6 +16,35 @@ export class UserService {
     return String(val).trim();
   }
 
+  static isStudentRecord(user) {
+    return ['STUDENT', 'CANDIDATE'].includes(String(user?.role || '').trim().toUpperCase());
+  }
+
+  static isDeletedStudent(user) {
+    return Boolean(
+      memoryStore.deletedUserIds?.has(user?.id) ||
+      user?.isDeleted === true ||
+      user?.is_deleted === true ||
+      user?.deletedAt ||
+      user?.deleted_at ||
+      String(user?.status || '').toUpperCase() === 'DELETED' ||
+      String(user?.accountStatus || user?.account_status || '').toUpperCase() === 'DELETED' ||
+      String(user?.provisioningState || user?.provisioning_state || '').toUpperCase() === 'DELETED'
+    );
+  }
+
+  static isActiveStudent(user) {
+    const status = String(user?.status || '').trim().toUpperCase();
+    const accountStatus = String(user?.accountStatus || user?.account_status || '').trim().toUpperCase();
+    const provisioningState = String(user?.provisioningState || user?.provisioning_state || '').trim().toUpperCase();
+    const inactiveStatuses = new Set(['INACTIVE', 'DISABLED', 'DELETED', 'SUSPENDED', 'ARCHIVED', 'FAILED']);
+    return user?.isActive !== false &&
+      user?.is_active !== false &&
+      !inactiveStatuses.has(status) &&
+      !inactiveStatuses.has(accountStatus) &&
+      !inactiveStatuses.has(provisioningState);
+  }
+
   /**
    * Find user by registration number.
    */
@@ -281,32 +310,25 @@ export class UserService {
         updated_at: new Date().toISOString(),
       };
 
-      memoryStore.users.push(newUser);
-
       if (isSupabaseConfigured && supabase) {
-        try {
-          const { error: sbError } = await supabase.from('users').upsert(newUser, { onConflict: 'email' });
-          if (sbError) {
-            if (sbError.code === 'PGRST205') {
-              try {
-                await supabase.from('profiles').upsert(newUser, { onConflict: 'email' });
-              } catch {}
-            } else if (sbError.code === '23505' || sbError.message?.includes('duplicate key') || sbError.message?.includes('unique constraint')) {
-              const idx = memoryStore.users.findIndex((u) => u.id === userId);
-              if (idx !== -1) memoryStore.users.splice(idx, 1);
-
-              const error = new Error('This email is already registered to another person.');
-              error.statusCode = 409;
-              error.errorCode = 'EMAIL_ALREADY_EXISTS';
-              throw error;
-            }
+        let { error: dbError } = await supabase.from('users').upsert(newUser, { onConflict: 'email' });
+        if (dbError && ['PGRST205', 'PGRST204', '42703'].includes(dbError.code)) {
+          const profileResult = await supabase.from('profiles').upsert(newUser, { onConflict: 'email' });
+          dbError = profileResult.error;
+        }
+        if (dbError) {
+          if (dbError.code === '23505' || dbError.message?.includes('duplicate key') || dbError.message?.includes('unique constraint')) {
+            const error = new Error('This email is already registered to another person.');
+            error.statusCode = 409;
+            error.errorCode = 'EMAIL_ALREADY_EXISTS';
+            throw error;
           }
-        } catch (err) {
-          if (err.errorCode === 'EMAIL_ALREADY_EXISTS') throw err;
-          logger.warn('[UserService] Supabase user insert fallback:', err.message);
+          logger.error('[UserService] Supabase user insert failed:', dbError.message);
+          throw dbError;
         }
       }
 
+      memoryStore.users.push(newUser);
       savePersistentStore();
 
       const { password: _, ...safeUser } = newUser;
@@ -525,33 +547,29 @@ export class UserService {
         };
 
         preparedBatch.push(studentRecord);
-        memoryStore.users.push(studentRecord);
-
-        const { password: _, ...safeStudent } = studentRecord;
-        imported.push(safeStudent);
       }
 
       // Persist batch to Supabase PostgreSQL safely
       if (isSupabaseConfigured && supabase && preparedBatch.length > 0) {
-        try {
-          const { error: upsertErr } = await supabase
-            .from('users')
+        let { error: upsertErr } = await supabase
+          .from('users')
+          .upsert(preparedBatch, { onConflict: 'email' });
+        if (upsertErr && ['PGRST205', 'PGRST204', '42703'].includes(upsertErr.code)) {
+          const profileResult = await supabase
+            .from('profiles')
             .upsert(preparedBatch, { onConflict: 'email' });
-
-          if (upsertErr) {
-            if (upsertErr.code === 'PGRST205') {
-              try {
-                await supabase
-                  .from('profiles')
-                  .upsert(preparedBatch, { onConflict: 'email' });
-              } catch {}
-            } else {
-              logger.warn('[UserService] Supabase bulk upsert warning:', upsertErr.message);
-            }
-          }
-        } catch (sbErr) {
-          logger.warn('[UserService] Supabase bulk upsert error:', sbErr.message);
+          upsertErr = profileResult.error;
         }
+        if (upsertErr) {
+          logger.error('[UserService] Supabase bulk upsert failed:', upsertErr.message);
+          throw upsertErr;
+        }
+      }
+
+      for (const studentRecord of preparedBatch) {
+        memoryStore.users.push(studentRecord);
+        const { password: _, ...safeStudent } = studentRecord;
+        imported.push(safeStudent);
       }
     }
 
@@ -601,24 +619,37 @@ export class UserService {
       const { password: _, ...safe } = unpacked;
       const rawReg = safe.register_number ?? safe.registerNumber ?? safe.registerNo ?? safe.rollNumber;
       const reg = rawReg !== undefined && rawReg !== null ? String(rawReg).trim() : '';
-      const cIds = Array.isArray(safe.classIds)
-        ? safe.classIds
-        : Array.isArray(safe.class_ids)
-        ? safe.class_ids
-        : [];
+      const canonicalClassIds = Array.isArray(u.class_ids)
+        ? u.class_ids
+        : Array.isArray(u.classIds)
+        ? u.classIds
+        : null;
+      const legacyClassIds = [
+        safe.data?.classIds,
+        safe.data?.class_ids,
+      ].filter(Array.isArray).flat();
+      const hasClassAssignments = canonicalClassIds !== null ||
+        Array.isArray(safe.data?.classIds) ||
+        Array.isArray(safe.data?.class_ids);
+      const classIds = canonicalClassIds ?? legacyClassIds;
       return {
         ...safe,
         register_number: reg,
         registerNumber: reg,
         registerNo: reg,
-        class_ids: cIds,
-        classIds: cIds,
+        ...(hasClassAssignments
+          ? {
+              class_ids: Array.from(new Set(classIds.map(String))),
+              classIds: Array.from(new Set(classIds.map(String))),
+            }
+          : {}),
       };
     };
 
     // If Supabase is available and has users table, query it with pagination
     if (isSupabaseConfigured && supabase) {
       try {
+        let sourceTable = 'users';
         let query = supabase.from('users').select('*', { count: 'exact' });
         if (role) {
           const rUpper = String(role).toUpperCase();
@@ -635,26 +666,50 @@ export class UserService {
         let { data, count, error } = await query.range(from, to);
 
         if (error && error.code === 'PGRST205') {
-          let profQuery = supabase.from('profiles').select('*', { count: 'exact' });
+          sourceTable = 'profiles';
+          let profileQuery = supabase.from('profiles').select('*', { count: 'exact' });
           if (role) {
             const rUpper = String(role).toUpperCase();
-            if (rUpper === 'STUDENT' || rUpper === 'CANDIDATE') {
-              profQuery = profQuery.in('role', ['STUDENT', 'CANDIDATE', 'student', 'candidate']);
-            } else {
-              profQuery = profQuery.eq('role', rUpper);
-            }
+            profileQuery = rUpper === 'STUDENT' || rUpper === 'CANDIDATE'
+              ? profileQuery.in('role', ['STUDENT', 'CANDIDATE', 'student', 'candidate'])
+              : profileQuery.eq('role', rUpper);
           }
-          if (department) profQuery = profQuery.eq('department', department);
-          const profRes = await profQuery.range(from, to);
-          if (!profRes.error && Array.isArray(profRes.data)) {
-            data = profRes.data;
-            count = profRes.count;
-            error = null;
-          }
+          if (department) profileQuery = profileQuery.eq('department', department);
+          const profRes = await profileQuery.range(from, to);
+          data = profRes.data;
+          count = profRes.count;
+          error = profRes.error;
         }
 
+        if (error && ['PGRST204', '42703'].includes(error.code)) {
+          const rows = [];
+          const pageSize = 1000;
+          for (let offset = 0; ; offset += pageSize) {
+            const pageResult = await supabase.from(sourceTable).select('*', { count: 'exact' }).range(offset, offset + pageSize - 1);
+            if (pageResult.error) throw pageResult.error;
+            if (!Array.isArray(pageResult.data) || pageResult.data.length === 0) break;
+            rows.push(...pageResult.data.map(normalizeUser));
+            if (rows.length >= (pageResult.count ?? 0) || pageResult.data.length < pageSize) break;
+          }
+          const filtered = rows.filter((u) =>
+            (!role || (String(role).toUpperCase() === 'STUDENT' || String(role).toUpperCase() === 'CANDIDATE'
+              ? this.isStudentRecord(u)
+              : String(u.role || '').toUpperCase() === String(role).toUpperCase())) &&
+            (!department || u.department === department) &&
+            !this.isDeletedStudent(u)
+          );
+          const total = filtered.length;
+          const dataPage = filtered.slice(from, to + 1);
+          return {
+            data: dataPage,
+            pagination: { page: p, limit: l, total, hasMore: p * l < total },
+          };
+        }
+
+        if (error) throw error;
+
         if (!error && Array.isArray(data)) {
-          const safeData = data.map(normalizeUser);
+          const safeData = data.map(normalizeUser).filter((u) => !this.isDeletedStudent(u));
           const total = count ?? safeData.length;
           return {
             data: safeData,
@@ -667,10 +722,12 @@ export class UserService {
           };
         }
       } catch (err) {
-        logger.warn('[UserService] Supabase listUsers error, falling back to memoryStore:', err.message);
+        logger.error('[UserService] Supabase listUsers failed:', err.message);
+        throw err;
       }
     }
 
+    users = users.filter((u) => !this.isDeletedStudent(u));
     const total = users.length;
     const startIndex = (p - 1) * l;
     const paginated = users.slice(startIndex, startIndex + l).map(normalizeUser);
@@ -686,123 +743,93 @@ export class UserService {
     };
   }
 
+  static async getStudentRecords() {
+    const recordsById = new Map();
+    let page = 1;
+    let hasMore = true;
+    const limit = 1000;
+
+    while (hasMore) {
+      const result = await this.listUsers({ role: 'STUDENT', page, limit });
+      for (const student of result.data) {
+        const id = String(student.id || '').trim();
+        if (id && this.isStudentRecord(student) && !this.isDeletedStudent(student) && !recordsById.has(id)) {
+          recordsById.set(id, student);
+        }
+      }
+      hasMore = result.pagination.hasMore;
+      page += 1;
+    }
+
+    return Array.from(recordsById.values());
+  }
+
   /**
-   * Authoritative student statistics across the institution, departments, and classes.
-   * Leverages Supabase exact COUNT queries with memoryStore aggregation.
+   * Student counts are derived from complete, uniquely identified student records.
    */
   static async getStudentStats() {
-    let totalCount = 0;
-    let activeCount = 0;
-    let inactiveCount = 0;
+    const students = await this.getStudentRecords();
     const departmentCounts = {};
-    const classCounts = {};
+    const classMembers = new Map();
+    const classAliases = new Map();
 
-    // 1. If Supabase is configured, use exact COUNT queries
-    if (isSupabaseConfigured && supabase) {
-      try {
-        const studentRoles = ['STUDENT', 'CANDIDATE', 'student', 'candidate'];
-
-        let { count: sbTotal, error: tErr } = await supabase
-          .from('users')
-          .select('*', { count: 'exact', head: true })
-          .in('role', studentRoles);
-
-        if (tErr && tErr.code === 'PGRST205') {
-          const pRes = await supabase.from('profiles').select('*', { count: 'exact', head: true }).in('role', studentRoles);
-          if (!pRes.error && typeof pRes.count === 'number') {
-            sbTotal = pRes.count;
-            tErr = null;
-          }
-        }
-
-        if (!tErr && typeof sbTotal === 'number') {
-          totalCount = sbTotal;
-        }
-
-        let { count: sbActive, error: aErr } = await supabase
-          .from('users')
-          .select('*', { count: 'exact', head: true })
-          .in('role', studentRoles)
-          .neq('status', 'INACTIVE');
-
-        if (aErr && aErr.code === 'PGRST205') {
-          const pActiveRes = await supabase.from('profiles').select('*', { count: 'exact', head: true }).in('role', studentRoles).neq('status', 'INACTIVE');
-          if (!pActiveRes.error && typeof pActiveRes.count === 'number') {
-            sbActive = pActiveRes.count;
-            aErr = null;
-          }
-        }
-
-        if (!aErr && typeof sbActive === 'number') {
-          activeCount = sbActive;
-          inactiveCount = Math.max(0, totalCount - activeCount);
-        }
-      } catch (err) {
-        logger.warn('[UserService] Supabase getStudentStats head count error:', err.message);
-      }
-    }
-
-    // 2. Aggregate department and class breakdowns from authoritative student records
-    const studentMap = new Map();
-    for (const u of memoryStore.users || []) {
-      if (memoryStore.deletedUserIds?.has(u.id)) continue;
-      const r = String(u.role || '').toUpperCase();
-      if (r !== 'STUDENT' && r !== 'CANDIDATE') continue;
-
-      const normEmail = this.normalizeEmail(u.email);
-      const key = u.id || normEmail;
-      if (!key) continue;
-      if (!studentMap.has(key)) {
-        studentMap.set(key, u);
-      }
-    }
-
-    const uniqueStudents = Array.from(studentMap.values());
-
-    if (totalCount === 0 && uniqueStudents.length > 0) {
-      totalCount = uniqueStudents.length;
-      activeCount = uniqueStudents.filter((s) => s.isActive !== false && s.status !== 'INACTIVE').length;
-      inactiveCount = totalCount - activeCount;
-    }
-
-    for (const s of uniqueStudents) {
-      const dept = (s.department || 'General').trim();
-      departmentCounts[dept] = (departmentCounts[dept] || 0) + 1;
-
-      const cIds = [
-        ...(Array.isArray(s.classIds) ? s.classIds : []),
-        ...(Array.isArray(s.class_ids) ? s.class_ids : []),
-      ].filter(Boolean);
-
-      for (const cid of cIds) {
-        const cKey = String(cid).trim();
-        classCounts[cKey] = (classCounts[cKey] || 0) + 1;
-      }
-    }
-
-    // Also include classes where class.studentIds contains students
     for (const cls of memoryStore.classes || []) {
       if (memoryStore.deletedClassIds?.has(cls.id)) continue;
-      const sIds = [
-        ...(Array.isArray(cls.studentIds) ? cls.studentIds : []),
-        ...(Array.isArray(cls.student_ids) ? cls.student_ids : []),
-      ];
-      const assignedCount = uniqueStudents.filter((stu) => {
-        const stuClassIds = [
-          ...(Array.isArray(stu.classIds) ? stu.classIds : []),
-          ...(Array.isArray(stu.class_ids) ? stu.class_ids : []),
-        ].map(String);
-        return stuClassIds.includes(cls.id) || sIds.map(String).includes(String(stu.id));
-      }).length;
-      classCounts[cls.id] = Math.max(classCounts[cls.id] || 0, assignedCount);
+      const id = String(cls.id || '').trim();
+      const name = String(cls.name || cls.className || '').trim().toLowerCase();
+      if (id) {
+        classMembers.set(id, new Set());
+        classAliases.set(id.toLowerCase(), id);
+      }
+      if (id && name) classAliases.set(name, id);
     }
 
+    const byId = new Map(students.map((student) => [String(student.id), student]));
+    for (const student of students) {
+      const department = String(student.department || 'General').trim() || 'General';
+      departmentCounts[department] = (departmentCounts[department] || 0) + 1;
+
+      const classAssignmentIds = [
+        ...(Array.isArray(student.classIds) ? student.classIds : []),
+        ...(Array.isArray(student.class_ids) ? student.class_ids : []),
+      ];
+      for (const rawClassId of new Set(classAssignmentIds.map((id) => String(id).trim()).filter(Boolean))) {
+        const classId = classAliases.get(rawClassId.toLowerCase());
+        if (!classId || memoryStore.deletedClassIds?.has(classId)) continue;
+        classMembers.get(classId).add(String(student.id));
+      }
+    }
+
+    for (const cls of memoryStore.classes || []) {
+      if (memoryStore.deletedClassIds?.has(cls.id)) continue;
+      const classId = String(cls.id || '').trim();
+      if (!classId) continue;
+      const memberIds = [
+        ...(Array.isArray(cls.studentIds) ? cls.studentIds : []),
+        ...(Array.isArray(cls.student_ids) ? cls.student_ids : []),
+        ...(Array.isArray(cls.data?.studentIds) ? cls.data.studentIds : []),
+        ...(Array.isArray(cls.data?.student_ids) ? cls.data.student_ids : []),
+      ];
+      for (const rawStudentId of memberIds) {
+        const studentId = String(rawStudentId).trim();
+        const student = byId.get(studentId);
+        const hasStudentClassAssignments = Array.isArray(student?.classIds) || Array.isArray(student?.class_ids);
+        if (student && !hasStudentClassAssignments) classMembers.get(classId).add(studentId);
+      }
+    }
+
+    const byClass = Object.fromEntries(
+      Array.from(classMembers, ([classId, members]) => [classId, members.size])
+    );
+    const total = students.length;
+    const active = students.filter((student) => this.isActiveStudent(student)).length;
+
     return {
-      total: totalCount,
-      active: activeCount,
-      inactive: inactiveCount,
+      total,
+      active,
+      inactive: total - active,
       byDepartment: departmentCounts,
-      byClass: classCounts,
+      byClass,
     };
   }
 }

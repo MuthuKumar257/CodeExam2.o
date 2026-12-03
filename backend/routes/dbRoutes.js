@@ -2,9 +2,12 @@ import { Router } from 'express';
 import { memoryStore, supabase, isSupabaseConfigured } from '../services/supabaseService.js';
 import { sendError, sendSuccess } from '../utils/response.js';
 import { broadcastDatabaseUpdate } from '../websocket/testSocket.js';
-import { authenticate } from '../middleware/authMiddleware.js';
+import { authenticate, optionalAuthenticate } from '../middleware/authMiddleware.js';
 import { requireRole } from '../middleware/roleMiddleware.js';
 import { logger } from '../utils/logger.js';
+import { validateQuestionTestCaseMarks } from '../services/scoringService.js';
+import { sanitizeQuestionForRole } from '../services/questionService.js';
+import { TestService } from '../services/testService.js';
 
 const router = Router();
 
@@ -107,7 +110,6 @@ function buildSupabaseRow(table, id, data) {
       department: data.department || data.department_id || data.departmentId || '',
       semester: Number(data.semester || 1),
       academic_year: data.academic_year || data.academicYear || '2025-2026',
-      student_count: Number(data.student_count || data.studentCount || (data.student_ids || data.studentIds || []).length || 0),
       staff_ids: Array.isArray(data.staff_ids || data.staffIds) ? (data.staff_ids || data.staffIds) : [],
       faculty_ids: Array.isArray(data.faculty_ids || data.facultyIds) ? (data.faculty_ids || data.facultyIds) : [],
       student_ids: Array.isArray(data.student_ids || data.studentIds) ? (data.student_ids || data.studentIds) : [],
@@ -137,7 +139,6 @@ function buildSupabaseRow(table, id, data) {
       code: data.code || '',
       head_of_department: data.head_of_department || data.headOfDepartment || '',
       faculty_count: Number(data.faculty_count || data.facultyCount || 0),
-      student_count: Number(data.student_count || data.studentCount || 0),
       data,
       updated_at: new Date().toISOString(),
     };
@@ -222,40 +223,47 @@ function saveInMemory(table, id, data, config) {
     const hiddenCases = data.hiddenTestCases || [];
     const allExtracted = [];
 
-    if (Array.isArray(rawCases)) {
+    if (Array.isArray(rawCases) && rawCases.length > 0) {
       rawCases.forEach((tc, idx) => {
+        const markVal = tc.marks ?? tc.points;
         allExtracted.push({
           id: tc.id || `tc-${id}-${idx}`,
           question_id: id,
           input: String(tc.input ?? ''),
           expected_output: String(tc.expectedOutput ?? tc.expected_output ?? tc.output ?? ''),
           is_hidden: Boolean(tc.isPublic === false || tc.is_hidden),
-          marks: tc.points ?? tc.marks,
-          points: tc.points ?? tc.marks,
+          ...(markVal !== undefined && markVal !== null && markVal !== ''
+            ? { marks: Number(markVal), points: Number(markVal) }
+            : {}),
         });
       });
-    }
-    if (Array.isArray(sampleCases)) {
-      sampleCases.forEach((tc, idx) => {
-        allExtracted.push({
-          id: `tc-sample-${id}-${idx}`,
-          question_id: id,
-          input: String(tc.input ?? ''),
-          expected_output: String(tc.output ?? tc.expectedOutput ?? ''),
-          is_hidden: false,
+    } else {
+      if (Array.isArray(sampleCases)) {
+        sampleCases.forEach((tc, idx) => {
+          allExtracted.push({
+            id: `tc-sample-${id}-${idx}`,
+            question_id: id,
+            input: String(tc.input ?? ''),
+            expected_output: String(tc.output ?? tc.expectedOutput ?? ''),
+            is_hidden: false,
+          });
         });
-      });
-    }
-    if (Array.isArray(hiddenCases)) {
-      hiddenCases.forEach((tc, idx) => {
-        allExtracted.push({
-          id: `tc-hidden-${id}-${idx}`,
-          question_id: id,
-          input: String(tc.input ?? ''),
-          expected_output: String(tc.output ?? tc.expectedOutput ?? ''),
-          is_hidden: true,
+      }
+      if (Array.isArray(hiddenCases)) {
+        hiddenCases.forEach((tc, idx) => {
+          const markVal = tc.marks ?? tc.points;
+          allExtracted.push({
+            id: `tc-hidden-${id}-${idx}`,
+            question_id: id,
+            input: String(tc.input ?? ''),
+            expected_output: String(tc.output ?? tc.expectedOutput ?? ''),
+            is_hidden: true,
+            ...(markVal !== undefined && markVal !== null && markVal !== ''
+              ? { marks: Number(markVal), points: Number(markVal) }
+              : {}),
+          });
         });
-      });
+      }
     }
 
     if (allExtracted.length > 0) {
@@ -313,8 +321,9 @@ function unpackRow(row) {
   return unpacked;
 }
 
-router.get('/all', async (_req, res, next) => {
+router.get('/all', optionalAuthenticate, async (req, res, next) => {
   try {
+    const role = req.user?.role || 'STUDENT';
     const [
       usersRows,
       assessments,
@@ -346,8 +355,8 @@ router.get('/all', async (_req, res, next) => {
 
     return sendSuccess(res, {
       users,
-      assessments: assessments.map(unpackRow),
-      questions: questions.map(unpackRow),
+      assessments: assessments.map(unpackRow).map((asm) => TestService.sanitizeTestForRole(asm, role)),
+      questions: questions.map(unpackRow).map((q) => sanitizeQuestionForRole(q, role)),
       attempts: attempts.map(unpackRow),
       sessions: attempts.map(unpackRow),
       submissions: submissions.map(unpackRow),
@@ -379,9 +388,13 @@ router.post('/save', authenticate, async (req, res, next) => {
       return sendError(res, 'Persistent database is unavailable.', 503, 'DATABASE_UNAVAILABLE');
     }
 
+    const role = String(req.user?.role || '').toUpperCase();
+    const isPrivileged = role === 'ADMIN' || role === 'FACULTY';
+    if (!isPrivileged && (table === 'questions' || table === 'testcases' || data.deleted === true)) {
+      return sendError(res, 'This account cannot modify or delete the requested record.', 403, 'FORBIDDEN');
+    }
+
     if (production) {
-      const role = String(req.user?.role || '').toUpperCase();
-      const isPrivileged = role === 'ADMIN' || role === 'FACULTY';
       if (!isPrivileged) {
         const studentTables = ['attempts', 'sessions', 'submissions', 'proctoring_events', 'proctoringEvents', 'results', 'recordings'];
         const ownerIdentifiers = [
@@ -418,17 +431,57 @@ router.post('/save', authenticate, async (req, res, next) => {
       return sendSuccess(res, { id, deleted: true, resolvedTable: config.supabaseTable });
     }
 
+    // Validate question test case mark sums before saving
+    if (table === 'questions' && data.deleted !== true) {
+      const qMaxMarks = Number(data.points ?? data.marks ?? 20);
+      const rawCases = Array.isArray(data.testcases)
+        ? data.testcases
+        : Array.isArray(data.testCases)
+        ? data.testCases
+        : [
+            ...(Array.isArray(data.sampleTestCases) ? data.sampleTestCases.map((tc) => ({ ...tc, is_hidden: false })) : []),
+            ...(Array.isArray(data.hiddenTestCases) ? data.hiddenTestCases.map((tc) => ({ ...tc, is_hidden: true })) : []),
+          ];
+      if (rawCases.length > 0) {
+        try {
+          validateQuestionTestCaseMarks({ questionMaxMarks: qMaxMarks, testcases: rawCases });
+        } catch (valErr) {
+          return sendError(res, valErr.message, valErr.statusCode || 400, valErr.errorCode || 'INVALID_TESTCASE_MARKS');
+        }
+      }
+    }
+
+    // Never trust student-submitted scores via /api/db/save on attempts/sessions
+    const isNonPrivileged = String(req.user?.role || '').toUpperCase() !== 'ADMIN' && String(req.user?.role || '').toUpperCase() !== 'FACULTY';
+    let payloadToSave = data;
+    if (isNonPrivileged && (table === 'attempts' || table === 'sessions')) {
+      const existingSession = memoryStore.sessions.find((s) => String(s.id) === String(id));
+      const { score: _s, final_score: _fs, total_points: _tp, total_marks: _tm, totalPoints: _tP, percentage: _pct, ...safeRest } = data;
+      payloadToSave = {
+        ...safeRest,
+        ...(existingSession ? {
+          score: existingSession.score ?? 0,
+          total_marks: existingSession.total_marks,
+          totalPoints: existingSession.total_marks ?? existingSession.totalPoints,
+          percentage: existingSession.percentage ?? 0,
+        } : { score: 0 }),
+      };
+    }
+
     let supabaseStatus = null;
     let supabaseError = null;
     let supabaseWarning = null;
 
     if (isSupabaseConfigured && supabase) {
-      const rowToUpsert = buildSupabaseRow(table, id, data);
+      const rowToUpsert = buildSupabaseRow(table, id, payloadToSave);
       const { error } = await supabase
         .from(config.supabaseTable)
         .upsert(rowToUpsert, { onConflict: 'id' });
       if (error) {
         logger.warn(`Supabase upsert warning on table "${config.supabaseTable}": ${error.message}`);
+        if (['users', 'students', 'classes', 'departments'].includes(table)) {
+          throw error;
+        }
         supabaseStatus = 500;
         supabaseError = { code: error.code, message: error.message };
         supabaseWarning = `Supabase write failed: ${error.message}`;
@@ -437,7 +490,7 @@ router.post('/save', authenticate, async (req, res, next) => {
       }
     }
 
-    const saved = saveInMemory(table, id, data, config);
+    const saved = saveInMemory(table, id, payloadToSave, config);
 
     broadcastDatabaseUpdate({ table, id: String(id), data: saved, action: 'save' });
     return sendSuccess(res, {

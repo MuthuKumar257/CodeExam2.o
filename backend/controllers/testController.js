@@ -6,8 +6,10 @@ export class TestController {
   static async getTests(req, res, next) {
     try {
       const { facultyId, status, page = 1, limit = 50 } = req.query;
+      const role = req.user?.role || 'STUDENT';
       const result = await TestService.listTests({ facultyId, status, page, limit });
-      return sendPaginated(res, result.data, result.pagination, 'Tests retrieved successfully.');
+      const sanitized = (result.data || []).map((t) => TestService.sanitizeTestForRole(t, role));
+      return sendPaginated(res, sanitized, result.pagination, 'Tests retrieved successfully.');
     } catch (err) {
       return sendError(res, 'Unable to fetch data from the database.', 500, 'DATABASE_FETCH_FAILED', req.requestId);
     }
@@ -15,11 +17,12 @@ export class TestController {
 
   static async getTestById(req, res, next) {
     try {
-      const test = await TestService.getTestById(req.params.id);
+      const role = req.user?.role || 'STUDENT';
+      const test = await TestService.getTestById(req.params.id, role);
       if (!test) {
         return sendError(res, 'Test not found.', 404, 'TEST_NOT_FOUND');
       }
-      return sendSuccess(res, test);
+      return sendSuccess(res, TestService.sanitizeTestForRole(test, role));
     } catch (err) {
       next(err);
     }
