@@ -37,7 +37,8 @@ import {
   Trophy,
   Edit3,
 } from 'lucide-react';
-import { saveUserToFirestore, saveClassToFirestore, logAuditEntry } from '../../services/firebase';
+import { saveUserToFirestore, saveClassToFirestore, saveAssessmentToFirestore, logAuditEntry } from '../../services/firebase';
+import { publishAssessmentResultsApi, resetUserPasswordApi } from '../../services/api';
 import { AdminRecordingsPanel } from './AdminRecordingsPanel';
 import {
   AnalyticsSummary,
@@ -583,13 +584,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [sessions, assessments]);
 
   const handleResetPasswordClick = async (u: User) => {
-    const defaultPass = u.role === 'FACULTY' ? 'Faculty@123' : u.role === 'CANDIDATE' ? 'Student@123' : 'admin@123';
+    const upperRole = String(u.role || '').toUpperCase();
+    const defaultPass =
+      upperRole === 'FACULTY'
+        ? 'Faculty@123'
+        : upperRole === 'CANDIDATE' || upperRole === 'STUDENT'
+        ? 'Student@123'
+        : 'Admin@123';
     if (window.confirm(`Reset password for ${u.name} (${u.email}) to default "${defaultPass}"?`)) {
       try {
         if (onResetUserPassword) {
           await onResetUserPassword(u.id, u.role);
         } else {
-          await saveUserToFirestore({ ...u, password: defaultPass });
+          await resetUserPasswordApi(u.id, defaultPass);
         }
         setUserSuccessMsg(`Password for "${u.name}" reset to default "${defaultPass}".`);
         setTimeout(() => setUserSuccessMsg(null), 4000);
@@ -2583,7 +2590,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       </div>
 
-      {/* STUDENT RANKING LEADERBOARD SECTION (Class-wise & Overall) */}
+      {/* STUDENT RANKING LEADERBOARD SECTION (Class-wise & Overall - Admin Only) */}
       <StudentRankingView
         users={users}
         classes={classes}
@@ -2594,6 +2601,97 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         results={results}
         onInspectCandidate={onInspectCandidate}
       />
+
+      {/* ASSESSMENT RESULT VISIBILITY & PUBLICATION CONTROLS */}
+      <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-4">
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <div>
+            <h3 className="text-sm font-bold text-white flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-emerald-400" />
+              <span>Assessment Result Publication Controls</span>
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              Publish or unpublish individual assessment results and anonymous aggregate statistics for students.
+            </p>
+          </div>
+          <span className="text-[11px] font-mono text-slate-400">
+            {assessments.filter((a) => Boolean(a.resultsPublished ?? a.results_published ?? a.showResultsToStudents ?? a.securitySettings?.showResultsToStudents ?? false)).length} / {assessments.length} Published
+          </span>
+        </div>
+
+        {assessments.length === 0 ? (
+          <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 text-xs text-slate-400">
+            No assessments found.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            {assessments.map((asm) => {
+              const isPublished = Boolean(
+                asm.resultsPublished ??
+                asm.results_published ??
+                asm.showResultsToStudents ??
+                asm.securitySettings?.showResultsToStudents ??
+                false
+              );
+              const completedForAsm = sessions.filter(
+                (s) => s.assessmentId === asm.id && isCandidateSessionCompleted(s)
+              ).length;
+
+              return (
+                <div
+                  key={asm.id}
+                  className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-3"
+                >
+                  <div className="min-w-0">
+                    <div className="font-bold text-white truncate">{asm.title}</div>
+                    <div className="text-[11px] text-slate-400 mt-0.5 flex items-center gap-2">
+                      <span>{completedForAsm} completed</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                          isPublished
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                            : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                        }`}
+                      >
+                        {isPublished ? 'RESULTS PUBLISHED' : 'RESULTS HIDDEN'}
+                      </span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const nextVal = !isPublished;
+                      try {
+                        await publishAssessmentResultsApi(asm.id, nextVal).catch(() => null);
+                        await saveAssessmentToFirestore({
+                          ...asm,
+                          resultsPublished: nextVal,
+                          results_published: nextVal,
+                          showResultsToStudents: nextVal,
+                          securitySettings: {
+                            ...(asm.securitySettings || {}),
+                            showResultsToStudents: nextVal,
+                          } as any,
+                          updatedAt: new Date().toISOString(),
+                        });
+                      } catch (pubErr) {
+                        console.error('Failed to update assessment result publication:', pubErr);
+                      }
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer shrink-0 ${
+                      isPublished
+                        ? 'bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border-rose-500/30'
+                        : 'bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border-emerald-500/30'
+                    }`}
+                  >
+                    {isPublished ? 'Unpublish Results' : 'Publish Results'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
 
       {/* Classroom Status Overview */}
       <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800 space-y-4">

@@ -138,9 +138,10 @@ function buildSupabaseRow(table, id, data) {
   }
   if (table === 'users' || table === 'students' || table === 'faculty') {
     const { password: rawPass, rawPassword: _rp, tempPassword: _tp, ...sanitizedData } = data || {};
+    const authUid = sanitizedData.auth_user_id || sanitizedData.authUserId || null;
     return {
       id,
-      auth_user_id: sanitizedData.auth_user_id || sanitizedData.authUserId || null,
+      ...(authUid ? { auth_user_id: authUid } : {}),
       name: sanitizedData.name || '',
       email: sanitizedData.email || '',
       role: (sanitizedData.role || 'STUDENT').toUpperCase(),
@@ -666,14 +667,48 @@ router.post('/save', authenticate, async (req, res, next) => {
     let supabaseWarning = null;
 
     if (isSupabaseConfigured && supabase) {
-      const rowToUpsert = buildSupabaseRow(table, id, payloadToSave);
-      const { error } = await supabase
+      let rowToUpsert = buildSupabaseRow(table, id, payloadToSave);
+      let { error } = await supabase
         .from(config.supabaseTable)
         .upsert(rowToUpsert, { onConflict: 'id' });
+
+      // Gracefully strip newer optional schema columns if the live Supabase instance
+      // has not executed the latest additive SQL migration yet (PGRST204 / 42703).
+      let stripAttempts = 0;
+      while (error && ['PGRST204', '42703'].includes(error.code) && stripAttempts < 8) {
+        stripAttempts += 1;
+        const msg = String(error.message || '');
+        const colMatch =
+          msg.match(/Could not find the '([^']+)' column/i) ||
+          msg.match(/column "([^"]+)" of relation/i);
+        const missingCol = colMatch?.[1];
+        if (!missingCol || !(missingCol in rowToUpsert) || ['id', 'data'].includes(missingCol)) {
+          break;
+        }
+        const nextRow = { ...rowToUpsert };
+        delete nextRow[missingCol];
+        rowToUpsert = nextRow;
+        const retryRes = await supabase
+          .from(config.supabaseTable)
+          .upsert(rowToUpsert, { onConflict: 'id' });
+        error = retryRes.error;
+      }
+
+      // If email uniqueness conflicted across IDs on `users`, update by email instead of 500
+      if (error && config.supabaseTable === 'users' && error.code === '23505' && rowToUpsert.email) {
+        const { id: _id, ...updatePayload } = rowToUpsert;
+        const emailRetry = await supabase
+          .from('users')
+          .update(updatePayload)
+          .eq('email', rowToUpsert.email);
+        error = emailRetry.error;
+      }
+
       if (error) {
         logger.warn(`Supabase upsert warning on table "${config.supabaseTable}": ${error.message}`);
         if (['users', 'students', 'classes', 'departments'].includes(table)) {
-          throw error;
+          const errStatus = error.code === '23505' ? 409 : 500;
+          return sendError(res, `Database save failed: ${error.message}`, errStatus, error.code || 'SUPABASE_UPSERT_FAILED');
         }
         supabaseStatus = 500;
         supabaseError = { code: error.code, message: error.message };

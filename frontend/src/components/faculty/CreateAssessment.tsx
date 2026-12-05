@@ -48,6 +48,8 @@ export const CreateAssessment: React.FC<CreateAssessmentProps> = ({
 }) => {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const defaultResultVisibility =
+    editingAssessment?.resultsPublished ??
+    editingAssessment?.results_published ??
     editingAssessment?.showResultsToStudents ??
     facultySettings?.defaultShowResultsToStudents ??
     systemSettings?.showResultsToStudents ??

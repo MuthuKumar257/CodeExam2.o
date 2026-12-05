@@ -51,7 +51,7 @@ import {
 } from '../../types';
 import { ReassignAssessmentModal } from './ReassignAssessmentModal';
 import { QuestionDetailModal } from '../common/QuestionDetailModal';
-import { fetchAssessmentAllocationsApi } from '../../services/api';
+import { fetchAssessmentAllocationsApi, publishAssessmentResultsApi } from '../../services/api';
 
 interface FacultyAssessmentsPageProps {
   assessments: Assessment[];
@@ -213,6 +213,32 @@ export const FacultyAssessmentsPage: React.FC<FacultyAssessmentsPageProps> = ({
       });
     } catch (err) {
       console.error('Failed to toggle assessment status:', err);
+    }
+  };
+
+  const handleTogglePublishResults = async (asm: Assessment, e?: React.MouseEvent) => {
+    e?.stopPropagation();
+    const isCurrentlyPublished = Boolean(
+      asm.resultsPublished ?? asm.results_published ?? asm.showResultsToStudents ?? asm.securitySettings?.showResultsToStudents ?? false
+    );
+    const nextPublished = !isCurrentlyPublished;
+    try {
+      await publishAssessmentResultsApi(asm.id, nextPublished).catch(() => null);
+      if (onUpdateAssessment) {
+        await onUpdateAssessment({
+          ...asm,
+          resultsPublished: nextPublished,
+          results_published: nextPublished,
+          showResultsToStudents: nextPublished,
+          securitySettings: {
+            ...(asm.securitySettings || {}),
+            showResultsToStudents: nextPublished,
+          } as any,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    } catch (err) {
+      console.error('Failed to toggle result publication:', err);
     }
   };
 
@@ -589,9 +615,28 @@ export const FacultyAssessmentsPage: React.FC<FacultyAssessmentsPageProps> = ({
 
                   <div className="flex items-center space-x-1.5">
                     {onUpdateAssessment && (
-                      <button
-                        type="button"
-                        onClick={(e) => handleToggleCloseAssessment(asm, e)}
+                      <>
+                        <button
+                          type="button"
+                          onClick={(e) => handleTogglePublishResults(asm, e)}
+                          className={`px-2 py-1 rounded-xl border text-[10px] font-bold transition cursor-pointer ${
+                            (asm.resultsPublished ?? asm.results_published ?? asm.showResultsToStudents ?? asm.securitySettings?.showResultsToStudents ?? false)
+                              ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/30'
+                              : 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border-amber-500/30'
+                          }`}
+                          title={
+                            (asm.resultsPublished ?? asm.results_published ?? asm.showResultsToStudents ?? asm.securitySettings?.showResultsToStudents ?? false)
+                              ? 'Results Published — Click to Unpublish'
+                              : 'Results Hidden — Click to Publish Results'
+                          }
+                        >
+                          {(asm.resultsPublished ?? asm.results_published ?? asm.showResultsToStudents ?? asm.securitySettings?.showResultsToStudents ?? false)
+                            ? 'Results Published'
+                            : 'Publish Results'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => handleToggleCloseAssessment(asm, e)}
                         className={`p-1.5 rounded-xl border transition cursor-pointer ${
                           getEffectiveStatus(asm) === 'ACTIVE'
                             ? 'bg-rose-500/10 hover:bg-rose-500/25 text-rose-400 border-rose-500/20'
@@ -605,6 +650,7 @@ export const FacultyAssessmentsPage: React.FC<FacultyAssessmentsPageProps> = ({
                           <Play className="w-3.5 h-3.5" />
                         )}
                       </button>
+                      </>
                     )}
 
                     <button
@@ -738,22 +784,42 @@ export const FacultyAssessmentsPage: React.FC<FacultyAssessmentsPageProps> = ({
                       <td className="p-3.5 text-right">
                         <div className="flex items-center justify-end space-x-1.5">
                           {onUpdateAssessment && (
-                            <button
-                              type="button"
-                              onClick={(e) => handleToggleCloseAssessment(asm, e)}
-                              className={`p-1.5 rounded-lg border transition cursor-pointer ${
-                                getEffectiveStatus(asm) === 'ACTIVE'
-                                  ? 'bg-rose-500/10 hover:bg-rose-500/25 text-rose-400 border-rose-500/20'
-                                  : 'bg-emerald-500/10 hover:bg-emerald-500/25 text-emerald-400 border-emerald-500/20'
-                              }`}
-                              title={getEffectiveStatus(asm) === 'ACTIVE' ? 'Close Assessment' : 'Reopen / Activate Assessment'}
-                            >
-                              {getEffectiveStatus(asm) === 'ACTIVE' ? (
-                                <Lock className="w-3.5 h-3.5" />
-                              ) : (
-                                <Play className="w-3.5 h-3.5" />
-                              )}
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={(e) => handleTogglePublishResults(asm, e)}
+                                className={`px-2 py-1 rounded-lg border text-[10px] font-bold transition cursor-pointer ${
+                                  (asm.resultsPublished ?? asm.results_published ?? asm.showResultsToStudents ?? asm.securitySettings?.showResultsToStudents ?? false)
+                                    ? 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border-emerald-500/30'
+                                    : 'bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border-amber-500/30'
+                                }`}
+                                title={
+                                  (asm.resultsPublished ?? asm.results_published ?? asm.showResultsToStudents ?? asm.securitySettings?.showResultsToStudents ?? false)
+                                    ? 'Results Published — Click to Unpublish'
+                                    : 'Results Hidden — Click to Publish Results'
+                                }
+                              >
+                                {(asm.resultsPublished ?? asm.results_published ?? asm.showResultsToStudents ?? asm.securitySettings?.showResultsToStudents ?? false)
+                                  ? 'Published'
+                                  : 'Publish Results'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => handleToggleCloseAssessment(asm, e)}
+                                className={`p-1.5 rounded-lg border transition cursor-pointer ${
+                                  getEffectiveStatus(asm) === 'ACTIVE'
+                                    ? 'bg-rose-500/10 hover:bg-rose-500/25 text-rose-400 border-rose-500/20'
+                                    : 'bg-emerald-500/10 hover:bg-emerald-500/25 text-emerald-400 border-emerald-500/20'
+                                }`}
+                                title={getEffectiveStatus(asm) === 'ACTIVE' ? 'Close Assessment' : 'Reopen / Activate Assessment'}
+                              >
+                                {getEffectiveStatus(asm) === 'ACTIVE' ? (
+                                  <Lock className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Play className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </>
                           )}
                           <button
                             type="button"

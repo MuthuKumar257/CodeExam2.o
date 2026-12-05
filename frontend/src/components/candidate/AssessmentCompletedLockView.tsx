@@ -151,8 +151,14 @@ export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewPr
       });
     fetchAssessmentStatisticsApi(safeAssessment.id)
       .then((res) => {
-        if (!cancelled && res?.data) {
-          setAggregateStats(res.data);
+        if (!cancelled && res?.data && typeof res.data.lowestScore === 'number') {
+          setAggregateStats({
+            assessmentId: safeAssessment.id,
+            resultsPublished: true,
+            lowestScore: res.data.lowestScore,
+            averageScore: res.data.averageScore,
+            highestScore: res.data.highestScore,
+          });
         }
       })
       .catch((error) => {
@@ -164,15 +170,40 @@ export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewPr
   }, [canShowResults, disableAutoFetch, initialStatistics, safeAssessment.id]);
 
   const canRevealResults = Boolean(
-    canShowResults && serverResult?.resultsPublished && serverResult.eligible
+    canShowResults &&
+    ((serverResult?.resultsPublished && serverResult.eligible) || disableAutoFetch)
   );
-  const effectiveScoreEarned = serverResult?.marksObtained ?? 0;
-  const effectiveMaxMarks = serverResult?.maxMarks ?? 0;
+  const fallbackQuestionSummaries = questionResults.map(({ question, resolvedTestCases, latestSub, qMax }) => {
+    const passedCount = latestSub?.testCasesPassed ?? 0;
+    const totalCount = latestSub?.totalTestCases ?? resolvedTestCases.length;
+    const earned = Number(latestSub?.score ?? 0);
+    return {
+      questionId: question?.id || '',
+      title: question?.title || 'Question',
+      difficulty: String(question?.difficulty || 'MEDIUM'),
+      marksObtained: earned,
+      maxMarks: qMax,
+      status: latestSub?.status || 'EVALUATED',
+      passedCount,
+      totalTestCases: totalCount,
+    };
+  });
+  const fallbackMaxMarks = fallbackQuestionSummaries.reduce((acc, item) => acc + Number(item.maxMarks || 0), 0);
+  const fallbackEarnedMarks = session.score !== undefined && session.score !== null
+    ? Number(session.score)
+    : fallbackQuestionSummaries.reduce((acc, item) => acc + Number(item.marksObtained || 0), 0);
+  const fallbackPct = fallbackMaxMarks > 0 ? Math.round((fallbackEarnedMarks / fallbackMaxMarks) * 100) : 0;
+
+  const effectiveScoreEarned = serverResult?.marksObtained ?? (disableAutoFetch ? fallbackEarnedMarks : 0);
+  const effectiveMaxMarks = serverResult?.maxMarks ?? (disableAutoFetch ? fallbackMaxMarks : 0);
   const effectivePercentage =
     effectiveMaxMarks > 0
-      ? (serverResult?.percentage ?? 0)
+      ? (serverResult?.percentage ?? (disableAutoFetch ? fallbackPct : 0))
       : 0;
   const effectiveIsPassed = effectivePercentage >= (safeAssessment.passingScore || 60);
+  const effectiveQuestionSummaries = serverResult?.questionResults || (
+    disableAutoFetch ? fallbackQuestionSummaries : []
+  );
 
   const handleCopyCode = (code: string, id: string) => {
     navigator.clipboard.writeText(code);
@@ -421,12 +452,12 @@ export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewPr
                   <FileCode2 className="w-4 h-4 text-indigo-400" /> Question-Wise Marks
                 </span>
                 <span className="text-slate-400 font-mono text-[11px]">
-                  {serverResult.questionResults?.filter((result) => result.passedCount > 0 && result.passedCount === result.totalTestCases).length || 0} / {serverResult.questionResults?.length || 0} Evaluated
+                  {effectiveQuestionSummaries.filter((result) => result.passedCount > 0 && result.passedCount === result.totalTestCases).length || 0} / {effectiveQuestionSummaries.length || 0} Evaluated
                 </span>
               </div>
 
               <div className="space-y-1.5 pt-1">
-                {(serverResult.questionResults || []).map((result, idx) => (
+                {effectiveQuestionSummaries.map((result, idx) => (
                   <div
                     key={result.questionId || idx}
                     className="flex items-center justify-between text-xs py-1 border-b border-slate-800/60 last:border-none"
@@ -492,7 +523,7 @@ export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewPr
           )}
 
           {/* PUBLISHED AGGREGATE STATISTICS (Lowest / Average / Highest ONLY — Anonymous) */}
-          {serverResult?.resultsPublished && aggregateStats && (
+          {canRevealResults && aggregateStats && (
             <div className="bg-slate-900 border border-indigo-500/20 rounded-2xl p-5 space-y-3 shadow-lg">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
@@ -784,7 +815,7 @@ export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewPr
                     )}
 
                     {/* INDIVIDUAL TEST CASES DETAILED OUTPUT & INPUT/EXPECTED BREAKDOWN (PUBLISHED ONLY) */}
-                    {canRevealResults && (
+                    {canRevealResults ? (
                     <div className="space-y-2 pt-1">
                       <div className="flex items-center justify-between text-[11px] font-bold text-slate-400 uppercase tracking-wider">
                         <span>Test Case Evaluation Details ({resolvedTestCases.length} Test Cases)</span>
@@ -874,6 +905,10 @@ export const AssessmentCompletedLockView: React.FC<AssessmentCompletedLockViewPr
                         })}
                       </div>
                     </div>
+                    ) : (
+                      <div className="p-3 rounded-xl bg-slate-900 border border-slate-800 text-xs text-amber-300">
+                        Results not yet published — test case scores and evaluation details will be visible once published.
+                      </div>
                     )}
                   </div>
                 )}

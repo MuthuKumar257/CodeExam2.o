@@ -946,7 +946,7 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
                     </div>
                     <input
                       type="checkbox"
-                      checked={localSystem.showResultsToStudents ?? true}
+                      checked={localSystem.showResultsToStudents ?? false}
                       onChange={(e) => setLocalSystem({ ...localSystem, showResultsToStudents: e.target.checked })}
                       className="rounded text-indigo-600 w-4 h-4 cursor-pointer accent-indigo-600"
                     />
@@ -1760,7 +1760,7 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
                 </div>
                 <input
                   type="checkbox"
-                  checked={localFaculty.defaultShowResultsToStudents ?? true}
+                  checked={localFaculty.defaultShowResultsToStudents ?? false}
                   onChange={(e) =>
                     setLocalFaculty({ ...localFaculty, defaultShowResultsToStudents: e.target.checked })
                   }

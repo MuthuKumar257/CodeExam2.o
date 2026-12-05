@@ -283,13 +283,24 @@ export class UserController {
   static async resetPassword(req, res, next) {
     try {
       const userId = req.params.id;
-      const index = memoryStore.users.findIndex((u) => u.id === userId);
+      let index = memoryStore.users.findIndex((u) => String(u.id) === String(userId));
+      if (index === -1 && isSupabaseConfigured && supabase) {
+        try {
+          const { data: sbUser } = await supabase.from('users').select('*').eq('id', userId).maybeSingle();
+          if (sbUser) {
+            const unpacked = sbUser.data && typeof sbUser.data === 'object' ? { ...sbUser.data, ...sbUser } : sbUser;
+            memoryStore.users.push(unpacked);
+            index = memoryStore.users.length - 1;
+          }
+        } catch {}
+      }
       if (index === -1) {
         return sendError(res, 'User not found.', 404, 'NOT_FOUND', req.requestId);
       }
 
       const user = memoryStore.users[index];
-      const defaultPass = user.role === 'FACULTY' ? 'Faculty@123' : user.role === 'ADMIN' ? 'Admin@123' : 'Student@123';
+      const upperRole = String(user.role || 'STUDENT').toUpperCase();
+      const defaultPass = upperRole === 'FACULTY' ? 'Faculty@123' : upperRole === 'ADMIN' ? 'Admin@123' : 'Student@123';
       const newPassword = req.body.password || req.body.newPassword || defaultPass;
       const hashedPassword = await bcrypt.hash(newPassword, 10);
 

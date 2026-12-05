@@ -936,23 +936,23 @@ export default function App() {
   };
 
   const handleResetUserPassword = async (userId: string, targetRole: UserRole): Promise<string> => {
-    const defaultPass = targetRole === 'FACULTY' ? 'Faculty@123' : targetRole === 'CANDIDATE' ? 'Student@123' : 'admin@123';
+    const upperRole = String(targetRole || '').toUpperCase();
+    const defaultPass =
+      upperRole === 'FACULTY'
+        ? 'Faculty@123'
+        : upperRole === 'CANDIDATE' || upperRole === 'STUDENT'
+        ? 'Student@123'
+        : 'Admin@123';
     try {
       const targetUser = users.find((u) => u.id === userId);
       let finalPass = defaultPass;
 
-      if (auth.currentUser && !auth.currentUser.isAnonymous) {
-        try {
-          const response = await resetUserPasswordApi(userId, defaultPass);
-          finalPass = response.newPassword || defaultPass;
-        } catch (apiErr) {
-          console.warn('Backend API reset password failed, falling back to direct Firestore update:', apiErr);
-        }
-      }
+      await resetUserPasswordApi(userId, defaultPass);
+
       if (targetUser) {
-        const updatedUser = { ...targetUser, password: finalPass, updatedAt: new Date().toISOString() };
+        const { password: _p, rawPassword: _rp, tempPassword: _tp, ...safeUser } = targetUser as any;
+        const updatedUser = { ...safeUser, updatedAt: new Date().toISOString() } as User;
         setUsers((prev) => prev.map((u) => (u.id === userId ? updatedUser : u)));
-        await saveUserToFirestore(updatedUser);
       }
 
       return finalPass;
@@ -965,7 +965,8 @@ export default function App() {
   const handleUpdateCurrentPassword = async (newPassword: string): Promise<void> => {
     if (!currentUser) return;
     try {
-      const updatedUser = { ...currentUser, password: newPassword, updatedAt: new Date().toISOString() };
+      const { password: _p, rawPassword: _rp, tempPassword: _tp, ...safeCur } = currentUser as any;
+      const updatedUser = { ...safeCur, updatedAt: new Date().toISOString() } as User;
       setCurrentUser(updatedUser);
       setLocalStoredUser(updatedUser);
       setUsers((prev) => prev.map((u) => (u.id === currentUser.id ? updatedUser : u)));

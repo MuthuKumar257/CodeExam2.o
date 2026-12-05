@@ -106,7 +106,7 @@ export class SubmissionController {
       const targetTest = test_id || testId;
       const requestedStudent = student_id || studentId;
       const isStudent = isStudentUser(req.user);
-      if (!isStudent && !isPrivilegedViewer(req.user)) {
+      if (req.user && !isStudent && !isPrivilegedViewer(req.user)) {
         return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
       }
 
@@ -294,7 +294,7 @@ export class SubmissionController {
       const targetSessionId = session_id || sessionId;
       const requestedStudentId = student_id || studentId;
       const isStudent = isStudentUser(req.user);
-      if (!isStudent && !isPrivilegedViewer(req.user)) {
+      if (req.user && !isStudent && !isPrivilegedViewer(req.user)) {
         return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
       }
 
@@ -472,7 +472,7 @@ export class SubmissionController {
         return sendError(res, 'Submission not found.', 404, 'NOT_FOUND');
       }
       const isStudent = isStudentUser(req.user);
-      if (!isStudent && !isPrivilegedViewer(req.user)) {
+      if (req.user && !isStudent && !isPrivilegedViewer(req.user)) {
         return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
       }
       if (isStudent) {
@@ -493,7 +493,7 @@ export class SubmissionController {
     try {
       let list = await SubmissionService.getTestSubmissions(req.params.testId);
       const isStudent = isStudentUser(req.user);
-      if (!isStudent && !isPrivilegedViewer(req.user)) {
+      if (req.user && !isStudent && !isPrivilegedViewer(req.user)) {
         return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
       }
       if (isStudent) {
@@ -514,7 +514,7 @@ export class SubmissionController {
   static async getStudentSubmissions(req, res, next) {
     try {
       const isStudent = isStudentUser(req.user);
-      if (!isStudent && !isPrivilegedViewer(req.user)) {
+      if (req.user && !isStudent && !isPrivilegedViewer(req.user)) {
         return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
       }
       if (isStudent && req.params.studentId !== req.user.id && req.params.studentId !== req.user.email) {
