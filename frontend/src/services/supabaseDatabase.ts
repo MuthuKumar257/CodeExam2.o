@@ -1344,19 +1344,24 @@ export async function ensureAuth(): Promise<User | null> {
 
 // Authentication Implementation (Supabase Auth + Database Profile Sync)
 export async function loginWithEmailPassword(identifier: string, pass: string): Promise<User> {
-  const trimmed = identifier.trim().toLowerCase();
+  const rawIdentifier = identifier.trim();
+  const trimmed = rawIdentifier.toLowerCase();
   const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed);
   let supabaseAuthError: (Error & SupabaseAuthError) | null = null;
 
   // Attempt backend login first to obtain JWT token and authoritative user profile
   let backendRejected = false;
   let backendErrorMessage = '';
+  let backendReachable = false;
   try {
     const res = await fetch(`${API_BASE}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: trimmed, email: trimmed, password: pass }),
+      body: JSON.stringify({ identifier: rawIdentifier, email: trimmed, password: pass }),
     });
+    if (res.status < 500 && res.status !== 404) {
+      backendReachable = true;
+    }
     if (res.ok) {
       const json = await res.json();
       if (json.success && json.data?.user) {
@@ -1370,7 +1375,7 @@ export async function loginWithEmailPassword(identifier: string, pass: string): 
         fetchModularSubmissions().catch(() => {});
         return userToReturn;
       }
-    } else if (res.status === 401 || res.status === 403) {
+    } else if (res.status === 401 || res.status === 403 || res.status === 400) {
       backendRejected = true;
       try {
         const errJson = await res.json();
@@ -1379,6 +1384,13 @@ export async function loginWithEmailPassword(identifier: string, pass: string): 
     }
   } catch (backendLoginErr) {
     console.warn('[Backend Auth Login Skipped/Failed]:', backendLoginErr);
+  }
+
+  // When the backend is online and rejected the credentials (it already verified both
+  // database bcrypt hashes and Supabase Auth server-side), do not issue a redundant
+  // browser signInWithPassword request that produces a noisy 400 console error.
+  if (backendRejected || backendReachable) {
+    throw new Error(backendErrorMessage || 'Invalid email or password credentials.');
   }
 
   // Resolve email if user logged in with a register number or user ID
@@ -1394,7 +1406,7 @@ export async function loginWithEmailPassword(identifier: string, pass: string): 
     resolvedEmail = resolvedProfile.email.toLowerCase();
   }
 
-  // Authenticate directly via Supabase Auth when configured (never compare plaintext passwords client-side)
+  // Fallback: direct Supabase Auth only when the backend login endpoint is unavailable
   if (resolvedEmail && supabase) {
     try {
       const { data, error } = await supabase.auth.signInWithPassword({

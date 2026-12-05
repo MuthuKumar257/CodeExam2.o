@@ -192,101 +192,129 @@ export async function syncFromSupabaseOnStartup() {
     return;
   }
   try {
-    const loadUserRows = async (table) => {
+    const loadTablePages = async (table) => {
       const rows = [];
-      const pageSize = 1000;
-      for (let offset = 0; ; offset += pageSize) {
-        const { data: page, count, error } = await supabase
-          .from(table)
-          .select('*', { count: 'exact' })
-          .range(offset, offset + pageSize - 1);
-        if (error) return { rows, error };
-        if (!Array.isArray(page) || page.length === 0) break;
-        rows.push(...page);
-        if (rows.length >= (count ?? 0) || page.length < pageSize) break;
-      }
-      return { rows, error: null };
-    };
-
-    let userLoad = await loadUserRows('users');
-    if (userLoad.error?.code === 'PGRST205') {
-      userLoad = await loadUserRows('profiles');
-    }
-
-    if (userLoad.error) {
-      logger.error(`[StartupSync] Could not load users from Supabase: ${userLoad.error.message}`);
-      if (production) throw userLoad.error;
-    } else {
-      memoryStore.users = userLoad.rows.map((sbUser) =>
-        sbUser.data && typeof sbUser.data === 'object' ? { ...sbUser.data, ...sbUser } : sbUser
-      );
-      logger.info(`[StartupSync] Successfully synced ${memoryStore.users.length} users from Supabase PostgreSQL.`);
-    }
-
-    // Session and submission endpoints read from memoryStore. Reload their
-    // canonical rows before the HTTP server starts so a routine host restart
-    // cannot make persisted attempts/results look empty.
-    for (const [table, memoryKey] of [['sessions', 'sessions'], ['submissions', 'submissions']]) {
-      const rows = [];
-      let loadSucceeded = true;
       const pageSize = 1000;
       for (let offset = 0; ; offset += pageSize) {
         const { data: page, error: tableError } = await supabase
           .from(table)
           .select('*')
           .range(offset, offset + pageSize - 1);
-        if (tableError) {
-          loadSucceeded = false;
-          logger.error(`[StartupSync] Could not load ${table} from Supabase: ${tableError.message}`);
-          if (production) throw tableError;
-          break;
-        }
+        if (tableError) return { rows, error: tableError };
         if (!Array.isArray(page) || page.length === 0) break;
         rows.push(...page);
         if (page.length < pageSize) break;
       }
-      if (rows.length > 0) {
-        const unpackedRows = rows.map((row) =>
-          row.data && typeof row.data === 'object' ? { ...row.data, ...row } : row
-        );
-        memoryStore[memoryKey] = unpackedRows;
-        logger.info(`[StartupSync] Restored ${unpackedRows.length} ${table} from Supabase.`);
-      } else if (loadSucceeded) {
-        logger.info(`[StartupSync] Supabase ${table} query succeeded with no rows; existing in-memory records were retained.`);
+      return { rows, error: null };
+    };
+
+    let userLoad = await loadTablePages('users');
+    if (userLoad.error?.code === 'PGRST205') {
+      userLoad = await loadTablePages('profiles');
+    }
+
+    if (userLoad.error) {
+      logger.error(`[StartupSync] Could not load users from Supabase: ${userLoad.error.message}`);
+      if (production) throw userLoad.error;
+    } else {
+      memoryStore.users = userLoad.rows.map(unpackSupabaseRow);
+      logger.info(`[StartupSync] Successfully synced ${memoryStore.users.length} users from Supabase PostgreSQL.`);
+    }
+
+    // Merge canonical & legacy table pairs cleanly on startup so no record written
+    // via either /api/tests or /api/db/save is ever dropped after a redeploy/restart.
+    const mergeById = (...lists) => {
+      const mergedMap = new Map();
+      for (const list of lists) {
+        for (const item of list) {
+          if (!item || item.id === undefined || item.id === null) continue;
+          const key = String(item.id);
+          if (!mergedMap.has(key)) {
+            mergedMap.set(key, item);
+          } else {
+            mergedMap.set(key, { ...mergedMap.get(key), ...item });
+          }
+        }
+      }
+      return Array.from(mergedMap.values());
+    };
+
+    const sessRes = await loadTablePages('sessions');
+    const attRes = await loadTablePages('attempts');
+    if (sessRes.error && attRes.error) {
+      logger.error(`[StartupSync] Could not load sessions/attempts from Supabase: ${sessRes.error.message}`);
+      if (production) throw sessRes.error;
+    } else {
+      const mergedSessions = mergeById(
+        (attRes.rows || []).map(unpackSupabaseRow),
+        (sessRes.rows || []).map(unpackSupabaseRow)
+      );
+      if (mergedSessions.length > 0 || !sessRes.error) {
+        memoryStore.sessions = mergedSessions;
+        logger.info(`[StartupSync] Restored ${mergedSessions.length} sessions/attempts from Supabase.`);
       }
     }
 
+    const subRes = await loadTablePages('submissions');
+    if (subRes.error) {
+      logger.error(`[StartupSync] Could not load submissions from Supabase: ${subRes.error.message}`);
+      if (production) throw subRes.error;
+    } else {
+      memoryStore.submissions = subRes.rows.map(unpackSupabaseRow);
+      logger.info(`[StartupSync] Restored ${memoryStore.submissions.length} submissions from Supabase.`);
+    }
+
+    const asmtRes = await loadTablePages('assessments');
+    const legacyTestRes = await loadTablePages('tests');
+    if (asmtRes.error && legacyTestRes.error) {
+      logger.error(`[StartupSync] Could not load assessments from Supabase: ${asmtRes.error.message}`);
+      if (production) throw asmtRes.error;
+    } else {
+      const mergedAssessments = mergeById(
+        (legacyTestRes.rows || []).map(unpackSupabaseRow),
+        (asmtRes.rows || []).map(unpackSupabaseRow)
+      );
+      memoryStore.tests = mergedAssessments;
+      logger.info(`[StartupSync] Restored ${mergedAssessments.length} assessments from Supabase.`);
+    }
+
+    const qRes = await loadTablePages('questions');
+    if (qRes.error) {
+      logger.error(`[StartupSync] Could not load questions from Supabase: ${qRes.error.message}`);
+      if (production) throw qRes.error;
+    } else {
+      memoryStore.questions = qRes.rows.map(unpackSupabaseRow);
+      logger.info(`[StartupSync] Restored ${memoryStore.questions.length} questions from Supabase.`);
+    }
+
+    const tcRes = await loadTablePages('testcases');
+    const legacyTcRes = await loadTablePages('test_cases');
+    if (tcRes.error && legacyTcRes.error) {
+      logger.error(`[StartupSync] Could not load testcases from Supabase: ${tcRes.error.message}`);
+      if (production) throw tcRes.error;
+    } else {
+      const mergedCases = mergeById(
+        (legacyTcRes.rows || []).map(unpackSupabaseRow),
+        (tcRes.rows || []).map(unpackSupabaseRow)
+      );
+      memoryStore.testcases = mergedCases;
+      logger.info(`[StartupSync] Restored ${mergedCases.length} testcases from Supabase.`);
+    }
+
     for (const [table, memoryKey] of [
-      ['assessments', 'tests'],
+      ['student_question_allocations', 'allocations'],
       ['classes', 'classes'],
       ['departments', 'departments'],
       ['institutions', 'institutions'],
-      ['questions', 'questions'],
-      ['testcases', 'testcases'],
       ['recordings', 'recordings'],
     ]) {
       try {
-        const rows = [];
-        const pageSize = 1000;
-        let loadSucceeded = true;
-        for (let offset = 0; ; offset += pageSize) {
-          const { data: page, error: tableError } = await supabase
-            .from(table)
-            .select('*')
-            .range(offset, offset + pageSize - 1);
-          if (tableError) {
-            loadSucceeded = false;
-            logger.warn(`[StartupSync] Could not load ${table} from Supabase: ${tableError.message}`);
-            break;
-          }
-          if (!Array.isArray(page) || page.length === 0) break;
-          rows.push(...page);
-          if (page.length < pageSize) break;
-        }
-        if (loadSucceeded) {
-          const unpacked = rows.map((r) => (r.data && typeof r.data === 'object' ? { ...r.data, ...r } : r));
-          memoryStore[memoryKey] = unpacked;
-          logger.info(`[StartupSync] Restored ${unpacked.length} ${table} from Supabase.`);
+        const res = await loadTablePages(table);
+        if (!res.error) {
+          memoryStore[memoryKey] = res.rows.map(unpackSupabaseRow);
+          logger.info(`[StartupSync] Restored ${memoryStore[memoryKey].length} ${table} from Supabase.`);
+        } else {
+          logger.warn(`[StartupSync] Could not load ${table} from Supabase: ${res.error.message}`);
         }
       } catch (tableErr) {
         logger.warn(`[StartupSync] Failed to load ${table} from Supabase: ${tableErr.message}`);
@@ -297,7 +325,7 @@ export async function syncFromSupabaseOnStartup() {
     try {
       const { data: sData } = await supabase.from('settings').select('*').limit(1).maybeSingle();
       if (sData) {
-        memoryStore.settings = { ...memoryStore.settings, ...sData };
+        memoryStore.settings = { ...memoryStore.settings, ...unpackSupabaseRow(sData) };
         logger.info('[StartupSync] Restored system settings from Supabase.');
       }
     } catch (sErr) {
@@ -308,5 +336,118 @@ export async function syncFromSupabaseOnStartup() {
   } catch (err) {
     logger.error('[StartupSync] Supabase initial sync failed:', err.message);
     if (production) throw err;
+  }
+}
+
+/**
+ * Cleanly unpacks a Supabase row, merging `row.data` JSONB without letting null/empty
+ * relational column defaults overwrite richer nested payload fields or nest `data` recursively.
+ */
+export function unpackSupabaseRow(row) {
+  if (!row || typeof row !== 'object') return row;
+  const nested = row.data && typeof row.data === 'object' && !Array.isArray(row.data) ? row.data : {};
+  const { data: _rawNested, ...topCols } = row;
+
+  const merged = { ...nested };
+  for (const [key, val] of Object.entries(topCols)) {
+    if (val === undefined || val === null) continue;
+    // Do not let an empty array column clobber non-empty array already preserved in `row.data`
+    if (Array.isArray(val) && val.length === 0 && Array.isArray(nested[key]) && nested[key].length > 0) {
+      continue;
+    }
+    merged[key] = val;
+  }
+
+  // Normalize canonical camelCase <-> snake_case fields
+  if (merged.faculty_id !== undefined && merged.facultyId === undefined) merged.facultyId = merged.faculty_id;
+  if (merged.facultyId !== undefined && merged.faculty_id === undefined) merged.faculty_id = merged.facultyId;
+  if (merged.class_id !== undefined && merged.classId === undefined) merged.classId = merged.class_id;
+  if (merged.classId !== undefined && merged.class_id === undefined) merged.class_id = merged.classId;
+  if (merged.duration_minutes !== undefined && merged.durationMinutes === undefined) merged.durationMinutes = merged.duration_minutes;
+  if (merged.durationMinutes !== undefined && merged.duration_minutes === undefined) merged.duration_minutes = merged.durationMinutes;
+  if (merged.start_time !== undefined && merged.startTime === undefined) merged.startTime = merged.start_time;
+  if (merged.startTime !== undefined && merged.start_time === undefined) merged.start_time = merged.startTime;
+  if (merged.end_time !== undefined && merged.endTime === undefined) merged.endTime = merged.end_time;
+  if (merged.endTime !== undefined && merged.end_time === undefined) merged.end_time = merged.endTime;
+  if (merged.maximum_marks !== undefined && merged.totalMarks === undefined && merged.total_marks === undefined) {
+    merged.totalMarks = Number(merged.maximum_marks);
+    merged.total_marks = Number(merged.maximum_marks);
+  }
+  if (merged.results_published !== undefined && merged.resultsPublished === undefined) {
+    merged.resultsPublished = Boolean(merged.results_published);
+  }
+  if (merged.resultsPublished !== undefined && merged.results_published === undefined) {
+    merged.results_published = Boolean(merged.resultsPublished);
+  }
+  if (merged.question_pool_ids !== undefined && merged.questionPoolIds === undefined) {
+    merged.questionPoolIds = merged.question_pool_ids;
+  }
+  if (merged.questionPoolIds !== undefined && merged.question_pool_ids === undefined) {
+    merged.question_pool_ids = merged.questionPoolIds;
+  }
+
+  return merged;
+}
+
+/**
+ * Durably upserts a row into Supabase PostgreSQL, explicitly verifying `{ error }`
+ * (since supabase-js does not throw on PostgREST failures) and safely stripping
+ * missing additive schema columns on PGRST204 / 42703 rather than losing the entire record.
+ */
+export async function persistRecordToSupabase(table, row, options = {}, client = supabase) {
+  if (!client || (!isSupabaseConfigured && client === supabase)) {
+    return { skipped: true };
+  }
+
+  const { onConflict = 'id', fallbackTable = null } = options;
+  let currentTable = table;
+  let currentRow = { ...row };
+  let stripAttempts = 0;
+
+  while (true) {
+    const { data, error } = await client
+      .from(currentTable)
+      .upsert(currentRow, { onConflict });
+
+    if (!error) {
+      return { data, table: currentTable };
+    }
+
+    if (['PGRST204', '42703'].includes(error.code) && stripAttempts < 10) {
+      stripAttempts += 1;
+      const msg = String(error.message || '');
+      const colMatch =
+        msg.match(/Could not find the '([^']+)' column/i) ||
+        msg.match(/column "([^"]+)" of relation/i);
+      const missingCol = colMatch?.[1];
+      if (missingCol && missingCol in currentRow && !['id', 'data'].includes(missingCol)) {
+        const nextRow = { ...currentRow };
+        delete nextRow[missingCol];
+        currentRow = nextRow;
+        continue;
+      }
+    }
+
+    if (error.code === 'PGRST205' && fallbackTable && currentTable !== fallbackTable) {
+      currentTable = fallbackTable;
+      stripAttempts = 0;
+      continue;
+    }
+
+    if (currentTable === 'users' && error.code === '23505' && currentRow.email) {
+      const { id: _id, ...updatePayload } = currentRow;
+      const emailRetry = await client.from('users').update(updatePayload).eq('email', currentRow.email);
+      if (!emailRetry.error) {
+        return { data: emailRetry.data, table: currentTable };
+      }
+      const errObj = new Error(emailRetry.error.message || error.message);
+      errObj.code = emailRetry.error.code || error.code;
+      throw errObj;
+    }
+
+    const dbErr = new Error(`Supabase upsert on "${currentTable}" failed (${error.code || 'DB_ERROR'}): ${error.message}`);
+    dbErr.code = error.code || 'SUPABASE_UPSERT_FAILED';
+    dbErr.statusCode = error.code === '23505' ? 409 : 500;
+    throw dbErr;
   }
 }

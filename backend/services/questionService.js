@@ -1,4 +1,4 @@
-import { memoryStore, supabase, isSupabaseConfigured, savePersistentStore } from './supabaseService.js';
+import { memoryStore, supabase, isSupabaseConfigured, savePersistentStore, persistRecordToSupabase, unpackSupabaseRow } from './supabaseService.js';
 import { logger } from '../utils/logger.js';
 import { validateQuestionTestCaseMarks, isHiddenTestCase, hasConfiguredMark } from './scoringService.js';
 import { normalizeDifficulty, getStudentAllocatedQuestionIds } from './allocationService.js';
@@ -199,11 +199,11 @@ export class QuestionService {
   static async getQuestionById(id, role = 'STUDENT') {
     let question = memoryStore.questions.find((q) => q.id === id);
 
-    if (isSupabaseConfigured && supabase) {
+    if (!question && isSupabaseConfigured && supabase) {
       try {
-        const { data, error } = await supabase.from('questions').select('*').eq('id', id).single();
+        const { data, error } = await supabase.from('questions').select('*').eq('id', id).maybeSingle();
         if (!error && data) {
-          question = data;
+          question = unpackSupabaseRow(data);
         }
       } catch (err) {
         logger.warn('Supabase get question fallback:', err.message);
@@ -262,33 +262,31 @@ export class QuestionService {
 
     memoryStore.questions.unshift(newQuestion);
 
-    // Save initial testcases if provided
+    if (isSupabaseConfigured && supabase) {
+      await persistRecordToSupabase('questions', {
+        id: newQuestion.id,
+        title: newQuestion.title,
+        type: newQuestion.type || 'CODING',
+        problem_statement: newQuestion.description || '',
+        input_format: newQuestion.input_format || '',
+        output_format: newQuestion.output_format || '',
+        constraints: newQuestion.constraints || '',
+        explanation: newQuestion.explanation || '',
+        points: maxMarks,
+        difficulty: newQuestion.difficulty,
+        tags: Array.isArray(newQuestion.tags) ? newQuestion.tags : [],
+        starter_code: newQuestion.starter_code || newQuestion.starterCode || '',
+        function_signature: newQuestion.function_signature || newQuestion.functionSignature || {},
+        data: newQuestion,
+        created_at: newQuestion.created_at,
+        updated_at: newQuestion.updated_at,
+      });
+    }
+
+    // Save initial testcases if provided (after parent question exists cleanly)
     if (incomingCases.length > 0) {
       for (const tc of incomingCases) {
         await this.addTestcase(id, tc);
-      }
-    }
-
-    if (isSupabaseConfigured && supabase) {
-      try {
-        await supabase.from('questions').upsert({
-          id: newQuestion.id,
-          title: newQuestion.title,
-          type: newQuestion.type || 'CODING',
-          problem_statement: newQuestion.description || '',
-          input_format: newQuestion.input_format || '',
-          output_format: newQuestion.output_format || '',
-          constraints: newQuestion.constraints || '',
-          explanation: newQuestion.explanation || '',
-          points: maxMarks,
-          difficulty: newQuestion.difficulty,
-          tags: Array.isArray(newQuestion.tags) ? newQuestion.tags : [],
-          data: newQuestion,
-          created_at: newQuestion.created_at,
-          updated_at: newQuestion.updated_at,
-        });
-      } catch (err) {
-        logger.warn('Supabase create question fallback:', err.message);
       }
     }
 
@@ -330,17 +328,12 @@ export class QuestionService {
     };
     memoryStore.questions[index] = updated;
 
-    if (Array.isArray(data.testcases) || Array.isArray(data.testCases)) {
-      memoryStore.testcases = memoryStore.testcases.filter((tc) => tc.question_id !== id);
-      for (const tc of incomingCases) {
-        await this.addTestcase(id, tc);
-      }
-    }
-
     if (isSupabaseConfigured && supabase) {
       try {
-        await supabase.from('questions').update({
+        await persistRecordToSupabase('questions', {
+          id,
           title: updated.title,
+          type: updated.type || 'CODING',
           problem_statement: updated.description || updated.problemStatement || '',
           input_format: updated.input_format || updated.inputFormat || '',
           output_format: updated.output_format || updated.outputFormat || '',
@@ -348,11 +341,44 @@ export class QuestionService {
           explanation: updated.explanation || '',
           points: maxMarks,
           difficulty: updated.difficulty || 'MEDIUM',
+          tags: Array.isArray(updated.tags) ? updated.tags : [],
+          starter_code: updated.starter_code || updated.starterCode || '',
+          function_signature: updated.function_signature || updated.functionSignature || {},
           data: updated,
           updated_at: updated.updated_at,
-        }).eq('id', id);
+        });
       } catch (err) {
-        logger.warn('Supabase update question fallback:', err.message);
+        memoryStore.questions[index] = existing;
+        throw err;
+      }
+    }
+
+    const hasExplicitCases =
+      Array.isArray(data.testcases) ||
+      Array.isArray(data.testCases) ||
+      Array.isArray(data.sampleTestCases) ||
+      Array.isArray(data.hiddenTestCases);
+    if (hasExplicitCases) {
+      const normalizedCases = Array.isArray(data.testcases)
+        ? data.testcases
+        : Array.isArray(data.testCases)
+        ? data.testCases
+        : [
+            ...(Array.isArray(data.sampleTestCases) ? data.sampleTestCases.map((tc) => ({ ...tc, is_hidden: false })) : []),
+            ...(Array.isArray(data.hiddenTestCases) ? data.hiddenTestCases.map((tc) => ({ ...tc, is_hidden: true })) : []),
+          ];
+      const existingCaseIds = memoryStore.testcases.filter((tc) => tc.question_id === id).map((tc) => String(tc.id));
+      memoryStore.testcases = memoryStore.testcases.filter((tc) => tc.question_id !== id);
+      const nextCaseIds = new Set();
+      for (const tc of normalizedCases) {
+        const added = await this.addTestcase(id, tc);
+        nextCaseIds.add(String(added.id));
+      }
+      if (isSupabaseConfigured && supabase) {
+        const obsoleteIds = existingCaseIds.filter((cid) => !nextCaseIds.has(cid));
+        if (obsoleteIds.length > 0) {
+          await supabase.from('testcases').delete().in('id', obsoleteIds);
+        }
       }
     }
 
@@ -624,26 +650,22 @@ export class QuestionService {
       created_at: new Date().toISOString(),
     };
 
-    memoryStore.testcases.push(newTestcase);
-
     if (isSupabaseConfigured && supabase) {
-      try {
-        await supabase.from('testcases').upsert({
-          id: newTestcase.id,
-          question_id: newTestcase.question_id,
-          input: newTestcase.input,
-          expected_output: newTestcase.expected_output,
-          is_hidden: newTestcase.is_hidden,
-          marks: numericMark,
-          weight: numericMark ?? 1.0,
-          data: newTestcase,
-          created_at: newTestcase.created_at,
-        });
-      } catch (err) {
-        logger.warn('Supabase add testcase fallback:', err.message);
-      }
+      await persistRecordToSupabase('testcases', {
+        id: newTestcase.id,
+        question_id: newTestcase.question_id,
+        input: newTestcase.input,
+        expected_output: newTestcase.expected_output,
+        is_hidden: newTestcase.is_hidden,
+        marks: numericMark,
+        weight: numericMark ?? 1.0,
+        data: newTestcase,
+        created_at: newTestcase.created_at,
+      });
     }
 
+    memoryStore.testcases.push(newTestcase);
+    savePersistentStore();
     return newTestcase;
   }
 
@@ -665,23 +687,22 @@ export class QuestionService {
         ? { marks: Number(numericMark), points: Number(numericMark), weight: Number(numericMark) }
         : {}),
     };
-    memoryStore.testcases[index] = updated;
 
     if (isSupabaseConfigured && supabase) {
-      try {
-        await supabase.from('testcases').update({
-          input: updated.input,
-          expected_output: updated.expected_output,
-          is_hidden: Boolean(updated.is_hidden),
-          marks: updated.marks ?? null,
-          weight: updated.marks ?? 1.0,
-          data: updated,
-        }).eq('id', id);
-      } catch (err) {
-        logger.warn('Supabase update testcase fallback:', err.message);
-      }
+      await persistRecordToSupabase('testcases', {
+        id,
+        question_id: updated.question_id,
+        input: updated.input,
+        expected_output: updated.expected_output,
+        is_hidden: Boolean(updated.is_hidden),
+        marks: updated.marks ?? null,
+        weight: updated.marks ?? 1.0,
+        data: updated,
+      });
     }
 
+    memoryStore.testcases[index] = updated;
+    savePersistentStore();
     return updated;
   }
 

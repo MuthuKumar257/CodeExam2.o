@@ -1,5 +1,5 @@
 import { UserService } from '../services/userService.js';
-import { memoryStore, supabase, isSupabaseConfigured } from '../services/supabaseService.js';
+import { memoryStore, supabase, isSupabaseConfigured, persistRecordToSupabase, savePersistentStore } from '../services/supabaseService.js';
 import { sendSuccess, sendPaginated, sendError } from '../utils/response.js';
 
 export class FacultyController {
@@ -72,21 +72,31 @@ export class FacultyController {
         req.body.email_normalized = normalized;
       }
 
+      const {
+        password: _ignorePass,
+        rawPassword: _ignoreRawPass,
+        tempPassword: _ignoreTempPass,
+        ...sanitizedBody
+      } = req.body || {};
+
       const updated = {
         ...memoryStore.users[index],
-        ...req.body,
+        ...sanitizedBody,
         id: req.params.id,
         role: 'FACULTY',
         updated_at: new Date().toISOString(),
       };
 
-      memoryStore.users[index] = updated;
-
       if (isSupabaseConfigured && supabase) {
-        try {
-          await supabase.from('users').update(updated).eq('id', req.params.id);
-        } catch {}
+        const supabaseRow = UserService.buildUserSupabaseRow(updated);
+        await persistRecordToSupabase('users', supabaseRow, {
+          onConflict: 'id',
+          fallbackTable: 'profiles',
+        });
       }
+
+      memoryStore.users[index] = updated;
+      savePersistentStore();
 
       const { password: _, ...safeFaculty } = updated;
       return sendSuccess(res, safeFaculty, 'Faculty updated.');

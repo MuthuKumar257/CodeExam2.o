@@ -1,5 +1,12 @@
 import bcrypt from 'bcryptjs';
-import { memoryStore, supabase, isSupabaseConfigured, savePersistentStore } from './supabaseService.js';
+import {
+  memoryStore,
+  supabase,
+  isSupabaseConfigured,
+  savePersistentStore,
+  persistRecordToSupabase,
+  unpackSupabaseRow,
+} from './supabaseService.js';
 import { logger } from '../utils/logger.js';
 
 // Concurrency lock to prevent race conditions during simultaneous user creation
@@ -45,6 +52,105 @@ export class UserService {
       !inactiveStatuses.has(provisioningState);
   }
 
+  static buildUserSupabaseRow(user = {}) {
+    const normalizedEmail = this.normalizeEmail(user.email || user.email_normalized);
+    const rawReg = user.register_number ?? user.registerNumber ?? user.registerNo ?? user.rollNumber;
+    const regStr = this.normalizeRegisterNumber(rawReg);
+    const classIds = Array.isArray(user.class_ids || user.classIds)
+      ? Array.from(new Set((user.class_ids || user.classIds).map(String)))
+      : [];
+
+    const {
+      password: rawPasswordValue,
+      rawPassword: _ignoreRawPass,
+      tempPassword: _ignoreTempPass,
+      data: _nestedData,
+      ...rest
+    } = user || {};
+
+    const cleanData = {
+      ...(_nestedData && typeof _nestedData === 'object' ? _nestedData : {}),
+      ...rest,
+      ...(normalizedEmail ? { email: normalizedEmail, email_normalized: normalizedEmail } : {}),
+      register_number: regStr,
+      registerNumber: regStr,
+      registerNo: regStr,
+      class_ids: classIds,
+      classIds,
+    };
+    delete cleanData.password;
+    delete cleanData.rawPassword;
+    delete cleanData.tempPassword;
+
+    const hashedPassword =
+      typeof rawPasswordValue === 'string' && rawPasswordValue.startsWith('$2')
+        ? rawPasswordValue
+        : undefined;
+
+    const authUid = user.auth_user_id || user.authUserId || null;
+
+    return {
+      id: user.id,
+      ...(authUid ? { auth_user_id: authUid } : {}),
+      name: (user.name || '').trim(),
+      email: normalizedEmail || (user.email || '').trim().toLowerCase(),
+      role: String(user.role || 'STUDENT').toUpperCase(),
+      register_number: regStr || null,
+      department: user.department || 'Computer Science & Engineering',
+      institution_id: user.institution_id || user.institutionId || 'inst-01',
+      avatar: user.avatar || null,
+      ...(hashedPassword ? { password: hashedPassword } : {}),
+      class_ids: classIds,
+      data: cleanData,
+      created_at: user.created_at || user.createdAt || new Date().toISOString(),
+      updated_at: user.updated_at || user.updatedAt || new Date().toISOString(),
+    };
+  }
+
+  static mergeUserIntoMemory(unpacked) {
+    if (!unpacked || !unpacked.id) return unpacked;
+    const idx = memoryStore.users.findIndex((u) => String(u.id) === String(unpacked.id));
+    if (idx === -1) {
+      memoryStore.users.push(unpacked);
+      return unpacked;
+    }
+    const existing = memoryStore.users[idx];
+    const merged = {
+      ...existing,
+      ...unpacked,
+      password: unpacked.password || existing.password,
+      auth_user_id: unpacked.auth_user_id || existing.auth_user_id,
+    };
+    memoryStore.users[idx] = merged;
+    return merged;
+  }
+
+  static async findUserInSupabase(column, value, { ilike = false } = {}) {
+    if (!isSupabaseConfigured || !supabase || !value) return null;
+    for (const tableName of ['users', 'profiles']) {
+      try {
+        let query = supabase.from(tableName).select('*');
+        query = ilike ? query.ilike(column, value) : query.eq(column, value);
+        const { data, error } = await query.limit(1).maybeSingle();
+        if (error) {
+          if (error.code === 'PGRST205') continue;
+          return null;
+        }
+        if (data) {
+          const unpacked = unpackSupabaseRow(data);
+          const normEmail = this.normalizeEmail(unpacked.email || unpacked.email_normalized);
+          if (normEmail) {
+            unpacked.email = normEmail;
+            unpacked.email_normalized = normEmail;
+          }
+          return this.mergeUserIntoMemory(unpacked);
+        }
+        return null;
+      } catch {}
+    }
+    return null;
+  }
+
   /**
    * Find user by registration number.
    */
@@ -57,32 +163,10 @@ export class UserService {
       return this.normalizeRegisterNumber(raw).toUpperCase() === normalized.toUpperCase();
     });
 
-    if (!user && isSupabaseConfigured && supabase) {
-      try {
-        const { data } = await supabase
-          .from('users')
-          .select('*')
-          .or(`register_number.ilike.${normalized},registerNumber.ilike.${normalized}`)
-          .limit(1)
-          .maybeSingle();
-
-        if (data) {
-          user = data.data || data;
-          memoryStore.users.push(user);
-        }
-      } catch (err) {
-        try {
-          const { data: pData } = await supabase
-            .from('profiles')
-            .select('*')
-            .or(`register_number.ilike.${normalized},registerNumber.ilike.${normalized}`)
-            .limit(1)
-            .maybeSingle();
-          if (pData) {
-            user = pData.data || pData;
-            memoryStore.users.push(user);
-          }
-        } catch {}
+    if ((!user || !user.password) && isSupabaseConfigured && supabase) {
+      const sbUser = await this.findUserInSupabase('register_number', normalized, { ilike: true });
+      if (sbUser) {
+        user = sbUser;
       }
     }
 
@@ -180,23 +264,10 @@ export class UserService {
       (u) => (u.email_normalized || this.normalizeEmail(u.email)) === normalized
     );
 
-    if (!user && isSupabaseConfigured && supabase) {
-      try {
-        const { data, error } = await supabase
-          .from('users')
-          .select('*')
-          .or(`email_normalized.eq.${normalized},email.ilike.${normalized}`)
-          .limit(1)
-          .maybeSingle();
-
-        if (!error && data) {
-          user = data.data || data;
-          user.email_normalized = normalized;
-          user.email = normalized;
-          memoryStore.users.push(user);
-        }
-      } catch (err) {
-        logger.warn('[UserService] Supabase user lookup error:', err.message);
+    if ((!user || !user.password) && isSupabaseConfigured && supabase) {
+      const sbUser = await this.findUserInSupabase('email', normalized, { ilike: true });
+      if (sbUser) {
+        user = sbUser;
       }
     }
 
@@ -209,14 +280,11 @@ export class UserService {
   static async findUserById(id) {
     if (!id) return null;
     let user = memoryStore.users.find((u) => u.id === id);
-    if (!user && isSupabaseConfigured && supabase) {
-      try {
-        const { data } = await supabase.from('users').select('*').eq('id', id).maybeSingle();
-        if (data) {
-          user = data.data || data;
-          memoryStore.users.push(user);
-        }
-      } catch {}
+    if ((!user || !user.password) && isSupabaseConfigured && supabase) {
+      const sbUser = await this.findUserInSupabase('id', id);
+      if (sbUser) {
+        user = sbUser;
+      }
     }
     return user || null;
   }
@@ -340,12 +408,13 @@ export class UserService {
       };
 
       if (isSupabaseConfigured && supabase) {
-        let { error: dbError } = await supabase.from('users').upsert(newUser, { onConflict: 'email' });
-        if (dbError && ['PGRST205', 'PGRST204', '42703'].includes(dbError.code)) {
-          const profileResult = await supabase.from('profiles').upsert(newUser, { onConflict: 'email' });
-          dbError = profileResult.error;
-        }
-        if (dbError) {
+        const supabaseUserRow = this.buildUserSupabaseRow(newUser);
+        try {
+          await persistRecordToSupabase('users', supabaseUserRow, {
+            onConflict: 'email',
+            fallbackTable: 'profiles',
+          });
+        } catch (dbError) {
           if (dbError.code === '23505' || dbError.message?.includes('duplicate key') || dbError.message?.includes('unique constraint')) {
             const error = new Error('This email is already registered to another person.');
             error.statusCode = 409;
@@ -587,13 +656,14 @@ export class UserService {
 
       // Persist batch to Supabase PostgreSQL safely
       if (isSupabaseConfigured && supabase && preparedBatch.length > 0) {
+        const preparedRows = preparedBatch.map((studentRecord) => this.buildUserSupabaseRow(studentRecord));
         let { error: upsertErr } = await supabase
           .from('users')
-          .upsert(preparedBatch, { onConflict: 'email' });
+          .upsert(preparedRows, { onConflict: 'email' });
         if (upsertErr && ['PGRST205', 'PGRST204', '42703'].includes(upsertErr.code)) {
           const profileResult = await supabase
             .from('profiles')
-            .upsert(preparedBatch, { onConflict: 'email' });
+            .upsert(preparedRows, { onConflict: 'email' });
           upsertErr = profileResult.error;
         }
         if (upsertErr) {
@@ -651,8 +721,8 @@ export class UserService {
 
     // Helper to normalize user fields
     const normalizeUser = (u) => {
-      const unpacked = u.data && typeof u.data === 'object' ? { ...u.data, ...u } : u;
-      const { password: _, ...safe } = unpacked;
+      const unpacked = unpackSupabaseRow(u);
+      const { password: _, rawPassword: __, tempPassword: ___, ...safe } = unpacked;
       const rawReg = safe.register_number ?? safe.registerNumber ?? safe.registerNo ?? safe.rollNumber;
       const reg = rawReg !== undefined && rawReg !== null ? String(rawReg).trim() : '';
       const canonicalClassIds = Array.isArray(u.class_ids)

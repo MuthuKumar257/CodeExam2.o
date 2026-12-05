@@ -1030,3 +1030,20 @@ export async function createStudentApi(student: {
   });
 }
 
+export async function createUserApi(user: {
+  name: string;
+  email: string;
+  registerNumber?: string;
+  employeeId?: string;
+  department?: string;
+  password?: string;
+  role?: string;
+  institution_id?: string;
+  [key: string]: any;
+}): Promise<any> {
+  return request('/api/users', {
+    method: 'POST',
+    body: JSON.stringify(user),
+  });
+}
+

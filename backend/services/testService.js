@@ -1,4 +1,4 @@
-import { memoryStore, supabase, isSupabaseConfigured } from './supabaseService.js';
+import { memoryStore, supabase, isSupabaseConfigured, persistRecordToSupabase, unpackSupabaseRow, savePersistentStore } from './supabaseService.js';
 import { QuestionService, sanitizeQuestionForRole } from './questionService.js';
 import { getAuthoritativeAssessmentMaxMarks, roundMarks } from './scoringService.js';
 import {
@@ -95,16 +95,7 @@ export class TestService {
         const { data, count, error } = await query.range(from, to);
         if (!error && Array.isArray(data) && data.length > 0) {
           const total = count ?? data.length;
-          const unpackedData = data.map((row) => {
-            const base = row.data && typeof row.data === 'object' ? { ...row.data, ...row } : { ...row };
-            if (base.faculty_id && !base.facultyId) base.facultyId = base.faculty_id;
-            if (base.facultyId && !base.faculty_id) base.faculty_id = base.facultyId;
-            if (base.class_id && !base.classId) base.classId = base.class_id;
-            if (base.classId && !base.class_id) base.class_id = base.classId;
-            if (base.duration_minutes && !base.durationMinutes) base.durationMinutes = base.duration_minutes;
-            if (base.durationMinutes && !base.duration_minutes) base.duration_minutes = base.durationMinutes;
-            return base;
-          });
+          const unpackedData = data.map(unpackSupabaseRow);
           return {
             data: unpackedData,
             pagination: {
@@ -122,16 +113,7 @@ export class TestService {
 
     const total = tests.length;
     const startIndex = (page - 1) * limit;
-    const paginated = tests.slice(startIndex, startIndex + limit).map((row) => {
-      const base = row.data && typeof row.data === 'object' ? { ...row.data, ...row } : { ...row };
-      if (base.faculty_id && !base.facultyId) base.facultyId = base.faculty_id;
-      if (base.facultyId && !base.faculty_id) base.faculty_id = base.facultyId;
-      if (base.class_id && !base.classId) base.classId = base.class_id;
-      if (base.classId && !base.class_id) base.class_id = base.classId;
-      if (base.duration_minutes && !base.durationMinutes) base.durationMinutes = base.duration_minutes;
-      if (base.durationMinutes && !base.duration_minutes) base.duration_minutes = base.durationMinutes;
-      return base;
-    });
+    const paginated = tests.slice(startIndex, startIndex + limit).map(unpackSupabaseRow);
 
     return {
       data: paginated,
@@ -150,13 +132,7 @@ export class TestService {
       try {
         const { data } = await supabase.from('assessments').select('*').eq('id', id).maybeSingle();
         if (data) {
-          test = data.data && typeof data.data === 'object' ? { ...data.data, ...data } : data;
-          if (test.faculty_id && !test.facultyId) test.facultyId = test.faculty_id;
-          if (test.facultyId && !test.faculty_id) test.faculty_id = test.facultyId;
-          if (test.class_id && !test.classId) test.classId = test.class_id;
-          if (test.classId && !test.class_id) test.class_id = test.classId;
-          if (test.duration_minutes && !test.durationMinutes) test.durationMinutes = test.duration_minutes;
-          if (test.durationMinutes && !test.duration_minutes) test.duration_minutes = test.durationMinutes;
+          test = unpackSupabaseRow(data);
           memoryStore.tests.push(test);
         }
       } catch {}
@@ -300,7 +276,17 @@ export class TestService {
       false
     );
 
+    const { data: _ignoreNestedData, ...cleanInputData } = data || {};
+    const assignedClassIds = Array.isArray(data.assignedClassIds ?? data.assigned_class_ids)
+      ? (data.assignedClassIds ?? data.assigned_class_ids)
+      : (data.classId || data.class_id ? [data.classId || data.class_id] : []);
+    const candidateIds = Array.isArray(data.candidateIds ?? data.candidate_ids)
+      ? (data.candidateIds ?? data.candidate_ids)
+      : [];
+    const negativeMarking = Number(data.negativeMarking ?? data.negative_marking ?? 0) || 0;
+
     const newTest = {
+      ...cleanInputData,
       id,
       title: data.title || 'Untitled Assessment',
       description: data.description || '',
@@ -311,6 +297,13 @@ export class TestService {
       startTime,
       end_time: endTime,
       endTime,
+      assignedClassIds,
+      assigned_class_ids: assignedClassIds,
+      candidateIds,
+      candidate_ids: candidateIds,
+      ...(data.classId || data.class_id ? { classId: data.classId || data.class_id, class_id: data.classId || data.class_id } : {}),
+      negativeMarking,
+      negative_marking: negativeMarking,
       randomize_questions: allocCfg.randomizeQuestions,
       randomizeQuestions: allocCfg.randomizeQuestions,
       easy_count: allocCfg.easyCount,
@@ -348,6 +341,7 @@ export class TestService {
         showResultsToStudents: resultsPublished,
       },
       faculty_id: facultyId,
+      facultyId,
       faculty_name: data.faculty_name || facultyName,
       status: statusUpper,
       question_ids: questionIds,
@@ -358,51 +352,67 @@ export class TestService {
       updated_at: new Date().toISOString(),
     };
 
-    memoryStore.tests.unshift(newTest);
+    // Guard against duplicate creation when an explicit ID already exists
+    if (data.id) {
+      const existingIdx = memoryStore.tests.findIndex((t) => String(t.id) === String(data.id) && !t.is_deleted);
+      if (existingIdx !== -1) {
+        return this.updateTest(data.id, data);
+      }
+    }
+
+    const dbRow = {
+      id: newTest.id,
+      title: newTest.title,
+      description: newTest.description || '',
+      instructions: newTest.instructions || '',
+      duration_minutes: Number(newTest.duration_minutes || newTest.durationMinutes || 60),
+      start_time: newTest.start_time || newTest.startTime || new Date().toISOString(),
+      end_time: newTest.end_time || newTest.endTime || null,
+      maximum_marks: Number(newTest.total_marks || newTest.totalMarks || 100),
+      status: newTest.status || 'ACTIVE',
+      faculty_id: newTest.faculty_id || 'usr-faculty-01',
+      results_published: resultsPublished,
+      randomize_questions: newTest.randomize_questions,
+      easy_count: newTest.easy_count,
+      medium_count: newTest.medium_count,
+      hard_count: newTest.hard_count,
+      total_questions_count: newTest.total_questions_count,
+      question_pool_ids: newTest.question_pool_ids,
+      questions_per_candidate: newTest.questions_per_candidate,
+      allowed_languages: newTest.allowed_languages || ['javascript', 'python', 'cpp', 'java'],
+      data: newTest,
+      is_deleted: false,
+      updated_at: new Date().toISOString(),
+    };
 
     if (isSupabaseConfigured && supabase) {
-      const dbRow = {
-        id: newTest.id,
-        title: newTest.title,
-        description: newTest.description || '',
-        instructions: newTest.instructions || '',
-        duration_minutes: Number(newTest.duration_minutes || newTest.durationMinutes || 60),
-        start_time: newTest.start_time || newTest.startTime || new Date().toISOString(),
-        end_time: newTest.end_time || newTest.endTime || null,
-        maximum_marks: Number(newTest.total_marks || newTest.totalMarks || 100),
-        status: newTest.status || 'ACTIVE',
-        faculty_id: newTest.faculty_id || 'usr-faculty-01',
-        results_published: resultsPublished,
-        randomize_questions: newTest.randomize_questions,
-        easy_count: newTest.easy_count,
-        medium_count: newTest.medium_count,
-        hard_count: newTest.hard_count,
-        total_questions_count: newTest.total_questions_count,
-        question_pool_ids: newTest.question_pool_ids,
-        questions_per_candidate: newTest.questions_per_candidate,
-        allowed_languages: newTest.allowed_languages || ['javascript', 'python', 'cpp', 'java'],
-        data: newTest,
-        updated_at: new Date().toISOString(),
-      };
+      await persistRecordToSupabase('assessments', dbRow, { onConflict: 'id', fallbackTable: 'tests' });
+      // Best-effort mirror to legacy `tests` table if provisioned
       try {
-        await supabase.from('assessments').upsert(dbRow);
-      } catch (err) {
-        logger.warn('Supabase create assessment fallback:', err.message);
-      }
-      try {
-        await supabase.from('tests').upsert(dbRow);
+        await persistRecordToSupabase('tests', dbRow, { onConflict: 'id' });
       } catch {}
     }
+
+    memoryStore.tests.unshift(newTest);
+    savePersistentStore(true);
 
     return newTest;
   }
 
   static async updateTest(id, data) {
-    const index = memoryStore.tests.findIndex((t) => t.id === id && !t.is_deleted);
+    let index = memoryStore.tests.findIndex((t) => String(t.id) === String(id) && !t.is_deleted);
+    if (index === -1 && isSupabaseConfigured && supabase) {
+      const { data: sbRow } = await supabase.from('assessments').select('*').eq('id', id).maybeSingle();
+      if (sbRow && !sbRow.is_deleted) {
+        memoryStore.tests.push(unpackSupabaseRow(sbRow));
+        index = memoryStore.tests.length - 1;
+      }
+    }
     if (index === -1) return null;
 
     const current = memoryStore.tests[index];
-    const mergedCandidate = { ...current, ...data, id };
+    const { data: _nestedData, ...cleanPatch } = data || {};
+    const mergedCandidate = { ...current, ...cleanPatch, id };
     const statusUpper = String(mergedCandidate.status || 'ACTIVE').toUpperCase();
     const allocCfg = getAssessmentAllocationConfig(mergedCandidate);
     if (statusUpper !== 'DRAFT') {
@@ -485,18 +495,22 @@ export class TestService {
         questions_per_candidate: updated.questions_per_candidate,
         allowed_languages: updated.allowed_languages || ['javascript', 'python', 'cpp', 'java'],
         data: updated,
+        is_deleted: Boolean(updated.is_deleted),
         updated_at: new Date().toISOString(),
       };
       try {
-        await supabase.from('assessments').update(dbRow).eq('id', id);
+        await persistRecordToSupabase('assessments', dbRow, { onConflict: 'id', fallbackTable: 'tests' });
+        try {
+          await persistRecordToSupabase('tests', dbRow, { onConflict: 'id' });
+        } catch {}
       } catch (err) {
-        logger.warn('Supabase update assessment fallback:', err.message);
+        // Roll back memoryStore so RAM never diverges from persistent DB on failure
+        memoryStore.tests[index] = current;
+        throw err;
       }
-      try {
-        await supabase.from('tests').update(dbRow).eq('id', id);
-      } catch {}
     }
 
+    savePersistentStore(true);
     return updated;
   }
 

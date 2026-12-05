@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { memoryStore, supabase, isSupabaseConfigured } from '../services/supabaseService.js';
+import { memoryStore, supabase, isSupabaseConfigured, persistRecordToSupabase, unpackSupabaseRow, savePersistentStore } from '../services/supabaseService.js';
 import { sendError, sendSuccess } from '../utils/response.js';
 import { broadcastDatabaseUpdate } from '../websocket/testSocket.js';
 import { authenticate, optionalAuthenticate } from '../middleware/authMiddleware.js';
@@ -358,17 +358,7 @@ async function readTable(table, fallback = []) {
   return Array.isArray(data) ? data : fallback;
 }
 
-function unpackRow(row) {
-  if (!row || typeof row !== 'object') return row;
-  const unpacked = row.data && typeof row.data === 'object' ? { ...row.data, ...row } : { ...row };
-  if (unpacked.faculty_id && !unpacked.facultyId) unpacked.facultyId = unpacked.faculty_id;
-  if (unpacked.facultyId && !unpacked.faculty_id) unpacked.faculty_id = unpacked.facultyId;
-  if (unpacked.class_id && !unpacked.classId) unpacked.classId = unpacked.class_id;
-  if (unpacked.classId && !unpacked.class_id) unpacked.class_id = unpacked.classId;
-  if (unpacked.duration_minutes && !unpacked.durationMinutes) unpacked.durationMinutes = unpacked.duration_minutes;
-  if (unpacked.durationMinutes && !unpacked.duration_minutes) unpacked.duration_minutes = unpacked.durationMinutes;
-  return unpacked;
-}
+const unpackRow = unpackSupabaseRow;
 
 router.get('/all', optionalAuthenticate, async (req, res, next) => {
   try {
@@ -662,63 +652,95 @@ router.post('/save', authenticate, async (req, res, next) => {
       };
     }
 
+    // Merge partial updates with existing record so updates never accidentally wipe
+    // existing questions, assignments, schedules, passwords, or allocations.
+    if (config.memoryKey && Array.isArray(memoryStore[config.memoryKey])) {
+      const existingRec = memoryStore[config.memoryKey].find((rec) => String(rec.id) === String(id));
+      const { data: _nestedData, ...cleanPayload } = payloadToSave || {};
+      if (['users', 'students', 'faculty'].includes(table)) {
+        delete cleanPayload.password;
+        delete cleanPayload.rawPassword;
+        delete cleanPayload.tempPassword;
+      }
+      if (existingRec && ['assessments', 'tests', 'questions', 'classes', 'attempts', 'sessions', 'users', 'students', 'faculty'].includes(table)) {
+        payloadToSave = {
+          ...existingRec,
+          ...cleanPayload,
+          id,
+          ...((existingRec.securitySettings || cleanPayload.securitySettings) && (table === 'assessments' || table === 'tests')
+            ? {
+                securitySettings: {
+                  ...(existingRec.securitySettings || {}),
+                  ...(cleanPayload.securitySettings || {}),
+                },
+              }
+            : {}),
+        };
+      } else {
+        payloadToSave = { ...cleanPayload, id };
+      }
+    }
+
     let supabaseStatus = null;
     let supabaseError = null;
     let supabaseWarning = null;
 
     if (isSupabaseConfigured && supabase) {
-      let rowToUpsert = buildSupabaseRow(table, id, payloadToSave);
-      let { error } = await supabase
-        .from(config.supabaseTable)
-        .upsert(rowToUpsert, { onConflict: 'id' });
+      const rowToUpsert = buildSupabaseRow(table, id, payloadToSave);
+      const fallbackTable =
+        table === 'assessments' ? 'tests' : (table === 'sessions' || table === 'attempts') ? 'sessions' : null;
 
-      // Gracefully strip newer optional schema columns if the live Supabase instance
-      // has not executed the latest additive SQL migration yet (PGRST204 / 42703).
-      let stripAttempts = 0;
-      while (error && ['PGRST204', '42703'].includes(error.code) && stripAttempts < 8) {
-        stripAttempts += 1;
-        const msg = String(error.message || '');
-        const colMatch =
-          msg.match(/Could not find the '([^']+)' column/i) ||
-          msg.match(/column "([^"]+)" of relation/i);
-        const missingCol = colMatch?.[1];
-        if (!missingCol || !(missingCol in rowToUpsert) || ['id', 'data'].includes(missingCol)) {
-          break;
+      try {
+        await persistRecordToSupabase(config.supabaseTable, rowToUpsert, {
+          onConflict: 'id',
+          fallbackTable,
+        });
+        if (table === 'assessments') {
+          try {
+            await persistRecordToSupabase('tests', rowToUpsert, { onConflict: 'id' });
+          } catch {}
         }
-        const nextRow = { ...rowToUpsert };
-        delete nextRow[missingCol];
-        rowToUpsert = nextRow;
-        const retryRes = await supabase
-          .from(config.supabaseTable)
-          .upsert(rowToUpsert, { onConflict: 'id' });
-        error = retryRes.error;
-      }
-
-      // If email uniqueness conflicted across IDs on `users`, update by email instead of 500
-      if (error && config.supabaseTable === 'users' && error.code === '23505' && rowToUpsert.email) {
-        const { id: _id, ...updatePayload } = rowToUpsert;
-        const emailRetry = await supabase
-          .from('users')
-          .update(updatePayload)
-          .eq('email', rowToUpsert.email);
-        error = emailRetry.error;
-      }
-
-      if (error) {
-        logger.warn(`Supabase upsert warning on table "${config.supabaseTable}": ${error.message}`);
-        if (['users', 'students', 'classes', 'departments'].includes(table)) {
-          const errStatus = error.code === '23505' ? 409 : 500;
-          return sendError(res, `Database save failed: ${error.message}`, errStatus, error.code || 'SUPABASE_UPSERT_FAILED');
+        if (table === 'questions' && payloadToSave) {
+          const rawCases = Array.isArray(payloadToSave.testcases)
+            ? payloadToSave.testcases
+            : Array.isArray(payloadToSave.testCases)
+            ? payloadToSave.testCases
+            : [
+                ...(Array.isArray(payloadToSave.sampleTestCases) ? payloadToSave.sampleTestCases.map((tc, i) => ({ ...tc, id: tc.id || `tc-sample-${id}-${i}`, is_hidden: false })) : []),
+                ...(Array.isArray(payloadToSave.hiddenTestCases) ? payloadToSave.hiddenTestCases.map((tc, i) => ({ ...tc, id: tc.id || `tc-hidden-${id}-${i}`, is_hidden: true })) : []),
+              ];
+          for (let idx = 0; idx < rawCases.length; idx++) {
+            const tc = rawCases[idx];
+            const tcId = tc.id || `tc-${id}-${idx}`;
+            const markVal = tc.marks ?? tc.points;
+            const tcRow = {
+              id: tcId,
+              question_id: id,
+              input: String(tc.input ?? ''),
+              expected_output: String(tc.expectedOutput ?? tc.expected_output ?? tc.output ?? ''),
+              is_hidden: Boolean(tc.isPublic === false || tc.is_hidden),
+              ...(markVal !== undefined && markVal !== null && markVal !== ''
+                ? { marks: Number(markVal), weight: Number(markVal) }
+                : { weight: 1.0 }),
+              data: tc,
+            };
+            await persistRecordToSupabase('testcases', tcRow, { onConflict: 'id', fallbackTable: 'test_cases' });
+          }
         }
-        supabaseStatus = 500;
-        supabaseError = { code: error.code, message: error.message };
-        supabaseWarning = `Supabase write failed: ${error.message}`;
-      } else {
         supabaseStatus = 200;
+      } catch (persistErr) {
+        logger.error(`[DB] Persistent Supabase save failed on "${config.supabaseTable}" (${id}): ${persistErr.message}`);
+        return sendError(
+          res,
+          `Database save failed: ${persistErr.message}`,
+          persistErr.statusCode || 500,
+          persistErr.code || 'SUPABASE_UPSERT_FAILED'
+        );
       }
     }
 
     const saved = saveInMemory(table, id, payloadToSave, config);
+    savePersistentStore(true);
 
     broadcastDatabaseUpdate({ table, id: String(id), data: saved, action: 'save' });
     const safeSaved = sanitizeSavedRecord(table, saved);

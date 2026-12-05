@@ -49,20 +49,24 @@ export class AuthController {
         });
       }
 
-      // 5. Query Supabase database directly if not in memory
-      if (!user && isSupabaseConfigured && supabase) {
-        try {
-          const { data } = await supabase
-            .from('users')
-            .select('*')
-            .or(`email.ilike.${rawIdentifier},register_number.ilike.${rawIdentifier},id.eq.${rawIdentifier}`)
-            .limit(1)
-            .maybeSingle();
-          if (data) {
-            user = data.data && typeof data.data === 'object' ? { ...data.data, ...data } : data;
-            memoryStore.users.push(user);
-          }
-        } catch {}
+      // 5. Query Supabase database directly if not in memory, or refresh if cached copy lacks password hash
+      if ((!user || !user.password) && isSupabaseConfigured && supabase) {
+        let refreshed = null;
+        if (user?.id) {
+          refreshed = await UserService.findUserInSupabase('id', user.id);
+        }
+        if (!refreshed && (user?.email || normalizedEmail)) {
+          refreshed = await UserService.findUserInSupabase('email', user?.email || normalizedEmail, { ilike: true });
+        }
+        if (!refreshed && !user) {
+          refreshed = await UserService.findUserInSupabase('register_number', rawIdentifier, { ilike: true });
+        }
+        if (!refreshed && !user) {
+          refreshed = await UserService.findUserInSupabase('id', rawIdentifier);
+        }
+        if (refreshed) {
+          user = refreshed;
+        }
       }
 
       let isAuthenticated = false;
@@ -107,7 +111,17 @@ export class AuthController {
       if (supabaseAuthUser && !user.auth_user_id) {
         user.auth_user_id = supabaseAuthUser.id;
         if (isSupabaseConfigured && supabase && user.id) {
-          supabase.from('users').update({ auth_user_id: supabaseAuthUser.id, updated_at: new Date().toISOString() }).eq('id', user.id).catch(() => {});
+          const { error: linkErr } = await supabase
+            .from('users')
+            .update({ auth_user_id: supabaseAuthUser.id, updated_at: new Date().toISOString() })
+            .eq('id', user.id);
+          if (linkErr?.code === 'PGRST205') {
+            await supabase
+              .from('profiles')
+              .update({ auth_user_id: supabaseAuthUser.id, updated_at: new Date().toISOString() })
+              .eq('id', user.id)
+              .catch(() => {});
+          }
         }
       }
 

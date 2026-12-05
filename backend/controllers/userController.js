@@ -1,6 +1,13 @@
 import bcrypt from 'bcryptjs';
 import { UserService } from '../services/userService.js';
-import { memoryStore, supabase, isSupabaseConfigured } from '../services/supabaseService.js';
+import {
+  memoryStore,
+  supabase,
+  isSupabaseConfigured,
+  persistRecordToSupabase,
+  unpackSupabaseRow,
+  savePersistentStore,
+} from '../services/supabaseService.js';
 import { sendSuccess, sendPaginated, sendError } from '../utils/response.js';
 import { broadcastDatabaseUpdate } from '../websocket/testSocket.js';
 import { logger } from '../utils/logger.js';
@@ -128,9 +135,16 @@ export class UserController {
         );
       }
 
+      const {
+        password: _ignorePass,
+        rawPassword: _ignoreRawPass,
+        tempPassword: _ignoreTempPass,
+        ...sanitizedBody
+      } = req.body || {};
+
       const updated = {
         ...existing,
-        ...req.body,
+        ...sanitizedBody,
         id: userId,
         register_number: regVal,
         registerNumber: regVal,
@@ -139,15 +153,15 @@ export class UserController {
       };
 
       if (isSupabaseConfigured && supabase) {
-        let { error: dbError } = await supabase.from('users').update(updated).eq('id', userId);
-        if (dbError && ['PGRST205', 'PGRST204', '42703'].includes(dbError.code)) {
-          const profileResult = await supabase.from('profiles').update(updated).eq('id', userId);
-          dbError = profileResult.error;
-        }
-        if (dbError) throw dbError;
+        const supabaseRow = UserService.buildUserSupabaseRow(updated);
+        await persistRecordToSupabase('users', supabaseRow, {
+          onConflict: 'id',
+          fallbackTable: 'profiles',
+        });
       }
 
       memoryStore.users[index] = updated;
+      savePersistentStore();
       const safeUser = sanitizeUser(updated);
       broadcastDatabaseUpdate({ table: 'users', id: userId, data: safeUser, action: 'save' });
       return sendSuccess(res, safeUser, 'User updated successfully.');
@@ -184,7 +198,7 @@ export class UserController {
         try {
           const { data, error } = await supabase.from('users').select('*').eq('id', userId).maybeSingle();
           if (!error && data) {
-            targetUser = data.data || data;
+            targetUser = unpackSupabaseRow(data);
           }
         } catch (sbLookupErr) {
           logger.warn(`[UserController] [${requestId}] Supabase lookup before delete notice: ${sbLookupErr?.message}`);
@@ -286,11 +300,9 @@ export class UserController {
       let index = memoryStore.users.findIndex((u) => String(u.id) === String(userId));
       if (index === -1 && isSupabaseConfigured && supabase) {
         try {
-          const { data: sbUser } = await supabase.from('users').select('*').eq('id', userId).maybeSingle();
-          if (sbUser) {
-            const unpacked = sbUser.data && typeof sbUser.data === 'object' ? { ...sbUser.data, ...sbUser } : sbUser;
-            memoryStore.users.push(unpacked);
-            index = memoryStore.users.length - 1;
+          const loaded = await UserService.findUserById(userId);
+          if (loaded) {
+            index = memoryStore.users.findIndex((u) => String(u.id) === String(userId));
           }
         } catch {}
       }
@@ -303,21 +315,44 @@ export class UserController {
       const defaultPass = upperRole === 'FACULTY' ? 'Faculty@123' : upperRole === 'ADMIN' ? 'Admin@123' : 'Student@123';
       const newPassword = req.body.password || req.body.newPassword || defaultPass;
       const hashedPassword = await bcrypt.hash(newPassword, 10);
+      const updatedAt = new Date().toISOString();
 
       delete memoryStore.users[index].rawPassword;
       delete memoryStore.users[index].tempPassword;
       memoryStore.users[index].password = hashedPassword;
-      memoryStore.users[index].updated_at = new Date().toISOString();
+      memoryStore.users[index].updated_at = updatedAt;
 
       if (isSupabaseConfigured && supabase) {
         try {
           if (user.auth_user_id && supabase.auth?.admin?.updateUserById) {
             await supabase.auth.admin.updateUserById(user.auth_user_id, { password: newPassword });
+          } else if (!user.auth_user_id && user.email && supabase.auth?.admin?.createUser) {
+            const { data: sbCreated } = await supabase.auth.admin.createUser({
+              email: UserService.normalizeEmail(user.email),
+              password: newPassword,
+              email_confirm: true,
+              user_metadata: {
+                name: user.name || '',
+                role: upperRole,
+              },
+            });
+            if (sbCreated?.user?.id) {
+              memoryStore.users[index].auth_user_id = sbCreated.user.id;
+            }
           }
-          await supabase.from('users').update({ password: hashedPassword, updated_at: new Date().toISOString() }).eq('id', userId);
         } catch {}
+        const updatePayload = {
+          password: hashedPassword,
+          ...(memoryStore.users[index].auth_user_id ? { auth_user_id: memoryStore.users[index].auth_user_id } : {}),
+          updated_at: updatedAt,
+        };
+        const { error: uErr } = await supabase.from('users').update(updatePayload).eq('id', userId);
+        if (uErr?.code === 'PGRST205') {
+          await supabase.from('profiles').update(updatePayload).eq('id', userId);
+        }
       }
 
+      savePersistentStore();
       return sendSuccess(res, { id: userId, reset: true }, 'Password reset successfully.');
     } catch (err) {
       next(err);
@@ -330,7 +365,20 @@ export class UserController {
   static async updatePassword(req, res, next) {
     try {
       const userId = req.params.id;
-      const index = memoryStore.users.findIndex((u) => u.id === userId);
+      const actorRole = String(req.user?.role || '').toUpperCase();
+      if (!req.user || (String(req.user.id) !== String(userId) && !['ADMIN', 'FACULTY'].includes(actorRole))) {
+        return sendError(res, 'You do not have permission to update this user password.', 403, 'FORBIDDEN', req.requestId);
+      }
+
+      let index = memoryStore.users.findIndex((u) => String(u.id) === String(userId));
+      if (index === -1 && isSupabaseConfigured && supabase) {
+        try {
+          const loaded = await UserService.findUserById(userId);
+          if (loaded) {
+            index = memoryStore.users.findIndex((u) => String(u.id) === String(userId));
+          }
+        } catch {}
+      }
       if (index === -1) {
         return sendError(res, 'User not found.', 404, 'NOT_FOUND', req.requestId);
       }
@@ -341,10 +389,12 @@ export class UserController {
       }
 
       const hashedPassword = await bcrypt.hash(newPassword, 10);
+      const updatedAt = new Date().toISOString();
       delete memoryStore.users[index].rawPassword;
       delete memoryStore.users[index].tempPassword;
       memoryStore.users[index].password = hashedPassword;
-      memoryStore.users[index].updated_at = new Date().toISOString();
+      memoryStore.users[index].mustChangePassword = false;
+      memoryStore.users[index].updated_at = updatedAt;
 
       if (isSupabaseConfigured && supabase) {
         try {
@@ -352,10 +402,20 @@ export class UserController {
           if (authUid && supabase.auth?.admin?.updateUserById) {
             await supabase.auth.admin.updateUserById(authUid, { password: newPassword });
           }
-          await supabase.from('users').update({ password: hashedPassword, updated_at: new Date().toISOString() }).eq('id', userId);
         } catch {}
+        const { error: uErr } = await supabase
+          .from('users')
+          .update({ password: hashedPassword, updated_at: updatedAt })
+          .eq('id', userId);
+        if (uErr?.code === 'PGRST205') {
+          await supabase
+            .from('profiles')
+            .update({ password: hashedPassword, updated_at: updatedAt })
+            .eq('id', userId);
+        }
       }
 
+      savePersistentStore();
       return sendSuccess(res, { id: userId }, 'Password updated successfully.');
     } catch (err) {
       next(err);

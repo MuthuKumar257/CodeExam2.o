@@ -127,7 +127,7 @@ import {
   fetchAndSyncAllData,
   refreshStudentsFromDatabase,
 } from './services/firebase';
-import { resetUserPasswordApi, bulkImportStudentsApi, createStudentApi } from './services/api';
+import { resetUserPasswordApi, bulkImportStudentsApi, createStudentApi, createUserApi } from './services/api';
 import { RestartTestOptions } from './components/common/RestartTestModal';
 
 export default function App() {
@@ -842,35 +842,46 @@ export default function App() {
   }) => {
     try {
       let uid = `user-${Date.now()}`;
-      const defaultPass = userData.role === 'FACULTY' ? 'Faculty@123' : userData.role === 'CANDIDATE' ? 'Student@123' : 'admin@123';
+      const upperRole = String(userData.role || 'CANDIDATE').toUpperCase();
+      const defaultPass = upperRole === 'FACULTY' ? 'Faculty@123' : (upperRole === 'CANDIDATE' || upperRole === 'STUDENT') ? 'Student@123' : 'Admin@123';
       
       // Enforce One Student One Class rule
-      const candidateClassIds = userData.role === 'CANDIDATE' && userData.classIds && userData.classIds.length > 0
+      const candidateClassIds = (upperRole === 'CANDIDATE' || upperRole === 'STUDENT') && userData.classIds && userData.classIds.length > 0
         ? [userData.classIds[0]]
-        : userData.role === 'CANDIDATE'
+        : (upperRole === 'CANDIDATE' || upperRole === 'STUDENT')
         ? []
         : userData.classIds || [];
 
-      if (userData.role === 'CANDIDATE' || userData.role === 'STUDENT') {
-        try {
-          const apiRes = await createStudentApi({
-            name: userData.name,
-            email: userData.email,
-            registerNumber: userData.registerNumber,
-            role: 'STUDENT',
-            department: userData.department,
-            institution_id: userData.institutionId || currentUser?.institutionId || 'inst-1',
-            password: userData.password || defaultPass,
-          });
-          if (apiRes?.data?.id) {
-            uid = apiRes.data.id;
-          }
-        } catch (apiErr) {
-          console.warn('[handleAddUser] createStudentApi error/fallback:', apiErr);
+      let serverCreatedUser: any = null;
+      const createPayload = {
+        name: userData.name,
+        email: userData.email,
+        registerNumber: userData.registerNumber,
+        employeeId: userData.employeeId,
+        department: userData.department,
+        section: userData.section,
+        classIds: candidateClassIds,
+        institution_id: userData.institutionId || currentUser?.institutionId || 'inst-1',
+        password: userData.password || defaultPass,
+      };
+
+      try {
+        const apiRes = (upperRole === 'CANDIDATE' || upperRole === 'STUDENT')
+          ? await createStudentApi({ ...createPayload, role: 'STUDENT' })
+          : await createUserApi({ ...createPayload, role: upperRole });
+        serverCreatedUser = apiRes?.data || null;
+        if (serverCreatedUser?.id) {
+          uid = serverCreatedUser.id;
         }
+      } catch (apiErr: any) {
+        if (apiErr?.status && apiErr.status >= 400 && apiErr.status < 500) {
+          throw apiErr;
+        }
+        console.warn('[handleAddUser] API create fallback:', apiErr);
       }
 
       const newUser: User = {
+        ...(serverCreatedUser || {}),
         id: uid,
         name: userData.name,
         email: userData.email,
@@ -880,8 +891,7 @@ export default function App() {
         employeeId: userData.employeeId,
         department: userData.department,
         section: userData.section,
-        password: userData.password || defaultPass,
-        createdAt: new Date().toISOString(),
+        createdAt: serverCreatedUser?.created_at || new Date().toISOString(),
         status: 'ACTIVE',
         classIds: candidateClassIds,
       };

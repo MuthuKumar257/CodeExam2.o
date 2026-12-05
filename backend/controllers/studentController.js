@@ -1,5 +1,5 @@
 import { UserService } from '../services/userService.js';
-import { memoryStore, supabase, isSupabaseConfigured, savePersistentStore } from '../services/supabaseService.js';
+import { memoryStore, supabase, isSupabaseConfigured, savePersistentStore, persistRecordToSupabase } from '../services/supabaseService.js';
 import { sendSuccess, sendPaginated, sendError } from '../utils/response.js';
 import { broadcastDatabaseUpdate } from '../websocket/testSocket.js';
 
@@ -119,9 +119,16 @@ export class StudentController {
         regVal = raw !== undefined && raw !== null ? String(raw).trim() : '';
       }
 
+      const {
+        password: _ignorePass,
+        rawPassword: _ignoreRawPass,
+        tempPassword: _ignoreTempPass,
+        ...sanitizedBody
+      } = req.body || {};
+
       const updated = {
         ...memoryStore.users[index],
-        ...req.body,
+        ...sanitizedBody,
         id: req.params.id,
         register_number: regVal,
         registerNumber: regVal,
@@ -130,12 +137,11 @@ export class StudentController {
       };
 
       if (isSupabaseConfigured && supabase) {
-        let { error: dbError } = await supabase.from('users').update(updated).eq('id', req.params.id);
-        if (dbError && ['PGRST205', 'PGRST204', '42703'].includes(dbError.code)) {
-          const profileResult = await supabase.from('profiles').update(updated).eq('id', req.params.id);
-          dbError = profileResult.error;
-        }
-        if (dbError) throw dbError;
+        const supabaseRow = UserService.buildUserSupabaseRow(updated);
+        await persistRecordToSupabase('users', supabaseRow, {
+          onConflict: 'id',
+          fallbackTable: 'profiles',
+        });
       }
 
       memoryStore.users[index] = updated;

@@ -1,4 +1,4 @@
-import { memoryStore, supabase, isSupabaseConfigured } from './supabaseService.js';
+import { memoryStore, supabase, isSupabaseConfigured, unpackSupabaseRow } from './supabaseService.js';
 import { logger } from '../utils/logger.js';
 import { getAuthoritativeAssessmentMaxMarks, getAuthoritativeQuestionMaxMarks, roundMarks } from './scoringService.js';
 import { allocateQuestionsForStudent } from './allocationService.js';
@@ -141,7 +141,7 @@ export class SessionService {
       try {
         const { data } = await supabase.from('assessments').select('*').eq('id', testId).maybeSingle();
         if (data) {
-          test = data.data || data;
+          test = unpackSupabaseRow(data);
           memoryStore.tests.push(test);
         }
       } catch {}
