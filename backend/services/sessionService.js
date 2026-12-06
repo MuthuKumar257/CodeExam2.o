@@ -1,10 +1,28 @@
-import { memoryStore, supabase, isSupabaseConfigured, unpackSupabaseRow } from './supabaseService.js';
+import {
+  memoryStore,
+  supabase,
+  isSupabaseConfigured,
+  unpackSupabaseRow,
+  persistRecordToSupabase,
+  savePersistentStore,
+} from './supabaseService.js';
 import { logger } from '../utils/logger.js';
 import { getAuthoritativeAssessmentMaxMarks, getAuthoritativeQuestionMaxMarks, roundMarks } from './scoringService.js';
 import { allocateQuestionsForStudent } from './allocationService.js';
 import { sanitizeQuestionForRole } from './questionService.js';
 
 const GRACE_PERIOD_MS = 0;
+const inFlightSessionStarts = new Map();
+
+const COMPLETED_STATUS_SET = new Set([
+  'SUBMITTED',
+  'COMPLETED',
+  'AUTO_SUBMITTED',
+  'TERMINATED_MALPRACTICE',
+  'DISQUALIFIED',
+  'ENDED',
+  'CLOSED',
+]);
 
 function computeAuthoritativeSessionScore(session, test) {
   const allocatedIds =
@@ -61,6 +79,270 @@ export class SessionService {
     return new Date();
   }
 
+  static getEffectiveMaxAttempts(test = null) {
+    if (!test || typeof test !== 'object') return 1;
+    const rawMax = Number(test.max_attempts ?? test.maxAttempts ?? 1);
+    const parsedMax = Number.isFinite(rawMax) && rawMax >= 1 ? Math.floor(rawMax) : 1;
+    const allowRetake = Boolean(test.allowRetake ?? test.allow_retake ?? test.data?.allowRetake);
+    if (allowRetake && parsedMax <= 1) return 2;
+    return parsedMax;
+  }
+
+  static getCanonicalAttemptStatus(session, test = null) {
+    const testStatus = String(test?.status || '').trim().toUpperCase();
+    if (testStatus === 'CANCELLED') return 'cancelled';
+
+    if (!session) {
+      if (test && typeof test === 'object') {
+        const endRaw = test.end_time || test.endTime;
+        const endMs = endRaw ? new Date(endRaw).getTime() : 0;
+        const isTestClosed =
+          ['CLOSED', 'EXPIRED', 'ENDED'].includes(testStatus) ||
+          (Boolean(endMs) && Number.isFinite(endMs) && Date.now() >= endMs && testStatus !== 'PAUSED');
+        if (isTestClosed) return 'expired';
+      }
+      return 'not_started';
+    }
+
+    const statusCandidates = [
+      session.canonical_status,
+      session.status,
+      session.state,
+      session.attempt_status,
+      session.submissionStatus,
+    ]
+      .filter(Boolean)
+      .map((v) => String(v).trim().toUpperCase());
+
+    if (statusCandidates.includes('CANCELLED')) return 'cancelled';
+    if (
+      statusCandidates.includes('EXPIRED') &&
+      !statusCandidates.includes('SUBMITTED') &&
+      !statusCandidates.includes('COMPLETED') &&
+      !session.submitted_at
+    ) {
+      return 'expired';
+    }
+
+    const hasCompletionTimestamp = Boolean(
+      session.completed_at ||
+      session.completedAt ||
+      session.submitted_at ||
+      session.submissionTime
+    );
+    if (
+      hasCompletionTimestamp ||
+      statusCandidates.some((st) => COMPLETED_STATUS_SET.has(st) || st === 'TERMINATED')
+    ) {
+      return 'completed';
+    }
+
+    if (statusCandidates.some((st) => ['ACTIVE', 'IN_PROGRESS', 'ENVIRONMENT_CHECK', 'PAUSED'].includes(st))) {
+      return 'in_progress';
+    }
+
+    return 'not_started';
+  }
+
+  static normalizeSessionRecord(rawSession, test = null) {
+    if (!rawSession || typeof rawSession !== 'object') return rawSession;
+    const session = unpackSupabaseRow(rawSession);
+    const testId = session.test_id || session.assessmentId || session.assessment_id || '';
+    const studentId = session.student_id || session.candidateId || session.studentId || session.candidate_id || '';
+    const studentEmail = (session.student_email || session.candidateEmail || session.candidate_email || '').trim().toLowerCase() || undefined;
+    const attemptNumber = Math.max(1, Number(session.attempt_number || session.attemptNumber || 1));
+    const startedAt = session.started_at || session.start_time || session.startedAt || session.startTime || session.created_at;
+    const completedAt = session.completed_at || session.completedAt || session.submitted_at || session.submissionTime || null;
+    const submittedAt = session.submitted_at || session.completed_at || session.completedAt || session.submissionTime || null;
+
+    const canonicalStatus = this.getCanonicalAttemptStatus(session, test);
+    const rawUpperStatus = String(session.status || session.state || '').trim().toUpperCase();
+    const rawUpperAttemptStatus = String(session.attempt_status || session.submissionStatus || '').trim().toUpperCase();
+
+    const normalizedStatus =
+      canonicalStatus === 'completed'
+        ? (COMPLETED_STATUS_SET.has(rawUpperStatus) ? rawUpperStatus : 'SUBMITTED')
+        : canonicalStatus === 'expired'
+        ? 'EXPIRED'
+        : canonicalStatus === 'cancelled'
+        ? 'CANCELLED'
+        : 'ACTIVE';
+    const normalizedAttemptStatus =
+      canonicalStatus === 'completed'
+        ? (COMPLETED_STATUS_SET.has(rawUpperAttemptStatus) ? rawUpperAttemptStatus : normalizedStatus)
+        : canonicalStatus === 'expired'
+        ? 'AUTO_SUBMITTED'
+        : canonicalStatus === 'cancelled'
+        ? 'CANCELLED'
+        : 'IN_PROGRESS';
+
+    return {
+      ...session,
+      ...(rawSession.data && typeof rawSession.data === 'object' && !Array.isArray(rawSession.data)
+        ? { data: rawSession.data }
+        : {}),
+      test_id: testId,
+      assessment_id: testId,
+      assessmentId: testId,
+      student_id: studentId,
+      studentId,
+      candidateId: studentId,
+      candidate_id: studentId,
+      ...(studentEmail ? { student_email: studentEmail, candidateEmail: studentEmail } : {}),
+      attempt_number: attemptNumber,
+      attemptNumber,
+      status: normalizedStatus,
+      state: session.state && COMPLETED_STATUS_SET.has(String(session.state).toUpperCase()) ? String(session.state).toUpperCase() : normalizedStatus,
+      attempt_status: normalizedAttemptStatus,
+      submissionStatus: normalizedAttemptStatus,
+      canonical_status: canonicalStatus,
+      ...(startedAt ? { started_at: startedAt, start_time: startedAt, startedAt, startTime: startedAt } : {}),
+      ...(submittedAt ? { submitted_at: submittedAt, submissionTime: submittedAt } : {}),
+      ...(completedAt ? { completed_at: completedAt, completedAt } : {}),
+      ...(session.total_marks !== undefined || session.totalPoints !== undefined || session.total_points !== undefined
+        ? {
+            total_marks: Number(session.total_marks ?? session.totalPoints ?? session.total_points),
+            totalPoints: Number(session.total_marks ?? session.totalPoints ?? session.total_points),
+          }
+        : {}),
+    };
+  }
+
+  static buildSessionPersistenceRow(rawSession, targetTable = 'sessions') {
+    const normalized = this.normalizeSessionRecord(rawSession);
+    const { data: _rawNested, ...cleanData } = normalized;
+    const nowIso = new Date().toISOString();
+
+    const base = {
+      id: String(normalized.id),
+      assessment_id: normalized.assessmentId || normalized.test_id || null,
+      student_id: String(normalized.student_id || normalized.candidateId || ''),
+      status: normalized.status || 'ACTIVE',
+      started_at: normalized.started_at || nowIso,
+      completed_at: normalized.completed_at || null,
+      remaining_time: Number(normalized.remaining_time ?? normalized.timeLeftSec ?? 3600),
+      final_score: Number(normalized.final_score ?? normalized.score ?? 0),
+      total_points: Number(normalized.total_points ?? normalized.total_marks ?? normalized.totalPoints ?? 100),
+      warnings_count: Number(normalized.warnings_count ?? normalized.warningsCount ?? 0),
+      risk_score: Number(normalized.risk_score ?? normalized.riskScore ?? 0),
+      risk_category: normalized.risk_category || normalized.riskCategory || 'NORMAL',
+      data: cleanData,
+      created_at: normalized.created_at || normalized.started_at || nowIso,
+      updated_at: normalized.updated_at || nowIso,
+    };
+
+    if (targetTable === 'attempts') {
+      return {
+        ...base,
+        test_id: normalized.test_id || normalized.assessmentId || null,
+        student_email: normalized.student_email || normalized.candidateEmail || null,
+        attempt_number: Number(normalized.attempt_number || normalized.attemptNumber || 1),
+        attempt_status: normalized.attempt_status || 'IN_PROGRESS',
+        submitted_at: normalized.submitted_at || null,
+        ended_at: normalized.ended_at || normalized.completed_at || null,
+        percentage: Number(normalized.percentage ?? 0),
+        exit_reason: normalized.exit_reason || normalized.exitReason || null,
+      };
+    }
+
+    return {
+      ...base,
+      test_id: normalized.test_id || normalized.assessmentId || null,
+      attempt_number: Number(normalized.attempt_number || normalized.attemptNumber || 1),
+      student_email: normalized.student_email || normalized.candidateEmail || null,
+      candidate_id: normalized.candidateId || normalized.student_id || null,
+      candidate_name: normalized.candidateName || normalized.student_name || '',
+      candidate_email: normalized.candidateEmail || normalized.student_email || '',
+      candidate_register_no: normalized.candidateRegisterNo || normalized.candidate_register_no || '',
+      attempt_status: normalized.attempt_status || 'IN_PROGRESS',
+      last_heartbeat: normalized.last_heartbeat || nowIso,
+      last_seen_at: normalized.last_seen_at || nowIso,
+      submitted_at: normalized.submitted_at || null,
+      tab_switch_count: Number(normalized.tab_switch_count || 0),
+      copy_paste_count: Number(normalized.copy_paste_count || 0),
+      connection_status: normalized.connection_status || normalized.connectionStatus || 'connected',
+      allocated_question_ids: Array.isArray(normalized.allocated_question_ids) ? normalized.allocated_question_ids : [],
+      allocated_easy_count: Number(normalized.allocated_easy_count || 0),
+      allocated_medium_count: Number(normalized.allocated_medium_count || 0),
+      allocated_hard_count: Number(normalized.allocated_hard_count || 0),
+      allocation_status: normalized.allocation_status || 'PENDING',
+      allocated_at: normalized.allocated_at || null,
+      percentage: Number(normalized.percentage ?? 0),
+    };
+  }
+
+  static async persistSessionState(rawSession) {
+    const normalized = this.normalizeSessionRecord(rawSession);
+    const idx = memoryStore.sessions.findIndex((s) => String(s.id) === String(normalized.id));
+    if (idx === -1) {
+      memoryStore.sessions.unshift(normalized);
+    } else {
+      memoryStore.sessions[idx] = { ...memoryStore.sessions[idx], ...normalized };
+    }
+
+    if (isSupabaseConfigured && supabase) {
+      await persistRecordToSupabase(
+        'sessions',
+        this.buildSessionPersistenceRow(normalized, 'sessions'),
+        { onConflict: 'id' }
+      );
+      try {
+        await persistRecordToSupabase(
+          'attempts',
+          this.buildSessionPersistenceRow(normalized, 'attempts'),
+          { onConflict: 'id' }
+        );
+      } catch (attErr) {
+        logger.warn(`[SessionService] Secondary attempts table sync notice (${normalized.id}): ${attErr?.message}`);
+      }
+    }
+
+    savePersistentStore();
+    return idx === -1 ? memoryStore.sessions[0] : memoryStore.sessions[idx];
+  }
+
+  static matchesStudentSession(session, testId, studentId, normalizedEmail = '') {
+    const sTestId = String(session?.test_id || session?.assessmentId || session?.assessment_id || '').trim();
+    if (sTestId !== String(testId)) return false;
+    const sStudentId = String(session?.student_id || session?.candidateId || session?.studentId || '').trim();
+    if (studentId && sStudentId === String(studentId)) return true;
+    const sEmail = String(session?.student_email || session?.candidateEmail || '').trim().toLowerCase();
+    return Boolean(normalizedEmail && sEmail === normalizedEmail);
+  }
+
+  static async hydrateStudentTestSessions(testId, studentId, studentEmail = null) {
+    if (!isSupabaseConfigured || !supabase) return;
+    const normalizedEmail = (studentEmail || '').trim().toLowerCase();
+    const candidateRows = [];
+    for (const tableName of ['sessions', 'attempts']) {
+      try {
+        const colName = tableName === 'attempts' ? 'assessment_id' : 'test_id';
+        const { data } = await supabase.from(tableName).select('*').eq(colName, testId);
+        if (Array.isArray(data)) {
+          for (const row of data) {
+            const norm = this.normalizeSessionRecord(row);
+            if (this.matchesStudentSession(norm, testId, studentId, normalizedEmail)) {
+              candidateRows.push(norm);
+            }
+          }
+        }
+      } catch {}
+    }
+
+    for (const row of candidateRows) {
+      const idx = memoryStore.sessions.findIndex((s) => String(s.id) === String(row.id));
+      if (idx === -1) {
+        memoryStore.sessions.push(row);
+      } else {
+        const curCanonical = this.getCanonicalAttemptStatus(memoryStore.sessions[idx]);
+        const rowCanonical = this.getCanonicalAttemptStatus(row);
+        if (rowCanonical === 'completed' && curCanonical !== 'completed') {
+          memoryStore.sessions[idx] = { ...memoryStore.sessions[idx], ...row };
+        }
+      }
+    }
+  }
+
   static calculateRemainingSeconds(endTimeStr, currentTime = new Date()) {
     if (!endTimeStr) return 0;
     const endMs = new Date(endTimeStr).getTime();
@@ -78,51 +360,59 @@ export class SessionService {
   static async getSessionById(sessionId) {
     let session = memoryStore.sessions.find((s) => s.id === sessionId);
     if (!session && isSupabaseConfigured && supabase) {
-      try {
-        const { data, error } = await supabase.from('sessions').select('*').eq('id', sessionId).maybeSingle();
-        if (!error && data) {
-          session = data.data && typeof data.data === 'object' ? { ...data.data, ...data } : data;
-          memoryStore.sessions.push(session);
+      for (const tableName of ['sessions', 'attempts']) {
+        try {
+          const { data, error } = await supabase.from(tableName).select('*').eq('id', sessionId).maybeSingle();
+          if (!error && data) {
+            session = this.normalizeSessionRecord(data);
+            memoryStore.sessions.push(session);
+            break;
+          }
+        } catch (err) {
+          logger.warn(`Supabase getSessionById (${tableName}) error:`, err.message);
         }
-      } catch (err) {
-        logger.warn('Supabase getSessionById error:', err.message);
       }
     }
     if (!session) return null;
 
-    const remainingTime = this.calculateRemainingSeconds(session.end_time);
+    const normalized = this.normalizeSessionRecord(session);
+    const remainingTime = this.calculateRemainingSeconds(normalized.end_time);
     return {
-      ...session,
+      ...normalized,
       remaining_seconds: remainingTime,
     };
   }
 
   static async getStudentSessions(studentId) {
-    let list = memoryStore.sessions.filter(
-      (s) => s.student_id === studentId || s.candidateId === studentId
-    );
     if (isSupabaseConfigured && supabase) {
-      try {
-        const { data, error } = await supabase
-          .from('sessions')
-          .select('*')
-          .or(`student_id.eq.${studentId},candidate_id.eq.${studentId}`);
-        if (!error && Array.isArray(data)) {
-          for (const s of data) {
-            const unpacked = s.data && typeof s.data === 'object' ? { ...s.data, ...s } : s;
-            if (!list.some((x) => x.id === unpacked.id)) {
-              list.push(unpacked);
-              if (!memoryStore.sessions.some((x) => x.id === unpacked.id)) {
+      for (const tableName of ['sessions', 'attempts']) {
+        try {
+          const { data, error } = await supabase
+            .from(tableName)
+            .select('*')
+            .or(`student_id.eq.${studentId},candidate_id.eq.${studentId}`);
+          if (!error && Array.isArray(data)) {
+            for (const s of data) {
+              const unpacked = this.normalizeSessionRecord(s);
+              const existingIdx = memoryStore.sessions.findIndex((x) => x.id === unpacked.id);
+              if (existingIdx === -1) {
                 memoryStore.sessions.push(unpacked);
+              } else if (
+                this.getCanonicalAttemptStatus(unpacked) === 'completed' &&
+                this.getCanonicalAttemptStatus(memoryStore.sessions[existingIdx]) !== 'completed'
+              ) {
+                memoryStore.sessions[existingIdx] = { ...memoryStore.sessions[existingIdx], ...unpacked };
               }
             }
           }
+        } catch (err) {
+          logger.warn(`Supabase getStudentSessions (${tableName}) error:`, err.message);
         }
-      } catch (err) {
-        logger.warn('Supabase getStudentSessions error:', err.message);
       }
     }
-    return list;
+    return memoryStore.sessions
+      .filter((s) => s.student_id === studentId || s.candidateId === studentId || s.studentId === studentId)
+      .map((s) => this.normalizeSessionRecord(s));
   }
 
   static async getAllCompletedSessions() {
@@ -136,280 +426,296 @@ export class SessionService {
   }
 
   static async startOrRestoreSession(testId, studentId, studentName = 'Student', currentTime = null, studentEmail = null) {
-    let test = memoryStore.tests.find((t) => t.id === testId && !t.is_deleted);
-    if (!test && isSupabaseConfigured && supabase) {
-      try {
-        const { data } = await supabase.from('assessments').select('*').eq('id', testId).maybeSingle();
-        if (data) {
-          test = unpackSupabaseRow(data);
-          memoryStore.tests.push(test);
-        }
-      } catch {}
-    }
-    if (!test) {
-      throw new Error('Test not found or has been deleted.');
+    const startLockKey = `${String(testId)}:${String(studentId)}`;
+    if (inFlightSessionStarts.has(startLockKey)) {
+      return inFlightSessionStarts.get(startLockKey);
     }
 
-    const normalizedCheckEmail = (studentEmail || '').trim().toLowerCase();
-    const matchedAccount = (memoryStore.users || []).find(
-      (u) =>
-        (studentId && String(u.id) === String(studentId)) ||
-        (normalizedCheckEmail && String(u.email || '').trim().toLowerCase() === normalizedCheckEmail)
-    );
-    const isDeletedAccount = Boolean(
-      (studentId && memoryStore.deletedUserIds?.has(String(studentId))) ||
-      matchedAccount?.isDeleted === true ||
-      matchedAccount?.is_deleted === true ||
-      matchedAccount?.deletedAt ||
-      matchedAccount?.deleted_at ||
-      String(matchedAccount?.status || '').toUpperCase() === 'DELETED'
-    );
-    if (isDeletedAccount) {
-      const err = new Error('This student account has been deleted and cannot access examinations.');
-      err.statusCode = 403;
-      err.errorCode = 'ACCOUNT_DELETED';
-      throw err;
-    }
+    const runPromise = (async () => {
+      let test = memoryStore.tests.find((t) => t.id === testId && !t.is_deleted);
+      if (!test && isSupabaseConfigured && supabase) {
+        try {
+          const { data } = await supabase.from('assessments').select('*').eq('id', testId).maybeSingle();
+          if (data) {
+            test = unpackSupabaseRow(data);
+            memoryStore.tests.push(test);
+          }
+        } catch {}
+      }
+      if (!test) {
+        throw new Error('Test not found or has been deleted.');
+      }
 
-    const now = currentTime ? new Date(currentTime) : this.getServerTime();
+      const normalizedCheckEmail = (studentEmail || '').trim().toLowerCase();
+      const matchedAccount = (memoryStore.users || []).find(
+        (u) =>
+          (studentId && String(u.id) === String(studentId)) ||
+          (normalizedCheckEmail && String(u.email || '').trim().toLowerCase() === normalizedCheckEmail)
+      );
+      const isDeletedAccount = Boolean(
+        (studentId && memoryStore.deletedUserIds?.has(String(studentId))) ||
+        matchedAccount?.isDeleted === true ||
+        matchedAccount?.is_deleted === true ||
+        matchedAccount?.deletedAt ||
+        matchedAccount?.deleted_at ||
+        String(matchedAccount?.status || '').toUpperCase() === 'DELETED'
+      );
+      if (isDeletedAccount) {
+        const err = new Error('This student account has been deleted and cannot access examinations.');
+        err.statusCode = 403;
+        err.errorCode = 'ACCOUNT_DELETED';
+        throw err;
+      }
 
-    // 1. Session Locking / Resuming: check for existing active session for this student + test FIRST
-    const normalizedEmail = (studentEmail || '').toLowerCase();
-    let existingActive = memoryStore.sessions.find(
-      (s) =>
-        (s.test_id === testId || s.assessmentId === testId) &&
-        (s.student_id === studentId || s.candidateId === studentId || (normalizedEmail && (s.student_email?.toLowerCase() === normalizedEmail || s.candidateEmail?.toLowerCase() === normalizedEmail))) &&
-        (s.status === 'ACTIVE' || s.attempt_status === 'IN_PROGRESS')
-    );
-
-    if (!existingActive && isSupabaseConfigured && supabase) {
-      try {
-        const { data } = await supabase
-          .from('sessions')
-          .select('*')
-          .eq('test_id', testId)
-          .eq('student_id', studentId)
-          .eq('status', 'ACTIVE')
-          .maybeSingle();
-        if (data) {
-          existingActive = data.data && typeof data.data === 'object' ? { ...data.data, ...data } : data;
-          memoryStore.sessions.push(existingActive);
-        }
-      } catch {}
-    }
-
-    if (existingActive) {
-      // Reconnection: check if session duration has expired
-      if (existingActive.end_time && now.getTime() >= new Date(existingActive.end_time).getTime()) {
-        await this.autoSubmitSession(existingActive.id, now);
-        const error = new Error('Assessment session duration has expired.');
+      const testStatusUpper = String(test.status || '').trim().toUpperCase();
+      if (testStatusUpper === 'CANCELLED') {
+        const error = new Error('This assessment has been cancelled by the administrator.');
         error.statusCode = 409;
-        error.errorCode = 'ATTEMPT_EXPIRED';
+        error.errorCode = 'ASSESSMENT_CANCELLED';
         throw error;
       }
 
-      const attemptNum = Number(existingActive.attempt_number || existingActive.attemptNumber || 1);
+      const now = currentTime ? new Date(currentTime) : this.getServerTime();
+
+      // Hydrate prior student attempts from Supabase before deciding restore vs new vs blocked
+      await this.hydrateStudentTestSessions(testId, studentId, normalizedCheckEmail);
+
+      const priorSessions = (memoryStore.sessions || [])
+        .filter((s) => this.matchesStudentSession(s, testId, studentId, normalizedCheckEmail))
+        .map((s) => this.normalizeSessionRecord(s, test));
+
+      // 1. Session Locking / Resuming: check for existing active session FIRST
+      const existingActive = priorSessions.find(
+        (s) => this.getCanonicalAttemptStatus(s, test) === 'in_progress'
+      );
+
+      if (existingActive) {
+        if (existingActive.end_time && now.getTime() >= new Date(existingActive.end_time).getTime()) {
+          await this.autoSubmitSession(existingActive.id, now);
+          const error = new Error('Assessment session duration has expired.');
+          error.statusCode = 409;
+          error.errorCode = 'ATTEMPT_EXPIRED';
+          throw error;
+        }
+
+        const attemptNum = Number(existingActive.attempt_number || existingActive.attemptNumber || 1);
+        const allocResult = await allocateQuestionsForStudent({
+          test,
+          studentId: existingActive.student_id || studentId,
+          studentEmail: existingActive.student_email || studentEmail,
+          sessionId: existingActive.id,
+          attemptNumber: attemptNum,
+        });
+
+        const sanitizedAllocated = allocResult.allocatedQuestions.map((q) => sanitizeQuestionForRole(q, 'STUDENT'));
+        const updatedActive = {
+          ...existingActive,
+          allocated_question_ids: allocResult.allocatedQuestionIds,
+          allocatedQuestionIds: allocResult.allocatedQuestionIds,
+          questionOrder: allocResult.allocatedQuestionIds,
+          question_order: allocResult.allocatedQuestionIds,
+          allocated_easy_count: allocResult.counts.easy,
+          allocatedEasyCount: allocResult.counts.easy,
+          allocated_medium_count: allocResult.counts.medium,
+          allocatedMediumCount: allocResult.counts.medium,
+          allocated_hard_count: allocResult.counts.hard,
+          allocatedHardCount: allocResult.counts.hard,
+          allocation_status: allocResult.allocation.allocation_status,
+          allocationStatus: allocResult.allocation.allocation_status,
+          allocated_at: allocResult.allocation.allocated_at,
+          allocatedAt: allocResult.allocation.allocated_at,
+          total_marks: allocResult.totalMarks,
+          totalPoints: allocResult.totalMarks,
+          connection_status: 'connected',
+          last_heartbeat: now.toISOString(),
+          last_seen_at: now.toISOString(),
+          updated_at: now.toISOString(),
+        };
+        const persisted = await this.persistSessionState(updatedActive);
+
+        const remainingTime = this.calculateRemainingSeconds(persisted.end_time, now);
+        logger.info(`Restoring existing active session ${persisted.id} for student ${studentId}. Remaining: ${remainingTime}s`);
+
+        return {
+          session: {
+            ...persisted,
+            allocatedQuestions: sanitizedAllocated,
+            allocated_questions: sanitizedAllocated,
+            remaining_seconds: remainingTime,
+            remainingSec: remainingTime,
+          },
+          allocatedQuestions: sanitizedAllocated,
+          isRestored: true,
+          serverTime: now.toISOString(),
+        };
+      }
+
+      // 2. Authoritative scheduling validation for NEW attempts
+      const scheduledStart = test.start_time || test.startTime ? new Date(test.start_time || test.startTime).getTime() : null;
+      const scheduledEnd = test.end_time || test.endTime ? new Date(test.end_time || test.endTime).getTime() : null;
+
+      if (['DRAFT', 'CLOSED', 'DELETED'].includes(testStatusUpper)) {
+        const error = new Error('Assessment is not available.');
+        error.statusCode = 409;
+        error.errorCode = 'ASSESSMENT_NOT_AVAILABLE';
+        throw error;
+      }
+      if (scheduledStart && now.getTime() < scheduledStart) {
+        const error = new Error('Assessment has not started yet. Please wait until scheduled start time.');
+        error.statusCode = 409;
+        error.errorCode = 'ASSESSMENT_NOT_STARTED';
+        throw error;
+      }
+      if (scheduledEnd && now.getTime() >= scheduledEnd) {
+        const error = new Error('Assessment availability has ended.');
+        error.statusCode = 409;
+        error.errorCode = 'ASSESSMENT_CLOSED';
+        throw error;
+      }
+
+      // 3. Enforce attempt limits (and unconsumed faculty restart permissions)
+      const finishedAttempts = priorSessions.filter((s) =>
+        ['completed', 'expired'].includes(this.getCanonicalAttemptStatus(s, test))
+      );
+      const maxAllowed = this.getEffectiveMaxAttempts(test);
+      const registerNo =
+        matchedAccount?.register_number ||
+        matchedAccount?.registerNumber ||
+        matchedAccount?.registerNo ||
+        '';
+      const aliasKeys = [studentId, normalizedCheckEmail, registerNo].filter(Boolean).map((x) => String(x));
+      let hasUnconsumedRestartPerm = false;
+      if (test.restartPermissions && typeof test.restartPermissions === 'object') {
+        for (const alias of aliasKeys) {
+          if (test.restartPermissions[alias]?.allowed && !test.restartPermissions[alias]?.consumed) {
+            hasUnconsumedRestartPerm = true;
+            break;
+          }
+        }
+      }
+
+      if (finishedAttempts.length >= maxAllowed && !hasUnconsumedRestartPerm) {
+        const error = new Error(
+          maxAllowed === 1
+            ? 'You have already completed this assessment. Multiple attempts are not permitted.'
+            : `All ${maxAllowed} allowed attempts have been completed for this assessment.`
+        );
+        error.statusCode = 409;
+        error.errorCode = 'MAX_ATTEMPTS_REACHED';
+        throw error;
+      }
+
+      if (hasUnconsumedRestartPerm && test.restartPermissions) {
+        const consumedAt = now.toISOString();
+        for (const alias of aliasKeys) {
+          if (test.restartPermissions[alias]?.allowed && !test.restartPermissions[alias]?.consumed) {
+            test.restartPermissions[alias] = {
+              ...test.restartPermissions[alias],
+              consumed: true,
+              consumedAt,
+            };
+          }
+        }
+      }
+
+      // 4. Compute unique monotonic attempt number & allocate questions
+      const maxPrevAttemptNum = priorSessions.reduce(
+        (maxVal, s) => Math.max(maxVal, Number(s.attempt_number || s.attemptNumber || 1)),
+        0
+      );
+      const attemptNumber = maxPrevAttemptNum + 1;
+      const durationMinutes = Number(test.duration_minutes || test.durationMinutes || test.duration || 60);
+      const startedAt = now.toISOString();
+      const endTime = new Date(now.getTime() + durationMinutes * 60000).toISOString();
+      const sessionId = `sess-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+
       const allocResult = await allocateQuestionsForStudent({
         test,
-        studentId: existingActive.student_id || studentId,
-        studentEmail: existingActive.student_email || studentEmail,
-        sessionId: existingActive.id,
-        attemptNumber: attemptNum,
+        studentId,
+        studentEmail,
+        sessionId,
+        attemptNumber,
+      });
+      const sanitizedAllocated = allocResult.allocatedQuestions.map((q) => sanitizeQuestionForRole(q, 'STUDENT'));
+      const calculatedTotalMarks = allocResult.totalMarks;
+
+      const newSession = this.normalizeSessionRecord({
+        id: sessionId,
+        student_id: studentId,
+        student_name: studentName,
+        student_email: studentEmail,
+        candidateId: studentId,
+        candidateName: studentName,
+        candidateEmail: studentEmail,
+        candidateRegisterNo: registerNo,
+        test_id: testId,
+        assessmentId: testId,
+        test_title: test.title,
+        attempt_number: attemptNumber,
+        attemptNumber,
+        status: 'ACTIVE',
+        state: 'ACTIVE',
+        attempt_status: 'IN_PROGRESS',
+        submissionStatus: 'IN_PROGRESS',
+        canonical_status: 'in_progress',
+        assessment_status: testStatusUpper || 'ACTIVE',
+        started_at: startedAt,
+        start_time: startedAt,
+        startedAt,
+        startTime: startedAt,
+        end_time: endTime,
+        submitted_at: null,
+        completed_at: null,
+        connection_status: 'connected',
+        last_heartbeat: startedAt,
+        last_seen_at: startedAt,
+        allocated_question_ids: allocResult.allocatedQuestionIds,
+        allocatedQuestionIds: allocResult.allocatedQuestionIds,
+        question_order: allocResult.allocatedQuestionIds,
+        questionOrder: allocResult.allocatedQuestionIds,
+        allocated_easy_count: allocResult.counts.easy,
+        allocatedEasyCount: allocResult.counts.easy,
+        allocated_medium_count: allocResult.counts.medium,
+        allocatedMediumCount: allocResult.counts.medium,
+        allocated_hard_count: allocResult.counts.hard,
+        allocatedHardCount: allocResult.counts.hard,
+        allocation_status: allocResult.allocation.allocation_status,
+        allocationStatus: allocResult.allocation.allocation_status,
+        allocated_at: allocResult.allocation.allocated_at,
+        allocatedAt: allocResult.allocation.allocated_at,
+        score: 0,
+        total_marks: calculatedTotalMarks,
+        totalPoints: calculatedTotalMarks,
+        percentage: 0,
+        warnings_count: 0,
+        created_at: startedAt,
+        updated_at: startedAt,
       });
 
-      const sanitizedAllocated = allocResult.allocatedQuestions.map((q) => sanitizeQuestionForRole(q, 'STUDENT'));
-      existingActive.allocated_question_ids = allocResult.allocatedQuestionIds;
-      existingActive.allocatedQuestionIds = allocResult.allocatedQuestionIds;
-      existingActive.questionOrder = allocResult.allocatedQuestionIds;
-      existingActive.question_order = allocResult.allocatedQuestionIds;
-      existingActive.allocated_easy_count = allocResult.counts.easy;
-      existingActive.allocatedEasyCount = allocResult.counts.easy;
-      existingActive.allocated_medium_count = allocResult.counts.medium;
-      existingActive.allocatedMediumCount = allocResult.counts.medium;
-      existingActive.allocated_hard_count = allocResult.counts.hard;
-      existingActive.allocatedHardCount = allocResult.counts.hard;
-      existingActive.allocation_status = allocResult.allocation.allocation_status;
-      existingActive.allocationStatus = allocResult.allocation.allocation_status;
-      existingActive.allocated_at = allocResult.allocation.allocated_at;
-      existingActive.allocatedAt = allocResult.allocation.allocated_at;
-      existingActive.total_marks = allocResult.totalMarks;
-      existingActive.totalPoints = allocResult.totalMarks;
+      const savedSession = await this.persistSessionState(newSession);
 
-      existingActive.connection_status = 'connected';
-      existingActive.last_heartbeat = now.toISOString();
-      existingActive.last_seen_at = now.toISOString();
-      existingActive.updated_at = now.toISOString();
-
-      const remainingTime = this.calculateRemainingSeconds(existingActive.end_time, now);
-      logger.info(`Restoring existing active session ${existingActive.id} for student ${studentId}. Remaining: ${remainingTime}s`);
+      logger.info(`Created active session ${sessionId} (attempt #${attemptNumber}) for student ${studentId} on test ${testId} with ${allocResult.allocatedQuestionIds.length} allocated questions.`);
 
       return {
         session: {
-          ...existingActive,
+          ...savedSession,
           allocatedQuestions: sanitizedAllocated,
           allocated_questions: sanitizedAllocated,
-          remaining_seconds: remainingTime,
-          remainingSec: remainingTime,
+          remaining_seconds: durationMinutes * 60,
+          remainingSec: durationMinutes * 60,
         },
         allocatedQuestions: sanitizedAllocated,
-        isRestored: true,
-        serverTime: now.toISOString(),
+        isRestored: false,
+        serverTime: startedAt,
       };
+    })();
+
+    inFlightSessionStarts.set(startLockKey, runPromise);
+    try {
+      return await runPromise;
+    } finally {
+      inFlightSessionStarts.delete(startLockKey);
     }
-
-    // 2. Authoritative scheduling validation for NEW attempts
-    const scheduledStart = test.start_time || test.startTime ? new Date(test.start_time || test.startTime).getTime() : null;
-    const scheduledEnd = test.end_time || test.endTime ? new Date(test.end_time || test.endTime).getTime() : null;
-
-    if (['DRAFT', 'CLOSED', 'DELETED'].includes(String(test.status || '').toUpperCase())) {
-      const error = new Error('Assessment is not available.');
-      error.statusCode = 409;
-      error.errorCode = 'ASSESSMENT_NOT_AVAILABLE';
-      throw error;
-    }
-    if (scheduledStart && now.getTime() < scheduledStart) {
-      const error = new Error('Assessment has not started yet. Please wait until scheduled start time.');
-      error.statusCode = 409;
-      error.errorCode = 'ASSESSMENT_NOT_STARTED';
-      throw error;
-    }
-    if (scheduledEnd && now.getTime() >= scheduledEnd) {
-      const error = new Error('Assessment availability has ended.');
-      error.statusCode = 409;
-      error.errorCode = 'ASSESSMENT_CLOSED';
-      throw error;
-    }
-
-    // 3. Compute attempt number & perform transactional randomized question allocation BEFORE session creation
-    const priorSessions = memoryStore.sessions.filter(
-      (s) =>
-        (s.test_id === testId || s.assessmentId === testId) &&
-        (s.student_id === studentId || s.candidateId === studentId || (normalizedEmail && (s.student_email?.toLowerCase() === normalizedEmail || s.candidateEmail?.toLowerCase() === normalizedEmail)))
-    );
-    const attemptNumber = priorSessions.length + 1;
-    const durationMinutes = Number(test.duration_minutes || test.durationMinutes || test.duration || 60);
-    const startedAt = now.toISOString();
-    const endTime = new Date(now.getTime() + durationMinutes * 60000).toISOString();
-    const sessionId = `sess-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-
-    const allocResult = await allocateQuestionsForStudent({
-      test,
-      studentId,
-      studentEmail,
-      sessionId,
-      attemptNumber,
-    });
-    const sanitizedAllocated = allocResult.allocatedQuestions.map((q) => sanitizeQuestionForRole(q, 'STUDENT'));
-    const calculatedTotalMarks = allocResult.totalMarks;
-
-    const studentUser = memoryStore.users.find(
-      (u) => u.id === studentId || (normalizedEmail && (u.email || '').toLowerCase() === normalizedEmail)
-    );
-    const registerNo =
-      studentUser?.register_number ||
-      studentUser?.registerNumber ||
-      studentUser?.registerNo ||
-      '';
-
-    const newSession = {
-      id: sessionId,
-      student_id: studentId,
-      student_name: studentName,
-      student_email: studentEmail,
-      candidateId: studentId,
-      candidateName: studentName,
-      candidateEmail: studentEmail,
-      candidateRegisterNo: registerNo,
-      test_id: testId,
-      assessmentId: testId,
-      test_title: test.title,
-      attempt_number: attemptNumber,
-      attemptNumber,
-      status: 'ACTIVE',
-      attempt_status: 'IN_PROGRESS',
-      assessment_status: String(test.status || 'ACTIVE').toUpperCase(),
-      started_at: startedAt,
-      start_time: startedAt,
-      end_time: endTime,
-      submitted_at: null,
-      connection_status: 'connected',
-      last_heartbeat: startedAt,
-      last_seen_at: startedAt,
-      allocated_question_ids: allocResult.allocatedQuestionIds,
-      allocatedQuestionIds: allocResult.allocatedQuestionIds,
-      question_order: allocResult.allocatedQuestionIds,
-      questionOrder: allocResult.allocatedQuestionIds,
-      allocated_easy_count: allocResult.counts.easy,
-      allocatedEasyCount: allocResult.counts.easy,
-      allocated_medium_count: allocResult.counts.medium,
-      allocatedMediumCount: allocResult.counts.medium,
-      allocated_hard_count: allocResult.counts.hard,
-      allocatedHardCount: allocResult.counts.hard,
-      allocation_status: allocResult.allocation.allocation_status,
-      allocationStatus: allocResult.allocation.allocation_status,
-      allocated_at: allocResult.allocation.allocated_at,
-      allocatedAt: allocResult.allocation.allocated_at,
-      score: 0,
-      total_marks: calculatedTotalMarks,
-      totalPoints: calculatedTotalMarks,
-      percentage: 0,
-      warnings_count: 0,
-      created_at: startedAt,
-      updated_at: startedAt,
-    };
-
-    memoryStore.sessions.unshift(newSession);
-
-    if (isSupabaseConfigured && supabase) {
-      try {
-        const { error } = await supabase.from('sessions').upsert({
-          id: newSession.id,
-          test_id: newSession.test_id,
-          assessment_id: newSession.test_id,
-          student_id: newSession.student_id,
-          student_email: newSession.student_email,
-          candidate_id: newSession.student_id,
-          candidate_email: newSession.student_email,
-          candidate_name: newSession.student_name,
-          candidate_register_no: registerNo || null,
-          status: newSession.status,
-          attempt_status: newSession.attempt_status,
-          started_at: newSession.started_at,
-          last_heartbeat: newSession.last_heartbeat,
-          last_seen_at: newSession.last_seen_at,
-          allocated_question_ids: newSession.allocated_question_ids,
-          allocated_easy_count: newSession.allocated_easy_count,
-          allocated_medium_count: newSession.allocated_medium_count,
-          allocated_hard_count: newSession.allocated_hard_count,
-          allocation_status: newSession.allocation_status,
-          allocated_at: newSession.allocated_at,
-          final_score: newSession.score,
-          total_points: newSession.total_marks,
-          data: newSession,
-          created_at: newSession.created_at,
-          updated_at: newSession.updated_at,
-        });
-        if (error) throw error;
-      } catch (err) {
-        logger.warn('Supabase create session fallback:', err.message);
-        if (process.env.NODE_ENV === 'production') throw err;
-      }
-    }
-
-    logger.info(`Created active session ${sessionId} for student ${studentId} on test ${testId} with ${allocResult.allocatedQuestionIds.length} allocated questions.`);
-
-    return {
-      session: {
-        ...newSession,
-        allocatedQuestions: sanitizedAllocated,
-        allocated_questions: sanitizedAllocated,
-        remaining_seconds: durationMinutes * 60,
-        remainingSec: durationMinutes * 60,
-      },
-      allocatedQuestions: sanitizedAllocated,
-      isRestored: false,
-      serverTime: startedAt,
-    };
   }
 
   static async recordHeartbeat(sessionId) {
@@ -491,56 +797,74 @@ export class SessionService {
   }
 
   static async submitSession(sessionId, submission = {}) {
-    const session = memoryStore.sessions.find((s) => s.id === sessionId);
+    let session = memoryStore.sessions.find((s) => s.id === sessionId);
+    if (!session) {
+      session = await this.getSessionById(sessionId);
+    }
     if (!session) return null;
+
+    const canonical = this.getCanonicalAttemptStatus(session);
+    if (canonical === 'completed' || canonical === 'expired') {
+      return this.normalizeSessionRecord(session);
+    }
 
     const nowDate = this.getServerTime();
     const now = nowDate.toISOString();
     if (session.end_time && nowDate.getTime() >= new Date(session.end_time).getTime()) {
-      return this.autoSubmitSession(sessionId, nowDate);
+      return this.autoSubmitSession(sessionId, nowDate, submission);
     }
-    if (session.attempt_status && session.attempt_status !== 'IN_PROGRESS') return session;
 
-    const test = memoryStore.tests.find((t) => t.id === session.test_id);
+    const test = memoryStore.tests.find((t) => t.id === (session.test_id || session.assessmentId));
     const computed = computeAuthoritativeSessionScore(session, test);
-    session.score = computed.score;
-    session.total_marks = computed.totalMarks;
-    session.percentage = computed.percentage;
 
-    if (submission.state !== undefined) session.latest_submission = submission.state;
-    session.status = 'SUBMITTED';
-    session.attempt_status = 'SUBMITTED';
-    session.submitted_at = now;
-    session.completed_at = now;
-    session.updated_at = now;
+    const requestedState = String(submission.state || '').trim().toUpperCase();
+    const isMalpractice = requestedState === 'TERMINATED_MALPRACTICE';
+    const terminalStatus = isMalpractice ? 'TERMINATED_MALPRACTICE' : 'SUBMITTED';
 
-    if (isSupabaseConfigured && supabase) {
-      try {
-        const { error } = await supabase.from('sessions').update({
-          final_score: session.score,
-          total_points: session.total_marks,
-          status: 'SUBMITTED',
-          attempt_status: 'SUBMITTED',
-          submitted_at: now,
-          completed_at: now,
-          updated_at: now,
-          data: session,
-        }).eq('id', sessionId);
-        if (error) throw error;
-      } catch (err) {
-        logger.warn('Supabase submit session fallback:', err.message);
-        if (process.env.NODE_ENV === 'production') throw err;
-      }
-    }
+    const updated = this.normalizeSessionRecord({
+      ...session,
+      score: computed.score,
+      final_score: computed.score,
+      total_marks: computed.totalMarks,
+      totalPoints: computed.totalMarks,
+      percentage: computed.percentage,
+      ...(submission.codeMap && typeof submission.codeMap === 'object' ? { codeMap: submission.codeMap } : {}),
+      ...(submission.selectedAnswers && typeof submission.selectedAnswers === 'object' ? { selectedAnswers: submission.selectedAnswers } : {}),
+      ...(submission.languageMap && typeof submission.languageMap === 'object' ? { languageMap: submission.languageMap } : {}),
+      ...(submission.exitReason !== undefined ? { exitReason: submission.exitReason, exit_reason: submission.exitReason } : {}),
+      ...(submission.warningsCount !== undefined ? { warningsCount: Number(submission.warningsCount), warnings_count: Number(submission.warningsCount) } : {}),
+      status: terminalStatus,
+      state: terminalStatus,
+      attempt_status: terminalStatus,
+      submissionStatus: terminalStatus,
+      canonical_status: 'completed',
+      submitted_at: now,
+      completed_at: now,
+      completedAt: now,
+      submissionTime: now,
+      updated_at: now,
+    }, test);
 
-    logger.info(`Session ${sessionId} successfully SUBMITTED. Score: ${session.score}/${session.total_marks} (${session.percentage}%)`);
-    return session;
+    const persisted = await this.persistSessionState(updated);
+
+    const { broadcastDatabaseUpdate } = await import('../websocket/testSocket.js');
+    broadcastDatabaseUpdate({ table: 'attempts', id: persisted.id, data: persisted, action: 'save' });
+
+    logger.info(`Session ${sessionId} successfully ${terminalStatus}. Score: ${persisted.score}/${persisted.total_marks} (${persisted.percentage}%)`);
+    return persisted;
   }
 
   static async autoSubmitSession(sessionId, currentTime = this.getServerTime(), submission = {}) {
-    const session = memoryStore.sessions.find((s) => s.id === sessionId);
+    let session = memoryStore.sessions.find((s) => s.id === sessionId);
+    if (!session) {
+      session = await this.getSessionById(sessionId);
+    }
     if (!session) return null;
-    if (session.attempt_status && session.attempt_status !== 'IN_PROGRESS') return session;
+
+    const canonical = this.getCanonicalAttemptStatus(session);
+    if (canonical === 'completed' || canonical === 'expired') {
+      return this.normalizeSessionRecord(session);
+    }
     if (session.end_time && currentTime.getTime() < new Date(session.end_time).getTime()) {
       const error = new Error('Assessment has not reached its end time.');
       error.statusCode = 409;
@@ -549,55 +873,88 @@ export class SessionService {
     }
     const now = currentTime.toISOString();
 
-    const test = memoryStore.tests.find((t) => t.id === session.test_id);
+    const test = memoryStore.tests.find((t) => t.id === (session.test_id || session.assessmentId));
     const computed = computeAuthoritativeSessionScore(session, test);
-    session.score = computed.score;
-    session.total_marks = computed.totalMarks;
-    session.percentage = computed.percentage;
+    const hasSubmittedContent = Boolean(
+      (submission && submission.codeMap && Object.keys(submission.codeMap).length > 0) ||
+      (memoryStore.submissions || []).some(
+        (sub) =>
+          (sub.student_id === session.student_id || sub.candidateId === session.candidateId) &&
+          (sub.test_id === session.test_id || sub.assessmentId === session.assessmentId)
+      )
+    );
 
-    if (submission.state !== undefined) session.latest_submission = submission.state;
-    session.status = 'EXPIRED';
-    session.attempt_status = 'AUTO_SUBMITTED';
-    session.submitted_at = session.submitted_at || now;
-    session.completed_at = session.completed_at || now;
-    session.updated_at = now;
+    const updated = this.normalizeSessionRecord({
+      ...session,
+      score: computed.score,
+      final_score: computed.score,
+      total_marks: computed.totalMarks,
+      totalPoints: computed.totalMarks,
+      percentage: computed.percentage,
+      ...(submission.codeMap && typeof submission.codeMap === 'object' ? { codeMap: submission.codeMap } : {}),
+      status: hasSubmittedContent ? 'AUTO_SUBMITTED' : 'EXPIRED',
+      state: hasSubmittedContent ? 'AUTO_SUBMITTED' : 'EXPIRED',
+      attempt_status: 'AUTO_SUBMITTED',
+      submissionStatus: 'AUTO_SUBMITTED',
+      canonical_status: hasSubmittedContent ? 'completed' : 'expired',
+      submitted_at: session.submitted_at || now,
+      completed_at: session.completed_at || now,
+      completedAt: session.completedAt || now,
+      updated_at: now,
+    }, test);
 
-    if (isSupabaseConfigured && supabase) {
-      try {
-        const { error } = await supabase.from('sessions').update({
-          final_score: session.score,
-          total_points: session.total_marks,
-          status: 'EXPIRED',
-          attempt_status: 'AUTO_SUBMITTED',
-          submitted_at: session.submitted_at,
-          completed_at: session.completed_at,
-          updated_at: now,
-          data: session,
-        }).eq('id', sessionId);
-        if (error) throw error;
-      } catch (err) {
-        logger.warn('Supabase auto submit session fallback:', err.message);
-        if (process.env.NODE_ENV === 'production') throw err;
-      }
-    }
-    return session;
+    const persisted = await this.persistSessionState(updated);
+    const { broadcastDatabaseUpdate } = await import('../websocket/testSocket.js');
+    broadcastDatabaseUpdate({ table: 'attempts', id: persisted.id, data: persisted, action: 'save' });
+    return persisted;
   }
 
   static async getAttempt(testId, studentId) {
-    const session = memoryStore.sessions.find(
-      (item) => item.test_id === testId && item.student_id === studentId &&
-        ['IN_PROGRESS', 'ACTIVE'].includes(item.attempt_status || item.status)
+    await this.getStudentSessions(studentId);
+    const matchingSessions = memoryStore.sessions.filter(
+      (item) =>
+        String(item.test_id || item.assessmentId || '') === String(testId) &&
+        String(item.student_id || item.candidateId || '') === String(studentId)
     );
-    if (!session) return null;
+    const test = memoryStore.tests.find((t) => String(t.id) === String(testId)) || null;
+    const activeSession = matchingSessions.find((item) =>
+      this.getCanonicalAttemptStatus(item, test) === 'in_progress'
+    );
     const serverTime = this.getServerTime();
-    if (this.isSessionExpired(session.end_time, serverTime)) {
-      await this.autoSubmitSession(session.id, serverTime);
+    if (activeSession) {
+      if (this.isSessionExpired(activeSession.end_time || activeSession.testEndTime || activeSession.test_end_time, serverTime)) {
+        const autoSubmitted = await this.autoSubmitSession(activeSession.id, serverTime);
+        const normalizedAuto = this.normalizeSessionRecord(autoSubmitted || activeSession, test);
+        return {
+          ...normalizedAuto,
+          server_time: serverTime.toISOString(),
+          remaining_seconds: 0,
+        };
+      }
+      const normalizedActive = this.normalizeSessionRecord(activeSession, test);
+      return {
+        ...normalizedActive,
+        server_time: serverTime.toISOString(),
+        remaining_seconds: this.calculateRemainingSeconds(normalizedActive.end_time || normalizedActive.testEndTime, serverTime),
+      };
     }
-    return {
-      ...session,
-      server_time: serverTime.toISOString(),
-      remaining_seconds: this.calculateRemainingSeconds(session.end_time, serverTime),
-    };
+
+    if (matchingSessions.length > 0) {
+      const sorted = [...matchingSessions].sort(
+        (a, b) =>
+          Number(b.attempt_number || b.attemptNumber || 1) - Number(a.attempt_number || a.attemptNumber || 1) ||
+          new Date(b.completed_at || b.completedAt || b.started_at || 0).getTime() -
+            new Date(a.completed_at || a.completedAt || a.started_at || 0).getTime()
+      );
+      const latestNormalized = this.normalizeSessionRecord(sorted[0], test);
+      return {
+        ...latestNormalized,
+        server_time: serverTime.toISOString(),
+        remaining_seconds: 0,
+      };
+    }
+
+    return null;
   }
 
   static async expireDueSessions() {

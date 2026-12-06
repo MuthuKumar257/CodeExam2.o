@@ -452,7 +452,11 @@ export interface CandidateSession {
   assessmentId: string;
   assessmentTitle: string;
   state: SessionState;
+  attempt_status?: string;
+  canonical_status?: 'not_started' | 'in_progress' | 'completed' | 'expired' | 'cancelled' | string;
   submissionStatus?: 'ACTIVE' | 'SUBMITTED' | 'AUTO_SUBMITTED' | 'TERMINATED_MALPRACTICE' | 'EXPIRED' | 'IN_PROGRESS';
+  completed_at?: string;
+  submitted_at?: string;
   currentQuestionIndex: number;
   currentQuestion?: number;
   questionOrder?: string[];

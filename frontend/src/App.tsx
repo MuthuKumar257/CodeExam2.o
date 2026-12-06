@@ -42,6 +42,7 @@ import {
   getSessionTotalMarksObtained,
   getMaxAllowedAttempts,
   isCandidateSessionCompleted,
+  isCandidateSessionActive,
   getCandidateSessionMetrics,
   getQuestionMaxMarks,
   generateCandidateQuestionOrder,
@@ -126,6 +127,11 @@ import {
   supabaseSyncLogger,
   fetchAndSyncAllData,
   refreshStudentsFromDatabase,
+  API_BASE,
+  normalizeSessionFields,
+  fetchModularSessions,
+  fetchModularSubmissions,
+  setAssessmentActiveState,
 } from './services/firebase';
 import { resetUserPasswordApi, bulkImportStudentsApi, createStudentApi, createUserApi } from './services/api';
 import { RestartTestOptions } from './components/common/RestartTestModal';
@@ -150,6 +156,7 @@ export default function App() {
   const [sessionTimeoutNotice, setSessionTimeoutNotice] = useState<string | null>(null);
   const [inactivityWarningSeconds, setInactivityWarningSeconds] = useState<number | null>(null);
   const lastActivityRef = useRef<number>(Date.now());
+  const isSubmittingAssessmentRef = useRef<boolean>(false);
 
   // Navigation state
   const [activeNav, setActiveNav] = useState<string>('admin_dashboard');
@@ -2334,23 +2341,23 @@ export default function App() {
     setActiveCandidateAssessmentId(asmId);
 
     const rawAsm = assessments.find((a) => a.id === asmId);
+    if (String(rawAsm?.status || '').toUpperCase() === 'CANCELLED') {
+      alert('This assessment has been cancelled by the administrator.');
+      return;
+    }
     const hydratedAsm = hydrateAssessmentQuestions(rawAsm);
 
     const studentId = currentUser.id || auth.currentUser?.uid || 'candidate';
-    const matching = sessions.filter(
-      (s) =>
-        s.assessmentId === asmId &&
-        (s.candidateId === studentId ||
-          (s as any).studentId === studentId ||
-          s.candidateEmail === currentUser.email)
-    );
+    const curEmailLower = (currentUser.email || '').trim().toLowerCase();
+    const matching = sessions.filter((s: any) => {
+      const sAsmId = String(s.assessmentId || s.test_id || s.assessment_id || '');
+      if (sAsmId !== String(asmId)) return false;
+      const sCandIds = [s.candidateId, s.studentId, s.student_id].filter(Boolean).map(String);
+      const sEmail = String(s.candidateEmail || s.student_email || '').trim().toLowerCase();
+      return sCandIds.includes(String(studentId)) || (curEmailLower && sEmail === curEmailLower);
+    });
 
-    const activeSess = matching.find(
-      (s) =>
-        s.state === 'ACTIVE' ||
-        s.state === 'ENVIRONMENT_CHECK' ||
-        (s as any).submissionStatus === 'ACTIVE'
-    );
+    const activeSess = matching.find(isCandidateSessionActive);
 
     // Check if faculty authorized a restart/retake
     const matchingCandidateIdentifiers = [
@@ -2433,7 +2440,7 @@ export default function App() {
         'Content-Type': 'application/json',
         ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
       };
-      const startResponse = await fetch(`/api/assessments/${encodeURIComponent(asmId)}/start`, {
+      const startResponse = await fetch(`${API_BASE}/api/assessments/${encodeURIComponent(asmId)}/start`, {
         method: 'POST',
         headers: startHeaders,
         body: JSON.stringify({
@@ -2447,6 +2454,9 @@ export default function App() {
       });
       const startPayload = await startResponse.json().catch(() => null);
       if (!startResponse.ok || !startPayload?.success) {
+        if (startResponse.status === 409) {
+          fetchModularSessions().catch(() => {});
+        }
         throw new Error(startPayload?.message || 'The assessment could not be started.');
       }
       authoritativeAttempt = startPayload.data?.session;
@@ -2613,21 +2623,26 @@ export default function App() {
       setCandidateStage('FINISHED');
       return;
     }
+    if (isSubmittingAssessmentRef.current) {
+      return;
+    }
+    isSubmittingAssessmentRef.current = true;
 
     try {
       // Find active session strictly matching the active candidate session ID or current candidate session
+      const curEmailLower = (currentUser.email || '').trim().toLowerCase();
       let activeSession =
         (activeCandidateSessionId ? sessions.find((s) => s.id === activeCandidateSessionId) : null) ||
         sessions.find(
-          (s) =>
-            s.assessmentId === activeCandidateAssessmentId &&
-            (s.candidateId === currentUser.id || (s as any).studentId === currentUser.id || s.candidateEmail === currentUser.email) &&
-            (s.state === 'ACTIVE' || s.state === 'IN_PROGRESS' || s.state === 'ENVIRONMENT_CHECK')
+          (s: any) =>
+            (s.assessmentId === activeCandidateAssessmentId || s.test_id === activeCandidateAssessmentId) &&
+            (s.candidateId === currentUser.id || s.studentId === currentUser.id || s.student_id === currentUser.id || (curEmailLower && String(s.candidateEmail || s.student_email || '').toLowerCase() === curEmailLower)) &&
+            isCandidateSessionActive(s)
         ) ||
         sessions.find(
-          (s) =>
-            s.assessmentId === activeCandidateAssessmentId &&
-            (s.candidateId === currentUser.id || (s as any).studentId === currentUser.id || s.candidateEmail === currentUser.email)
+          (s: any) =>
+            (s.assessmentId === activeCandidateAssessmentId || s.test_id === activeCandidateAssessmentId) &&
+            (s.candidateId === currentUser.id || s.studentId === currentUser.id || s.student_id === currentUser.id || (curEmailLower && String(s.candidateEmail || s.student_email || '').toLowerCase() === curEmailLower))
         );
 
       const defaultAssessment: Assessment = {
@@ -2812,13 +2827,20 @@ export default function App() {
           ...(finalLanguageMap || {}),
         };
 
-        const updatedSession: CandidateSession = {
+        const nowIso = now.toISOString();
+        let updatedSession: CandidateSession = normalizeSessionFields({
           ...activeSession,
           warningsCount: currentWarnings,
           state: finalState,
+          status: finalState,
+          attempt_status: finalState,
           submissionStatus: finalState,
+          canonical_status: 'completed',
           riskCategory: isMalpracticeExit ? 'MALPRACTICE_TERMINATED' : activeSession.riskCategory,
-          completedAt: now.toISOString(),
+          completedAt: nowIso,
+          completed_at: nowIso,
+          submitted_at: nowIso,
+          submissionTime: nowIso,
           score: finalScore,
           totalPoints: totalPossiblePoints,
           exitReason: finalReason,
@@ -2827,28 +2849,93 @@ export default function App() {
           languageMap: mergedLanguageMap,
           selectedLanguage: finalLanguage || (activeSession as any).selectedLanguage || 'python',
           proctoringVideoUrl: proctoringVideoUrl || undefined,
-          videoRecordedAt: now.toISOString(),
+          videoRecordedAt: nowIso,
           videoExpiresAt: expiresAt.toISOString(),
           videoRetentionDays: retentionDays,
           isVideoExpired: false,
-        };
+        });
 
-        // Update local session state immediately
+        // 1. Authoritative backend submission with real Bearer token
+        const asmIdToNotify = activeCandidateAssessmentId || asmObj?.id;
+        let backendSubmitSucceeded = false;
+        const authToken = await ensureAuthToken().catch(() => null);
+        const submitHeaders: Record<string, string> = {
+          'Content-Type': 'application/json',
+          ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+        };
+        const submitBody = JSON.stringify({
+          sessionId: activeSession.id,
+          session_id: activeSession.id,
+          score: finalScore,
+          totalPoints: totalPossiblePoints,
+          exitReason: finalReason,
+          codeMap: submittedCodeSource,
+          selectedAnswers: submittedCodeSource,
+          languageMap: mergedLanguageMap,
+          warningsCount: currentWarnings,
+          state: finalState,
+        });
+
+        if (asmIdToNotify) {
+          try {
+            const subRes = await fetch(`${API_BASE}/api/assessments/${encodeURIComponent(asmIdToNotify)}/submit`, {
+              method: 'POST',
+              headers: submitHeaders,
+              body: submitBody,
+            });
+            const subJson = await subRes.json().catch(() => null);
+            if (subRes.ok && subJson?.success) {
+              backendSubmitSucceeded = true;
+              if (subJson.data) {
+                updatedSession = normalizeSessionFields({ ...updatedSession, ...subJson.data });
+              }
+            }
+          } catch (subErr) {
+            console.warn('[handleFinishAssessment] /api/assessments/submit warning:', subErr);
+          }
+        }
+
+        if (!backendSubmitSucceeded) {
+          try {
+            const sessSubRes = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(activeSession.id)}/submit`, {
+              method: 'POST',
+              headers: submitHeaders,
+              body: submitBody,
+            });
+            const sessSubJson = await sessSubRes.json().catch(() => null);
+            if (sessSubRes.ok && sessSubJson?.success) {
+              backendSubmitSucceeded = true;
+              if (sessSubJson.data) {
+                updatedSession = normalizeSessionFields({ ...updatedSession, ...sessSubJson.data });
+              }
+            }
+          } catch (sessErr) {
+            console.warn('[handleFinishAssessment] /api/sessions/submit fallback warning:', sessErr);
+          }
+        }
+
+        // 2. Save final attempt/session record persistently (required write)
+        let dbSaveSucceeded = false;
+        try {
+          await saveAttemptToFirestore(updatedSession);
+          dbSaveSucceeded = true;
+        } catch (err) {
+          console.warn('[handleFinishAssessment] Persistent attempt save warning:', err);
+        }
+
+        if (!backendSubmitSucceeded && !dbSaveSucceeded) {
+          alert('Submission could not be saved to the server due to a connection issue. Please check your connection and retry submitting.');
+          return;
+        }
+
+        // Update local session state immediately after server confirmation
         setSessions((prev) =>
           prev.some((s) => s.id === updatedSession.id)
             ? prev.map((s) => (s.id === updatedSession.id ? updatedSession : s))
             : [...prev, updatedSession]
         );
 
-        // 1. Save final attempt session to Firestore
-        try {
-          await saveAttemptToFirestore(updatedSession);
-          await saveSessionToFirestore(updatedSession);
-        } catch (err) {
-          console.warn('[handleFinishAssessment] Firestore attempt save warning:', err);
-        }
-
-        // 2. Save result record to Firestore
+        // 3. Save result record
         const newResult: Result = {
           id: `res-${activeSession.id}`,
           sessionId: activeSession.id,
@@ -2859,47 +2946,33 @@ export default function App() {
           candidateName: currentUser.name,
           candidateEmail: currentUser.email,
           candidateRegisterNo: currentUser.registerNumber || currentUser.registerNo || 'REG100001',
-          score: finalScore,
-          totalPoints: totalPossiblePoints,
-          percentage: totalPossiblePoints > 0 ? Math.round((finalScore / totalPossiblePoints) * 100) : 0,
+          score: updatedSession.score ?? finalScore,
+          totalPoints: updatedSession.totalPoints ?? totalPossiblePoints,
+          percentage:
+            (updatedSession as any).percentage ??
+            (totalPossiblePoints > 0 ? Math.round((finalScore / totalPossiblePoints) * 100) : 0),
           status: !isMalpracticeExit && finalScore >= (asmObj?.passingScore || 60) ? 'PASSED' : 'FAILED',
           riskScore: activeSession.riskScore || 0,
           riskCategory: activeSession.riskCategory || 'NORMAL',
           warningCount: currentWarnings,
-          evaluatedAt: new Date().toISOString(),
-          submittedAt: now.toISOString(),
+          evaluatedAt: nowIso,
+          submittedAt: nowIso,
         };
 
         try {
           await saveResultToFirestore(newResult);
           setResults((prev) => [newResult, ...prev.filter((r) => r.id !== newResult.id)]);
         } catch (err) {
-          console.warn('[handleFinishAssessment] Firestore result save warning:', err);
-        }
-
-        // Notify backend endpoint
-        const asmIdToNotify = activeCandidateAssessmentId || asmObj?.id;
-        if (asmIdToNotify) {
-          fetch(`/api/assessments/${asmIdToNotify}/submit`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer token` },
-            body: JSON.stringify({
-              sessionId: activeSession.id,
-              score: finalScore,
-              totalPoints: totalPossiblePoints,
-              exitReason: finalReason,
-              codeMap: submittedCodeSource,
-              languageMap: mergedLanguageMap,
-              state: finalState,
-            }),
-          }).catch(() => {});
+          console.warn('[handleFinishAssessment] Result save warning:', err);
         }
       }
+      setAssessmentActiveState(false);
+      await Promise.allSettled([fetchModularSessions(), fetchModularSubmissions()]);
+      setCandidateStage('FINISHED');
     } catch (err) {
       console.error('[handleFinishAssessment] Global error during assessment submission:', err);
     } finally {
-      // Guaranteed stage transition to FINISHED
-      setCandidateStage('FINISHED');
+      isSubmittingAssessmentRef.current = false;
     }
   };
 
@@ -3781,20 +3854,30 @@ export default function App() {
                         },
                       };
                     });
+                    const belongsToCurrentStudent = (s: any) =>
+                      s.candidateId === currentUser.id ||
+                      s.studentId === currentUser.id ||
+                      s.student_id === currentUser.id ||
+                      (currentUser.email &&
+                        (s.candidateEmail || s.student_email || '').toLowerCase() === currentUser.email.toLowerCase());
                     return (
                       <CandidateDashboard
                         assessments={visibleAssessments}
-                        sessions={sessions.filter((s) => s.candidateId === currentUser.id || (s as any).studentId === currentUser.id)}
-                        submissions={submissions.filter((s) => s.candidateId === currentUser.id || (s as any).studentId === currentUser.id)}
+                        sessions={sessions.filter(belongsToCurrentStudent)}
+                        submissions={submissions.filter(belongsToCurrentStudent)}
                         questions={questions}
                         currentUser={currentUser}
                         currentUserId={currentUser.id}
                         onStartAssessment={handleCandidateStartAssessment}
                         onViewResults={(asmId) => {
                           setActiveCandidateAssessmentId(asmId);
-                          const matching = sessions.filter(
-                            (s) => s.assessmentId === asmId && (s.candidateId === currentUser.id || (s as any).studentId === currentUser.id)
-                          );
+                          const matching = sessions
+                            .filter((s) => (s.assessmentId || (s as any).test_id) === asmId && belongsToCurrentStudent(s))
+                            .sort(
+                              (a: any, b: any) =>
+                                new Date(a.completedAt || a.completed_at || a.startedAt || 0).getTime() -
+                                new Date(b.completedAt || b.completed_at || b.startedAt || 0).getTime()
+                            );
                           const latest = matching.length > 0 ? matching[matching.length - 1] : null;
                           if (latest) {
                             setActiveCandidateSessionId(latest.id);
@@ -3821,12 +3904,21 @@ export default function App() {
                     if (activeCandidateAssessmentId && activeCandidateSessionId) {
                       const studentId = currentUser?.id || auth.currentUser?.uid || 'candidate';
                       const existingSess = sessions.find((s) => s.id === activeCandidateSessionId);
-                      if (!existingSess) {
+                      const existingCompletedAttempts = sessions.filter(
+                        (s: any) =>
+                          (s.assessmentId || s.test_id) === activeCandidateAssessmentId &&
+                          (s.candidateId === studentId || s.studentId === studentId || s.student_id === studentId) &&
+                          isCandidateSessionCompleted(s)
+                      );
+                      const hasAnotherActiveSession = sessions.some(
+                        (s: any) =>
+                          (s.assessmentId || s.test_id) === activeCandidateAssessmentId &&
+                          (s.candidateId === studentId || s.studentId === studentId || s.student_id === studentId) &&
+                          isCandidateSessionActive(s)
+                      );
+                      if (!existingSess && !hasAnotherActiveSession) {
                         const rawAsm = assessments.find((a) => a.id === activeCandidateAssessmentId);
                         const hydratedAsm = hydrateAssessmentQuestions(rawAsm);
-                        const existingAttempts = sessions.filter(
-                          (s) => s.assessmentId === activeCandidateAssessmentId && (s.candidateId === studentId || (s as any).studentId === studentId)
-                        );
                         const assignedQuestionOrder = generateCandidateQuestionOrder(
                           hydratedAsm,
                           {
@@ -3835,7 +3927,7 @@ export default function App() {
                             studentId,
                             candidateEmail: currentUser?.email,
                             candidateRegisterNo: currentUser?.registerNumber || currentUser?.registerNo,
-                            attemptNumber: existingAttempts.length + 1,
+                            attemptNumber: existingCompletedAttempts.length + 1,
                           },
                           hydratedAsm.questions
                         );
@@ -3847,7 +3939,7 @@ export default function App() {
                         const newAttempt: CandidateSession = {
                           id: activeCandidateSessionId,
                           attemptId: activeCandidateSessionId,
-                          attemptNumber: existingAttempts.length + 1,
+                          attemptNumber: existingCompletedAttempts.length + 1,
                           candidateId: studentId,
                           studentId: studentId,
                           candidateName: currentUser?.name || 'Candidate',
@@ -3859,6 +3951,8 @@ export default function App() {
                           assessmentId: activeCandidateAssessmentId,
                           assessmentTitle: hydratedAsm.title || 'Assessment',
                           state: 'ACTIVE',
+                          attempt_status: 'IN_PROGRESS',
+                          canonical_status: 'in_progress',
                           submissionStatus: 'ACTIVE',
                           currentQuestionIndex: 0,
                           currentQuestion: 0,

@@ -28,13 +28,27 @@ export class SessionController {
         targetStudent = req.user.id;
       }
 
+      if (targetStudent) {
+        await SessionService.getStudentSessions(targetStudent);
+      }
+
       const p = Math.max(1, Number(page));
       const l = Math.max(1, Number(limit));
 
-      let sessions = memoryStore.sessions;
-      if (targetTest) sessions = sessions.filter((s) => s.test_id === targetTest || s.assessmentId === targetTest);
-      if (targetStudent) sessions = sessions.filter((s) => s.student_id === targetStudent || s.candidateId === targetStudent);
-      if (status) sessions = sessions.filter((s) => s.status?.toUpperCase() === status.toUpperCase());
+      let sessions = memoryStore.sessions.map((s) => SessionService.normalizeSessionRecord(s));
+      if (targetTest) {
+        sessions = sessions.filter((s) => String(s.test_id || s.assessmentId) === String(targetTest));
+      }
+      if (targetStudent) {
+        sessions = sessions.filter((s) =>
+          String(s.student_id || s.candidateId) === String(targetStudent) ||
+          (req.user?.email && String(s.student_email || s.candidateEmail || '').toLowerCase() === String(req.user.email).toLowerCase())
+        );
+      }
+      if (status) {
+        const upperFilter = status.toUpperCase();
+        sessions = sessions.filter((s) => String(s.status || '').toUpperCase() === upperFilter || String(s.canonical_status || '').toUpperCase() === upperFilter);
+      }
 
       const total = sessions.length;
       const paginated = sessions
@@ -195,7 +209,7 @@ export class SessionController {
           return sendError(res, 'Access denied. You can only submit your own session.', 403, 'FORBIDDEN', req.requestId);
         }
       }
-      const session = await SessionService.submitSession(req.params.id);
+      const session = await SessionService.submitSession(req.params.id, req.body || {});
       return sendSuccess(
         res,
         isStudent ? redactUnpublishedSessionForStudent(session) : session,

@@ -9,6 +9,7 @@ import {
   getLanguageSpec,
   resolveExecutable,
   testExecutable,
+  deriveJavaHome,
   detectJavaMainClass,
   normalizeOutput,
 } from './compilerRegistry.js';
@@ -304,7 +305,10 @@ export async function executeCodeBatchInSandbox(language, code, testCases = [], 
   const cases = Array.isArray(testCases) ? testCases : [];
   const startedAt = Date.now();
 
-  if (!['development', 'test'].includes(process.env.NODE_ENV)) {
+  // Production requires an explicit isolated Judge0 sandbox unless ALLOW_LOCAL_TOOLCHAIN_EXECUTION=true
+  // is explicitly enabled (e.g. single-container Docker deployment with preinstalled compilers).
+  const allowProductionLocalExecution = process.env.ALLOW_LOCAL_TOOLCHAIN_EXECUTION === 'true' && !process.env.JUDGE0_URL;
+  if (!['development', 'test'].includes(process.env.NODE_ENV) && !allowProductionLocalExecution) {
     try {
       return await executeViaCloudSandbox(spec, code, cases, timeoutMs);
     } catch (sandboxErr) {
@@ -325,7 +329,7 @@ export async function executeCodeBatchInSandbox(language, code, testCases = [], 
     }
   }
 
-  // 1. Resolve compiler and runtime executables
+  // 1. Resolve compiler and runtime executables (pair Java compiler/runtime from same JDK when possible)
   let compilerBin = null;
   if (spec.compilerCommand) {
     compilerBin = await resolveExecutable(spec.compilerCommand, spec.compilerEnvVar);
@@ -333,18 +337,25 @@ export async function executeCodeBatchInSandbox(language, code, testCases = [], 
 
   let runtimeBin = null;
   if (spec.runtimeCommand) {
-    runtimeBin = await resolveExecutable(spec.runtimeCommand, spec.runtimeEnvVar);
+    const pairedDir = compilerBin && path.isAbsolute(compilerBin) ? [path.dirname(compilerBin)] : [];
+    runtimeBin = await resolveExecutable(spec.runtimeCommand, spec.runtimeEnvVar, pairedDir);
   }
 
   // 2. Test if local toolchain is usable on this host
   let localToolchainAvailable = true;
   if (compilerBin) {
     const compTest = await testExecutable(compilerBin, spec.id === 'java' ? ['-version'] : ['--version']);
-    if (!compTest.available) localToolchainAvailable = false;
+    if (!compTest.available) {
+      localToolchainAvailable = false;
+      logger.warn(`[CodeRunner] Compiler check failed for ${spec.name} (${compilerBin}): ${compTest.version}`);
+    }
   }
   if (runtimeBin && localToolchainAvailable) {
     const runTest = await testExecutable(runtimeBin, spec.id === 'java' ? ['-version'] : ['--version']);
-    if (!runTest.available) localToolchainAvailable = false;
+    if (!runTest.available) {
+      localToolchainAvailable = false;
+      logger.warn(`[CodeRunner] Runtime check failed for ${spec.name} (${runtimeBin}): ${runTest.version}`);
+    }
   }
 
   // 3. Fallback to Cloud Sandbox if local toolchain is missing
@@ -394,9 +405,13 @@ export async function executeCodeBatchInSandbox(language, code, testCases = [], 
     }
 
     // Safe isolated environment: NEVER leak database or server credentials!
+    const resolvedJavaHome = deriveJavaHome(compilerBin || runtimeBin);
     const safeEnv = {
       PATH: process.env.PATH,
-      JAVA_HOME: process.env.JAVA_HOME,
+      ...(resolvedJavaHome ? { JAVA_HOME: resolvedJavaHome } : {}),
+      ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+      ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
+      ...(process.env.LD_LIBRARY_PATH ? { LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH } : {}),
       TMPDIR: rootDir,
       TEMP: rootDir,
       TMP: rootDir,

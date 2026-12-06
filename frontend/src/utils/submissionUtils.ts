@@ -361,35 +361,195 @@ export function getAssessmentTotalMaxMarks(
  */
 export function getMaxAllowedAttempts(assessment?: Assessment | null): number {
   if (!assessment) return 1;
-  if (assessment.allowRetake) return 2;
-  if (assessment.maxAttempts !== undefined && assessment.maxAttempts !== null) {
-    const parsed = Number(assessment.maxAttempts);
-    if (parsed > 1) return 2; // When retake test is allowed, exactly one retake (2 attempts total) is permitted
-    return Math.max(1, parsed);
+  const rawMax = (assessment as any).max_attempts ?? assessment.maxAttempts;
+  const parsed = rawMax !== undefined && rawMax !== null ? Number(rawMax) : 1;
+  const normalizedMax = Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 1;
+  if ((assessment.allowRetake || (assessment as any).allow_retake) && normalizedMax <= 1) {
+    return 2;
   }
-  return 1;
+  return normalizedMax;
 }
 
 /**
- * Checks whether a candidate session/attempt has completed its lifecycle.
+ * Checks whether a candidate session/attempt has completed or expired its lifecycle.
  */
-export function isCandidateSessionCompleted(session: CandidateSession): boolean {
+export function isCandidateSessionCompleted(session: CandidateSession | null | undefined): boolean {
   if (!session) return false;
-  const st = (session.state || '').toUpperCase();
-  const subSt = ((session as any).submissionStatus || '').toUpperCase();
+  const s = session as any;
+  const canonical = String(s.canonical_status || '').trim().toLowerCase();
+  if (canonical === 'completed' || canonical === 'expired') return true;
+  const st = String(s.state || '').trim().toUpperCase();
+  const rawSt = String(s.status || '').trim().toUpperCase();
+  const attemptSt = String(s.attempt_status || '').trim().toUpperCase();
+  const subSt = String(s.submissionStatus || '').trim().toUpperCase();
+  const terminalSet = new Set([
+    'SUBMITTED',
+    'AUTO_SUBMITTED',
+    'TERMINATED_MALPRACTICE',
+    'DISQUALIFIED',
+    'EXPIRED',
+    'COMPLETED',
+    'CLOSED',
+    'ENDED',
+  ]);
   const isFinishedState =
-    st === 'SUBMITTED' ||
-    st === 'AUTO_SUBMITTED' ||
-    st === 'TERMINATED_MALPRACTICE' ||
-    st === 'EXPIRED' ||
-    st === 'COMPLETED' ||
-    st === 'CLOSED' ||
-    subSt === 'SUBMITTED' ||
-    subSt === 'COMPLETED' ||
-    subSt === 'EXPIRED' ||
-    subSt === 'CLOSED';
-  const hasCompletionTime = Boolean(session.completedAt);
+    terminalSet.has(st) ||
+    terminalSet.has(rawSt) ||
+    terminalSet.has(attemptSt) ||
+    terminalSet.has(subSt);
+  const hasCompletionTime = Boolean(
+    s.completedAt || s.completed_at || s.submitted_at || s.submissionTime
+  );
   return isFinishedState || hasCompletionTime;
+}
+
+export function isCandidateSessionActive(session: CandidateSession | null | undefined): boolean {
+  if (!session || isCandidateSessionCompleted(session)) return false;
+  const s = session as any;
+  const canonical = String(s.canonical_status || '').trim().toLowerCase();
+  if (canonical === 'cancelled') return false;
+  const st = String(s.state || '').trim().toUpperCase();
+  const rawSt = String(s.status || '').trim().toUpperCase();
+  const attemptSt = String(s.attempt_status || '').trim().toUpperCase();
+  const subSt = String(s.submissionStatus || '').trim().toUpperCase();
+  if ([st, rawSt, attemptSt, subSt].includes('CANCELLED') || [st, rawSt, attemptSt, subSt].includes('CLOSED')) {
+    return false;
+  }
+  return (
+    ['ACTIVE', 'IN_PROGRESS', 'ENVIRONMENT_CHECK', 'PAUSED'].includes(st) ||
+    ['ACTIVE', 'IN_PROGRESS', 'ENVIRONMENT_CHECK', 'PAUSED'].includes(rawSt) ||
+    ['IN_PROGRESS', 'ACTIVE'].includes(attemptSt) ||
+    ['ACTIVE', 'IN_PROGRESS'].includes(subSt)
+  );
+}
+
+export type CanonicalStudentAssessmentStatus =
+  | 'not_started'
+  | 'in_progress'
+  | 'completed'
+  | 'expired'
+  | 'cancelled';
+
+export function getStudentAssessmentStatus(
+  asm: Assessment,
+  sessions: CandidateSession[] = [],
+  candidateIdentifiers: string[] = [],
+  nowMs: number = Date.now()
+) {
+  const idSet = new Set(
+    candidateIdentifiers.filter(Boolean).map((id) => String(id).trim().toLowerCase())
+  );
+
+  const asmSessions = (sessions || []).filter((s: any) => {
+    const sAsmId = String(s.assessmentId || s.test_id || s.assessment_id || '').trim();
+    if (sAsmId !== String(asm.id)) return false;
+    if (idSet.size === 0) return true;
+    const candidates = [
+      s.candidateId,
+      s.studentId,
+      s.student_id,
+      s.candidate_id,
+      s.candidateEmail,
+      s.student_email,
+      s.candidateRegisterNo,
+    ]
+      .filter(Boolean)
+      .map((v) => String(v).trim().toLowerCase());
+    return candidates.some((c) => idSet.has(c));
+  });
+
+  const finishedSessions = asmSessions.filter(isCandidateSessionCompleted);
+  const activeInProgSession = asmSessions.find(isCandidateSessionActive) || null;
+  const attemptsUsed = finishedSessions.length;
+  const maxAllowed = getMaxAllowedAttempts(asm);
+  const attemptsRemaining = Math.max(0, maxAllowed - attemptsUsed);
+
+  const startRaw = asm.startTime || (asm as any).start_time;
+  const endRaw = asm.endTime || (asm as any).end_time;
+  const startMs = startRaw ? new Date(startRaw).getTime() : 0;
+  const endMs = endRaw ? new Date(endRaw).getTime() : 0;
+  const hasActiveInProg = Boolean(activeInProgSession);
+
+  const asmStatusUpper = String(asm.status || '').trim().toUpperCase();
+  const isCancelled = asmStatusUpper === 'CANCELLED';
+  const isUpcoming = Boolean(!isCancelled && startMs && nowMs < startMs && !hasActiveInProg);
+  const secondsUntilStart = isUpcoming ? Math.max(0, Math.floor((startMs - nowMs) / 1000)) : 0;
+  const isAssessmentClosed =
+    isCancelled ||
+    asmStatusUpper === 'CLOSED' ||
+    asmStatusUpper === 'COMPLETED' ||
+    asmStatusUpper === 'ARCHIVED' ||
+    (Boolean(endMs) && nowMs >= endMs && asmStatusUpper !== 'PAUSED');
+
+  let restartPerm: any = undefined;
+  if (asm.restartPermissions) {
+    for (const rawId of candidateIdentifiers) {
+      if (asm.restartPermissions[rawId]?.allowed && !asm.restartPermissions[rawId]?.consumed) {
+        restartPerm = asm.restartPermissions[rawId];
+        break;
+      }
+    }
+  }
+  const hasRestartPermission = Boolean(restartPerm && restartPerm.allowed && !restartPerm.consumed);
+
+  const canResume = Boolean(!isCancelled && hasActiveInProg);
+  const canRetake = Boolean(!isCancelled && !hasActiveInProg && (hasRestartPermission || (attemptsUsed > 0 && attemptsRemaining > 0 && !isAssessmentClosed && !isUpcoming)));
+  const canStart = Boolean(!isCancelled && !hasActiveInProg && attemptsUsed === 0 && !isAssessmentClosed && !isUpcoming);
+
+  const sortedCompleted = [...finishedSessions].sort(
+    (a: any, b: any) =>
+      new Date(a.completedAt || a.completed_at || a.submitted_at || a.startedAt || 0).getTime() -
+      new Date(b.completedAt || b.completed_at || b.submitted_at || b.startedAt || 0).getTime()
+  );
+  const sortedAll = [...asmSessions].sort(
+    (a: any, b: any) =>
+      new Date(b.completedAt || b.completed_at || b.updatedAt || b.startedAt || 0).getTime() -
+      new Date(a.completedAt || a.completed_at || a.updatedAt || a.startedAt || 0).getTime()
+  );
+  const latestSession =
+    sortedCompleted.length > 0 ? sortedCompleted[sortedCompleted.length - 1] : (sortedAll[0] || null);
+
+  const latestStatusUpper = String((latestSession as any)?.status || (latestSession as any)?.state || '').toUpperCase();
+  const latestCanonical = String((latestSession as any)?.canonical_status || '').toLowerCase();
+
+  let status: CanonicalStudentAssessmentStatus;
+  if (isCancelled) {
+    status = 'cancelled';
+  } else if (hasActiveInProg) {
+    status = 'in_progress';
+  } else if (attemptsUsed > 0) {
+    status =
+      latestCanonical === 'expired' || (latestStatusUpper === 'EXPIRED' && !(latestSession as any)?.submitted_at)
+        ? 'expired'
+        : 'completed';
+  } else if (isAssessmentClosed) {
+    status = 'expired';
+  } else {
+    status = 'not_started';
+  }
+
+  return {
+    status,
+    asmSessions,
+    completedSessions: sortedCompleted,
+    activeInProgSession,
+    latestSession,
+    attemptsUsed,
+    maxAllowed,
+    attemptsRemaining,
+    isUpcoming,
+    secondsUntilStart,
+    startMs,
+    endMs,
+    isAssessmentClosed,
+    isCancelled,
+    hasRestartPermission,
+    restartPerm,
+    canStart,
+    canResume,
+    canRetake,
+    canEnterAssessment: canResume || canStart || canRetake,
+  };
 }
 
 /**

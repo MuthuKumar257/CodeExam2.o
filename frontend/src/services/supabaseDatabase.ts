@@ -2,6 +2,7 @@ import { SupabaseClient, User as SupabaseAuthUser } from '@supabase/supabase-js'
 import { io as createSocketClient } from 'socket.io-client';
 import { compressAvatarImage } from '../utils/imageCompressor';
 import { deduplicateStudentUsersById, deduplicateUsers, isStudentUser, isDeletedStudentUser } from '../utils/classUtils';
+import { isCandidateSessionCompleted } from '../utils/submissionUtils';
 import {
   supabase,
   isSupabaseClientConfigured as isSupabaseConfigured,
@@ -188,10 +189,29 @@ export function mergeItemSmart<T extends { id?: string | number }>(existing: T |
     merged.proctoringEvents = deduplicateById([...existingEvents, ...incomingEvents]);
   }
 
-  const terminalStates = ['SUBMITTED', 'AUTO_SUBMITTED', 'TERMINATED_MALPRACTICE', 'DISQUALIFIED', 'COMPLETED'];
-  if ((existing as any).state && terminalStates.includes((existing as any).state)) {
-    if (!(incoming as any).state || (incoming as any).state === 'IN_PROGRESS' || (incoming as any).state === 'NOT_STARTED') {
-      merged.state = (existing as any).state;
+  const terminalStates = new Set([
+    'SUBMITTED',
+    'AUTO_SUBMITTED',
+    'TERMINATED_MALPRACTICE',
+    'DISQUALIFIED',
+    'COMPLETED',
+    'EXPIRED',
+    'CANCELLED',
+    'ENDED',
+    'CLOSED',
+  ]);
+  const existingStateUpper = String((existing as any).state || (existing as any).status || (existing as any).attempt_status || '').toUpperCase();
+  const incomingStateUpper = String((incoming as any).state || (incoming as any).status || (incoming as any).attempt_status || '').toUpperCase();
+  const existingCompleted = terminalStates.has(existingStateUpper) || Boolean((existing as any).completedAt || (existing as any).completed_at || (existing as any).submitted_at);
+  if (existingCompleted && !terminalStates.has(incomingStateUpper)) {
+    merged.state = (existing as any).state || existingStateUpper;
+    merged.status = (existing as any).status || existingStateUpper;
+    merged.attempt_status = (existing as any).attempt_status || existingStateUpper;
+    merged.submissionStatus = (existing as any).submissionStatus || (existing as any).state || existingStateUpper;
+    merged.canonical_status = (existing as any).canonical_status || 'completed';
+    if ((existing as any).completedAt || (existing as any).completed_at) {
+      merged.completedAt = (existing as any).completedAt || (existing as any).completed_at;
+      merged.completed_at = (existing as any).completed_at || (existing as any).completedAt;
     }
   }
 
@@ -400,7 +420,7 @@ let localQuestions: Question[] = loadStorage(STORAGE_KEYS.QUESTIONS, localFallba
   .filter((q) => !LEGACY_DEMO_QUESTION_IDS.has(q.id));
 saveStorage(STORAGE_KEYS.QUESTIONS, localQuestions);
 
-let localSessions: CandidateSession[] = loadStorage(STORAGE_KEYS.SESSIONS, localFallback(INITIAL_SESSIONS));
+let localSessions: CandidateSession[] = loadStorage(STORAGE_KEYS.SESSIONS, localFallback(INITIAL_SESSIONS)).map(normalizeSessionFields);
 let localSubmissions: Submission[] = loadStorage(STORAGE_KEYS.SUBMISSIONS, localFallback(INITIAL_SUBMISSIONS));
 let localResults: Result[] = loadStorage(STORAGE_KEYS.RESULTS, []);
 let localAuditLogs: AuditLog[] = loadStorage(STORAGE_KEYS.AUDIT_LOGS, INITIAL_AUDIT_LOGS);
@@ -566,7 +586,8 @@ try {
         if (action === 'delete') localSessions = localSessions.filter((s) => s.id !== id);
         else if (action === 'clear_all' || action === 'clear') localSessions = [];
         else if (data) {
-          localSessions = mergeArraySmart(localSessions, Array.isArray(data) ? data : [data]);
+          const normalized = (Array.isArray(data) ? data : [data]).map(normalizeSessionFields);
+          localSessions = mergeArraySmart(localSessions, normalized);
         }
         saveStorage(STORAGE_KEYS.SESSIONS, localSessions);
         notify(listeners.sessions, localSessions);
@@ -665,7 +686,74 @@ export function isAssessmentActive(): boolean {
   return false;
 }
 
-const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+export const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+
+export function normalizeSessionFields(raw: any): CandidateSession {
+  if (!raw || typeof raw !== 'object') return raw;
+  const unpacked = raw.data && typeof raw.data === 'object' ? { ...raw.data, ...raw } : raw;
+  const assessmentId = unpacked.assessmentId || unpacked.test_id || unpacked.assessment_id || '';
+  const candidateId = unpacked.candidateId || unpacked.student_id || unpacked.studentId || unpacked.candidate_id || '';
+  const candidateEmail = (unpacked.candidateEmail || unpacked.student_email || unpacked.candidate_email || '').trim().toLowerCase() || undefined;
+  const attemptNumber = Math.max(1, Number(unpacked.attemptNumber ?? unpacked.attempt_number ?? 1));
+  const startedAt = unpacked.startedAt || unpacked.startTime || unpacked.started_at || unpacked.start_time || unpacked.created_at;
+  const completedAt = unpacked.completedAt || unpacked.completed_at || unpacked.submitted_at || unpacked.submissionTime || undefined;
+  const submittedAt = unpacked.submitted_at || unpacked.completed_at || unpacked.completedAt || unpacked.submissionTime || undefined;
+
+  const terminalSet = new Set([
+    'SUBMITTED',
+    'AUTO_SUBMITTED',
+    'TERMINATED_MALPRACTICE',
+    'DISQUALIFIED',
+    'EXPIRED',
+    'COMPLETED',
+    'CLOSED',
+    'ENDED',
+  ]);
+  const stateUpper = String(unpacked.state || unpacked.status || unpacked.attempt_status || unpacked.submissionStatus || 'ACTIVE').toUpperCase();
+  const isTerminal =
+    Boolean(completedAt || submittedAt) ||
+    terminalSet.has(stateUpper) ||
+    terminalSet.has(String(unpacked.status || '').toUpperCase()) ||
+    terminalSet.has(String(unpacked.attempt_status || '').toUpperCase()) ||
+    terminalSet.has(String(unpacked.submissionStatus || '').toUpperCase());
+
+  const resolvedState = isTerminal
+    ? (terminalSet.has(String(unpacked.state || '').toUpperCase())
+        ? String(unpacked.state).toUpperCase()
+        : terminalSet.has(String(unpacked.status || '').toUpperCase())
+        ? String(unpacked.status).toUpperCase()
+        : terminalSet.has(String(unpacked.attempt_status || '').toUpperCase())
+        ? String(unpacked.attempt_status).toUpperCase()
+        : 'SUBMITTED')
+    : (unpacked.state || (stateUpper === 'IN_PROGRESS' ? 'ACTIVE' : stateUpper));
+
+  return {
+    ...unpacked,
+    assessmentId,
+    test_id: assessmentId,
+    assessment_id: assessmentId,
+    candidateId,
+    studentId: candidateId,
+    student_id: candidateId,
+    ...(candidateEmail ? { candidateEmail, student_email: candidateEmail } : {}),
+    attemptNumber,
+    attempt_number: attemptNumber,
+    state: resolvedState,
+    status: unpacked.status || resolvedState,
+    attempt_status: unpacked.attempt_status || (isTerminal ? resolvedState : 'IN_PROGRESS'),
+    submissionStatus: unpacked.submissionStatus || unpacked.attempt_status || (isTerminal ? resolvedState : 'IN_PROGRESS'),
+    canonical_status: unpacked.canonical_status || (isTerminal ? (resolvedState === 'EXPIRED' && !submittedAt ? 'expired' : 'completed') : 'in_progress'),
+    ...(startedAt ? { startedAt, startTime: startedAt, started_at: startedAt } : {}),
+    ...(completedAt ? { completedAt, completed_at: completedAt } : {}),
+    ...(submittedAt ? { submitted_at: submittedAt, submissionTime: submittedAt } : {}),
+    ...(unpacked.totalPoints !== undefined || unpacked.total_marks !== undefined || unpacked.total_points !== undefined
+      ? {
+          totalPoints: Number(unpacked.totalPoints ?? unpacked.total_marks ?? unpacked.total_points),
+          total_marks: Number(unpacked.total_marks ?? unpacked.totalPoints ?? unpacked.total_points),
+        }
+      : {}),
+  };
+}
 
 async function fetchAllPaginatedRecords<T>(path: string, limit: number): Promise<T[]> {
   const records: T[] = [];
@@ -1050,17 +1138,27 @@ export async function fetchModularSessions(): Promise<void> {
     if (!res.ok) return;
     const json = await res.json();
     if (json.success && Array.isArray(json.data)) {
+      const normalizedData = json.data.map(normalizeSessionFields);
       if (isStudent && cur?.id) {
-        const studentOnly = json.data.filter(
+        const curEmail = (cur.email || '').trim().toLowerCase();
+        const studentOnly = normalizedData.filter(
           (s: any) =>
             s.candidateId === cur.id ||
             s.student_id === cur.id ||
             s.studentId === cur.id ||
-            (cur.email && s.candidateEmail?.toLowerCase() === cur.email.toLowerCase())
+            (curEmail && (s.candidateEmail?.toLowerCase() === curEmail || s.student_email?.toLowerCase() === curEmail))
         );
-        localSessions = studentOnly;
+        localSessions = mergeArraySmart(
+          localSessions.filter((s: any) =>
+            s.candidateId === cur.id ||
+            s.student_id === cur.id ||
+            s.studentId === cur.id ||
+            (curEmail && (s.candidateEmail?.toLowerCase() === curEmail || s.student_email?.toLowerCase() === curEmail))
+          ),
+          studentOnly
+        );
       } else {
-        localSessions = mergeArraySmart(localSessions, json.data);
+        localSessions = mergeArraySmart(localSessions, normalizedData);
       }
       saveStorage(STORAGE_KEYS.SESSIONS, localSessions);
       notify(listeners.sessions, localSessions);
@@ -1168,7 +1266,14 @@ export async function reconcileAllData(): Promise<{ success: boolean; message: s
           notify(listeners.assessments, localAssessments);
         }
         if (d.questions) { localQuestions = mergeArraySmart(localQuestions, d.questions); saveStorage(STORAGE_KEYS.QUESTIONS, localQuestions); notify(listeners.questions, localQuestions); }
-        if (d.attempts || d.sessions) { localSessions = mergeArraySmart(localSessions, d.attempts || d.sessions); saveStorage(STORAGE_KEYS.SESSIONS, localSessions); notify(listeners.sessions, localSessions); notify(listeners.attempts, localSessions as any); }
+        if (d.attempts || d.sessions) {
+          const rawSess = d.attempts || d.sessions;
+          const normalizedSess = (Array.isArray(rawSess) ? rawSess : [rawSess]).map(normalizeSessionFields);
+          localSessions = mergeArraySmart(localSessions, normalizedSess);
+          saveStorage(STORAGE_KEYS.SESSIONS, localSessions);
+          notify(listeners.sessions, localSessions);
+          notify(listeners.attempts, localSessions as any);
+        }
         if (d.submissions) { localSubmissions = mergeArraySmart(localSubmissions, d.submissions); saveStorage(STORAGE_KEYS.SUBMISSIONS, localSubmissions); notify(listeners.submissions, localSubmissions); }
         if (d.classes) { localClasses = mergeArraySmart(localClasses, d.classes); saveStorage(STORAGE_KEYS.CLASSES, localClasses); notify(listeners.classes, localClasses); }
         if (d.departments) { localDepartments = mergeArraySmart(localDepartments, d.departments); saveStorage(STORAGE_KEYS.DEPARTMENTS, localDepartments); notify(listeners.departments, localDepartments); }
@@ -2039,7 +2144,7 @@ export async function getAttemptFromFirestore(attemptId: string): Promise<TestAt
 }
 
 export async function saveAttemptToFirestore(attempt: TestAttempt | CandidateSession): Promise<void> {
-  const cleaned = cleanObject(attempt) as CandidateSession;
+  const cleaned = normalizeSessionFields(cleanObject(attempt)) as CandidateSession;
   const existing = localSessions.find((s) => s.id === attempt.id);
   const isReset = (attempt as any).isReset || (attempt as any).warningType === 'FALSE_ALARM_CLEARED';
 
@@ -2061,10 +2166,15 @@ export async function saveAttemptToFirestore(attempt: TestAttempt | CandidateSes
     if (cleaned.totalPoints === undefined && existing.totalPoints !== undefined) {
       cleaned.totalPoints = existing.totalPoints;
     }
-    const terminalStates = ['SUBMITTED', 'AUTO_SUBMITTED', 'TERMINATED_MALPRACTICE', 'DISQUALIFIED', 'COMPLETED'];
-    if (existing.state && terminalStates.includes(existing.state.toUpperCase()) && !terminalStates.includes((cleaned.state || '').toUpperCase())) {
+    if (isCandidateSessionCompleted(existing) && !isCandidateSessionCompleted(cleaned)) {
       cleaned.state = existing.state as any;
+      (cleaned as any).status = (existing as any).status || existing.state;
+      (cleaned as any).attempt_status = (existing as any).attempt_status || existing.state;
       cleaned.submissionStatus = (existing.submissionStatus || existing.state) as any;
+      (cleaned as any).canonical_status = (existing as any).canonical_status || 'completed';
+      cleaned.completedAt = existing.completedAt || (existing as any).completed_at;
+      (cleaned as any).completed_at = (existing as any).completed_at || existing.completedAt;
+      (cleaned as any).submitted_at = (existing as any).submitted_at || existing.completedAt;
     }
     cleaned.codeMap = { ...(existing.codeMap || {}), ...(cleaned.codeMap || {}) };
     cleaned.selectedAnswers = { ...((existing as any).selectedAnswers || {}), ...((cleaned as any).selectedAnswers || {}) };
@@ -2075,8 +2185,11 @@ export async function saveAttemptToFirestore(attempt: TestAttempt | CandidateSes
   notify(listeners.sessions, localSessions);
   notify(listeners.attempts, localSessions as unknown as TestAttempt[]);
 
-  persistToBackend('attempts', attempt.id, cleaned);
-  persistToBackend('sessions', attempt.id, cleaned);
+  const requirePersistence = isCandidateSessionCompleted(cleaned);
+  await Promise.all([
+    persistToBackend('attempts', attempt.id, cleaned, requirePersistence),
+    persistToBackend('sessions', attempt.id, cleaned, requirePersistence),
+  ]);
 }
 
 export async function saveSessionToFirestore(sess: CandidateSession): Promise<void> {

@@ -521,3 +521,32 @@ if value:
   assert.equal(normalizeOutputLines(result.testcase_results[0].actual_output), '  alpha');
   assert.equal(result.testcase_results[1].actual_output, '');
 });
+
+test('Toolchain Discovery: resolves Java JDK even when PATH and JAVA_HOME are stripped', { skip: !javaAvailable }, async () => {
+  const previousPath = process.env.PATH;
+  const previousJavaHome = process.env.JAVA_HOME;
+
+  process.env.PATH = (previousPath || '')
+    .split(process.platform === 'win32' ? ';' : ':')
+    .filter((entry) => !/java|jdk|jre|adoptium|zulu|corretto/i.test(entry))
+    .join(process.platform === 'win32' ? ';' : ':');
+  delete process.env.JAVA_HOME;
+
+  try {
+    const resolvedJavac = await resolveExecutable('javac', 'JAVA_COMPILER_MISSING_OVERRIDE');
+    const compProbe = await testExecutable(resolvedJavac, ['-version']);
+    assert.equal(compProbe.available, true, `Expected javac to be discovered without PATH/JAVA_HOME, got: ${resolvedJavac}`);
+
+    const batch = await executeCodeBatchInSandbox(
+      'java',
+      'public class Main { public static void main(String[] args) { System.out.println("ok"); } }',
+      [{ input: '' }]
+    );
+    assert.equal(batch.results[0].status, 'passed');
+    assert.equal(batch.results[0].stdout.trim(), 'ok');
+  } finally {
+    process.env.PATH = previousPath;
+    if (previousJavaHome === undefined) delete process.env.JAVA_HOME;
+    else process.env.JAVA_HOME = previousJavaHome;
+  }
+});

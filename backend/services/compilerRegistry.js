@@ -54,13 +54,46 @@ export function detectJavaMainClass(code) {
   return 'Main';
 }
 
+function collectSubdirBins(parentDir) {
+  if (!parentDir) return [];
+  try {
+    if (!fs.existsSync(parentDir)) return [];
+    const entries = fs.readdirSync(parentDir, { withFileTypes: true });
+    const bins = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const binDir = path.join(parentDir, entry.name, 'bin');
+      const macHomeBin = path.join(parentDir, entry.name, 'Contents', 'Home', 'bin');
+      if (fs.existsSync(binDir)) bins.push(binDir);
+      if (fs.existsSync(macHomeBin)) bins.push(macHomeBin);
+    }
+    // Sort newest/higher version folders first (descending)
+    return bins.sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  } catch {
+    return [];
+  }
+}
+
+export function deriveJavaHome(executablePath) {
+  if (!executablePath || !path.isAbsolute(executablePath)) return process.env.JAVA_HOME || undefined;
+  const binDir = path.dirname(executablePath);
+  if (path.basename(binDir).toLowerCase() === 'bin') {
+    return path.dirname(binDir);
+  }
+  return process.env.JAVA_HOME || undefined;
+}
+
 /**
  * Searches system PATH and known directories to resolve exact binary path
  */
 export async function resolveExecutable(command, envVarOverride, fallbackCandidates = []) {
-  const cacheKey = `${command}_${envVarOverride || ''}`;
+  const cacheKey = `${command}_${envVarOverride || ''}_${fallbackCandidates.join('|')}`;
   if (executablePathCache.has(cacheKey)) {
-    return executablePathCache.get(cacheKey);
+    const cached = executablePathCache.get(cacheKey);
+    if (path.isAbsolute(cached) && fs.existsSync(cached)) {
+      return cached;
+    }
+    executablePathCache.delete(cacheKey);
   }
 
   // 1. Check custom environment variable
@@ -75,14 +108,33 @@ export async function resolveExecutable(command, envVarOverride, fallbackCandida
   const isWin = process.platform === 'win32';
   const exts = isWin ? ['.exe', '.cmd', '.bat', ''] : [''];
 
-  // 2. Check candidate directories
+  const jdkSubdirs = isWin
+    ? [
+        ...collectSubdirBins('C:\\Program Files\\Microsoft'),
+        ...collectSubdirBins('C:\\Program Files\\Eclipse Adoptium'),
+        ...collectSubdirBins('C:\\Program Files\\Java'),
+        ...collectSubdirBins('C:\\Program Files\\Zulu'),
+        ...collectSubdirBins('C:\\Program Files\\Amazon Corretto'),
+        ...collectSubdirBins('C:\\Program Files\\BellSoft'),
+        ...collectSubdirBins('C:\\Program Files\\SapMachine'),
+        ...collectSubdirBins('C:\\Program Files (x86)\\Java'),
+        ...collectSubdirBins(path.join(os.homedir(), '.jdks')),
+      ]
+    : [
+        ...collectSubdirBins('/usr/lib/jvm'),
+        ...collectSubdirBins('/opt/java'),
+        ...collectSubdirBins('/Library/Java/JavaVirtualMachines'),
+        ...collectSubdirBins(path.join(os.homedir(), '.jdks')),
+      ];
+
+  // 2. Check candidate directories (explicit fallbackDirs first so paired binaries like javac+java match)
   const searchDirs = [
+    ...fallbackCandidates,
     ...(process.env.PATH || '').split(path.delimiter),
     ...(isWin ? [
       process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin') : null,
+      ...jdkSubdirs,
       'C:\\Program Files\\Common Files\\Oracle\\Java\\javapath',
-      'C:\\Program Files\\Java',
-      'C:\\Program Files (x86)\\Java',
       'C:\\MinGW\\bin',
       'C:\\msys64\\ucrt64\\bin',
       'C:\\msys64\\mingw64\\bin',
@@ -92,18 +144,20 @@ export async function resolveExecutable(command, envVarOverride, fallbackCandida
       path.join(os.homedir(), 'go', 'bin'),
     ] : [
       process.env.JAVA_HOME ? path.join(process.env.JAVA_HOME, 'bin') : null,
+      ...jdkSubdirs,
+      '/usr/lib/jvm/default-java/bin',
+      '/usr/lib/jvm/java-17-openjdk-amd64/bin',
+      '/usr/lib/jvm/java-17-openjdk-arm64/bin',
+      '/usr/lib/jvm/java-17-openjdk/bin',
+      '/usr/lib/jvm/java-21-openjdk-amd64/bin',
+      '/usr/lib/jvm/java-21-openjdk-arm64/bin',
+      '/usr/lib/jvm/java-11-openjdk-amd64/bin',
       '/usr/bin',
       '/usr/local/bin',
       '/opt/homebrew/bin',
-      '/usr/lib/jvm/default-java/bin',
-      '/usr/lib/jvm/java-17-openjdk-amd64/bin',
-      '/usr/lib/jvm/java-17-openjdk/bin',
-      '/usr/lib/jvm/java-21-openjdk-amd64/bin',
-      '/usr/lib/jvm/java-11-openjdk-amd64/bin',
       path.join(os.homedir(), '.cargo', 'bin'),
       path.join(os.homedir(), 'go', 'bin'),
     ]),
-    ...fallbackCandidates,
   ].filter(Boolean);
 
   for (const dir of searchDirs) {
@@ -121,8 +175,7 @@ export async function resolveExecutable(command, envVarOverride, fallbackCandida
     }
   }
 
-  // 3. Fallback to raw command name
-  executablePathCache.set(cacheKey, command);
+  // Return bare command without caching permanently so later installs/PATH updates are picked up
   return command;
 }
 
@@ -132,9 +185,20 @@ export async function resolveExecutable(command, envVarOverride, fallbackCandida
 export async function testExecutable(resolvedPath, args = ['--version']) {
   if (!resolvedPath) return { available: false, version: '' };
   try {
+    const safeProbeEnv = {
+      PATH: process.env.PATH,
+      ...(deriveJavaHome(resolvedPath) ? { JAVA_HOME: deriveJavaHome(resolvedPath) } : {}),
+      ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+      ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
+      ...(process.env.HOME ? { HOME: process.env.HOME } : {}),
+      ...(process.env.USERPROFILE ? { USERPROFILE: process.env.USERPROFILE } : {}),
+      ...(process.env.LD_LIBRARY_PATH ? { LD_LIBRARY_PATH: process.env.LD_LIBRARY_PATH } : {}),
+      ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
+      ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
+    };
     const { stdout, stderr } = await execFileAsync(resolvedPath, args, {
-      timeout: 2000,
-      env: { PATH: process.env.PATH },
+      timeout: 8000,
+      env: safeProbeEnv,
     });
     const output = (stdout || stderr || '').trim().split('\n')[0] || 'Available';
     return { available: true, version: output };
@@ -423,7 +487,8 @@ export async function auditToolchains() {
     let runtimeVersion = null;
 
     if (spec.runtimeCommand) {
-      runtimePath = await resolveExecutable(spec.runtimeCommand, spec.runtimeEnvVar);
+      const compilerDir = compilerPath && path.isAbsolute(compilerPath) ? [path.dirname(compilerPath)] : [];
+      runtimePath = await resolveExecutable(spec.runtimeCommand, spec.runtimeEnvVar, compilerDir);
       const test = await testExecutable(runtimePath, spec.id === 'java' ? ['-version'] : ['--version']);
       runtimeAvailable = test.available;
       runtimeVersion = test.version;

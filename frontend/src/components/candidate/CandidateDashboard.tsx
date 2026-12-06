@@ -40,7 +40,10 @@ import {
   getSessionTotalMarksObtained,
   getMaxAllowedAttempts,
   isCandidateSessionCompleted,
+  isCandidateSessionActive,
+  getStudentAssessmentStatus,
   getCandidateSessionMetrics,
+  CanonicalStudentAssessmentStatus,
 } from '../../utils/submissionUtils';
 
 export interface CandidateDashboardProps {
@@ -110,43 +113,30 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
   }, [assessments]);
 
   // Helper to check if a session is concluded
-  const isSessionFinished = (s: CandidateSession): boolean => {
-    if (isCandidateSessionCompleted(s)) return true;
-    const st = (s.state || '').toUpperCase();
-    const subSt = ((s as any).submissionStatus || '').toUpperCase();
-    const rawSt = ((s as any).status || '').toUpperCase();
-    const isFinishedState =
-      st === 'SUBMITTED' ||
-      st === 'AUTO_SUBMITTED' ||
-      st === 'TERMINATED_MALPRACTICE' ||
-      st === 'COMPLETED' ||
-      st === 'CLOSED' ||
-      st === 'EXPIRED' ||
-      subSt === 'SUBMITTED' ||
-      subSt === 'AUTO_SUBMITTED' ||
-      subSt === 'TERMINATED_MALPRACTICE' ||
-      subSt === 'COMPLETED' ||
-      subSt === 'CLOSED' ||
-      rawSt === 'CLOSED';
-    return isFinishedState || Boolean(s.completedAt || (s as any).submissionTime);
-  };
+  const isSessionFinished = (s: CandidateSession): boolean => isCandidateSessionCompleted(s);
 
   // Precompute metrics and state for every assessment
   const assessmentMetaMap = useMemo(() => {
     const map = new Map<string, {
+      canonicalStatus: CanonicalStudentAssessmentStatus;
       asmSessions: CandidateSession[];
       completedSessions: CandidateSession[];
       activeInProgSession: CandidateSession | null;
       attemptsUsed: number;
       maxAllowed: number;
+      attemptsRemaining: number;
       isUpcoming: boolean;
       secondsUntilStart: number;
       startMs: number;
       endMs: number;
       isAssessmentClosed: boolean;
+      isCancelled: boolean;
       hasRestartPermission: boolean;
       restartPerm: any;
+      canStart: boolean;
+      canResume: boolean;
       canRetake: boolean;
+      canEnterAssessment: boolean;
       latestSession: CandidateSession | null;
       latestScore: number;
       totalPoints: number;
@@ -155,80 +145,44 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
       statusCategory: 'UPCOMING' | 'AVAILABLE' | 'IN_PROGRESS' | 'COMPLETED' | 'CLOSED';
     }>();
 
+    const baseCandidateIds = [
+      effectiveUserId,
+      currentUser?.id,
+      currentUser?.uid,
+      currentUser?.registerNumber,
+      currentUser?.registerNo,
+      currentUser?.email,
+    ].filter(Boolean) as string[];
+
     uniqueAssessments.forEach((asm) => {
-      const asmSessions = (sessions || []).filter(
-        (s) =>
-          s.assessmentId === asm.id &&
-          (!effectiveUserId ||
-            s.candidateId === effectiveUserId ||
-            (s as any).studentId === effectiveUserId ||
-            (currentUser?.email && s.candidateEmail?.toLowerCase() === currentUser.email.toLowerCase()))
+      const lifecycle = getStudentAssessmentStatus(
+        asm,
+        sessions || [],
+        baseCandidateIds,
+        currentTime
       );
-
-      const completedSessions = asmSessions.filter(isSessionFinished);
-      const activeInProgSession = asmSessions.find(
-        (s) =>
-          !isSessionFinished(s) &&
-          (s.state === 'ACTIVE' || s.state === 'ENVIRONMENT_CHECK' || (s as any).submissionStatus === 'ACTIVE') &&
-          s.state !== 'CLOSED' &&
-          (s as any).status !== 'CLOSED'
-      ) || null;
-
-      const attemptsUsed = completedSessions.length;
-      const maxAllowed = getMaxAllowedAttempts(asm);
-      const hasActiveInProg = Boolean(activeInProgSession);
-
-      const startMs = asm.startTime
-        ? new Date(asm.startTime).getTime()
-        : (asm.start_time ? new Date(asm.start_time).getTime() : 0);
-      const endMs = asm.endTime
-        ? new Date(asm.endTime).getTime()
-        : (asm.end_time ? new Date(asm.end_time).getTime() : 0);
-
-      const isUpcoming = Boolean(startMs && currentTime < startMs && !hasActiveInProg);
-      const secondsUntilStart = isUpcoming ? Math.max(0, Math.floor((startMs - currentTime) / 1000)) : 0;
-
-      const isAssessmentClosed =
-        asm.status === 'CLOSED' ||
-        asm.status === 'COMPLETED' ||
-        asm.status === 'ARCHIVED' ||
-        (Boolean(endMs) && currentTime >= endMs && asm.status !== 'PAUSED');
-
-      // Check restart permissions
-      const candidateAliases = [
-        effectiveUserId,
-        currentUser?.id,
-        currentUser?.uid,
-        currentUser?.registerNumber,
-        currentUser?.registerNo,
-        currentUser?.email,
-        ...asmSessions.map((s) => s.candidateId),
-        ...asmSessions.map((s) => (s as any).studentId),
-        ...asmSessions.map((s) => s.candidateEmail),
-      ].filter(Boolean) as string[];
-
-      let restartPerm: any = undefined;
-      if (asm.restartPermissions) {
-        for (const alias of candidateAliases) {
-          if (asm.restartPermissions[alias]?.allowed && !asm.restartPermissions[alias]?.consumed) {
-            restartPerm = asm.restartPermissions[alias];
-            break;
-          }
-        }
-      }
-      const hasRestartPermission = Boolean(restartPerm && restartPerm.allowed && !restartPerm.consumed);
-      const canRetake =
-        hasRestartPermission ||
-        (!isAssessmentClosed && !isUpcoming && (hasActiveInProg || attemptsUsed < maxAllowed));
-
-      // Chronological sort
-      const sortedCompleted = [...completedSessions].sort(
-        (a, b) => new Date(a.completedAt || a.startedAt || 0).getTime() - new Date(b.completedAt || b.startedAt || 0).getTime()
-      );
-      const sortedAll = [...asmSessions].sort(
-        (a, b) => new Date(b.completedAt || b.updatedAt || b.startedAt || 0).getTime() - new Date(a.completedAt || a.updatedAt || a.startedAt || 0).getTime()
-      );
-      const latestSession = sortedCompleted.length > 0 ? sortedCompleted[sortedCompleted.length - 1] : (sortedAll[0] || null);
+      const {
+        status: canonicalStatus,
+        asmSessions,
+        completedSessions,
+        activeInProgSession,
+        attemptsUsed,
+        maxAllowed,
+        attemptsRemaining,
+        isUpcoming,
+        secondsUntilStart,
+        startMs,
+        endMs,
+        isAssessmentClosed,
+        isCancelled,
+        hasRestartPermission,
+        restartPerm,
+        canStart,
+        canResume,
+        canRetake,
+        canEnterAssessment,
+        latestSession,
+      } = lifecycle;
 
       const resolvedQList = (asm.questions && asm.questions.length > 0) ? asm.questions : questions;
       const latestMetrics = latestSession
@@ -247,32 +201,38 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
       );
 
       let statusCategory: 'UPCOMING' | 'AVAILABLE' | 'IN_PROGRESS' | 'COMPLETED' | 'CLOSED';
-      if (hasActiveInProg) {
+      if (canonicalStatus === 'in_progress') {
         statusCategory = 'IN_PROGRESS';
-      } else if (attemptsUsed > 0 && !canRetake && !isUpcoming) {
+      } else if (canonicalStatus === 'completed' && !canEnterAssessment && !isUpcoming) {
         statusCategory = 'COMPLETED';
       } else if (isUpcoming) {
         statusCategory = 'UPCOMING';
-      } else if (isAssessmentClosed && !hasRestartPermission) {
+      } else if (canonicalStatus === 'cancelled' || (canonicalStatus === 'expired' && !canEnterAssessment) || (isAssessmentClosed && !hasRestartPermission)) {
         statusCategory = 'CLOSED';
       } else {
         statusCategory = 'AVAILABLE';
       }
 
       map.set(asm.id, {
+        canonicalStatus,
         asmSessions,
         completedSessions,
         activeInProgSession,
         attemptsUsed,
         maxAllowed,
+        attemptsRemaining,
         isUpcoming,
         secondsUntilStart,
         startMs,
         endMs,
         isAssessmentClosed,
+        isCancelled,
         hasRestartPermission,
         restartPerm,
+        canStart,
+        canResume,
         canRetake,
+        canEnterAssessment,
         latestSession,
         latestScore,
         totalPoints,
@@ -312,7 +272,7 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
       if (meta.isUpcoming) {
         upcomingCount++;
       }
-      if (meta.canRetake && !meta.isAssessmentClosed && !meta.isUpcoming) {
+      if (meta.canEnterAssessment && !meta.isCancelled && !meta.isUpcoming) {
         availableCount++;
       }
     });
@@ -368,13 +328,13 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
       if (!meta) return false;
 
       // Tab filter
-      if (filterTab === 'AVAILABLE' && (!meta.canRetake || meta.isAssessmentClosed || meta.isUpcoming)) {
+      if (filterTab === 'AVAILABLE' && (!meta.canEnterAssessment || meta.isCancelled || meta.isUpcoming)) {
         return false;
       }
       if (filterTab === 'UPCOMING' && !meta.isUpcoming) {
         return false;
       }
-      if (filterTab === 'IN_PROGRESS' && !meta.activeInProgSession) {
+      if (filterTab === 'IN_PROGRESS' && !meta.canResume) {
         return false;
       }
       if (filterTab === 'COMPLETED' && meta.attemptsUsed === 0) {
@@ -713,14 +673,18 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
           {filteredAssessments.map((asm, asmIdx) => {
             const meta = assessmentMetaMap.get(asm.id)!;
             const {
+              canonicalStatus,
               completedSessions,
               activeInProgSession,
               attemptsUsed,
               maxAllowed,
               isAssessmentClosed,
+              isCancelled,
               hasRestartPermission,
               restartPerm,
+              canResume,
               canRetake,
+              canEnterAssessment,
               latestScore,
               totalPoints,
               percentage,
@@ -737,13 +701,16 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
             return (
               <div
                 key={asm.id || `asm-${asmIdx}`}
+                data-assessment-status={canonicalStatus}
                 className={`card-variation2 p-6 space-y-4 flex flex-col justify-between ${
                   hasRestartPermission
                     ? 'border-amber-500/50 bg-amber-950/10'
-                    : attemptsUsed > 0 && !canRetake
+                    : canonicalStatus === 'completed' && !canEnterAssessment
                     ? 'border-emerald-500/30'
-                    : activeInProgSession
+                    : canonicalStatus === 'in_progress'
                     ? 'border-indigo-500/50'
+                    : canonicalStatus === 'cancelled'
+                    ? 'border-red-500/30 opacity-85'
                     : ''
                 }`}
               >
@@ -763,17 +730,29 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 flex items-center gap-1 animate-pulse">
                         <RotateCcw className="w-3 h-3 text-amber-400" /> Restart Allowed by Faculty
                       </span>
+                    ) : isCancelled ? (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-red-500/15 text-red-400 border border-red-500/30 flex items-center gap-1">
+                        <Lock className="w-3 h-3 text-red-400" /> Cancelled
+                      </span>
                     ) : meta.isUpcoming ? (
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/30 flex items-center gap-1">
                         <Clock className="w-3 h-3 text-amber-400 animate-pulse" /> Starts in {formatCountdown(meta.secondsUntilStart)}
                       </span>
+                    ) : canResume ? (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                        In Progress
+                      </span>
+                    ) : canonicalStatus === 'completed' && !canEnterAssessment ? (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
+                        <Lock className="w-3 h-3 text-emerald-400" /> Completed ({attemptsUsed}/{maxAllowed})
+                      </span>
+                    ) : canonicalStatus === 'expired' && !canEnterAssessment ? (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700/80 flex items-center gap-1">
+                        <Lock className="w-3 h-3 text-slate-400" /> {attemptsUsed > 0 ? 'Expired' : 'Closed / Expired'}
+                      </span>
                     ) : isAssessmentClosed ? (
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700/80 flex items-center gap-1">
                         <Lock className="w-3 h-3 text-slate-400" /> Closed
-                      </span>
-                    ) : !canRetake ? (
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
-                        <Lock className="w-3 h-3 text-emerald-400" /> Completed ({attemptsUsed}/{maxAllowed})
                       </span>
                     ) : (
                       <div className="flex items-center gap-1.5">
@@ -783,7 +762,7 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
                           </span>
                         )}
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
-                          {activeInProgSession ? 'IN PROGRESS' : attemptsUsed > 0 ? 'RETAKE AVAILABLE' : (asm.status || 'AVAILABLE')}
+                          {canRetake && attemptsUsed > 0 ? 'RETAKE AVAILABLE' : (asm.status || 'AVAILABLE')}
                         </span>
                       </div>
                     )}
@@ -870,9 +849,9 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
                   )}
 
                   {/* Multi-attempt History Badges */}
-                  {attemptsUsed > 1 && canShowResults && (
+                  {attemptsUsed > 0 && (attemptsUsed > 1 || canRetake) && (
                     <div className="flex items-center gap-1.5 flex-wrap text-[10px] font-mono text-zinc-400 pt-1 border-t border-white/5">
-                      <span className="text-zinc-500 font-sans text-[10px]">History:</span>
+                      <span className="text-zinc-500 font-sans text-[10px]">Previous Attempts:</span>
                       {completedSessions.map((s, idx) => {
                         const sMetrics = getCandidateSessionMetrics(s, submissions, asm, (asm.questions && asm.questions.length > 0) ? asm.questions : questions);
                         const isLatest = idx === completedSessions.length - 1;
@@ -885,7 +864,9 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
                                 : 'bg-[#181820] text-zinc-400 border-white/10'
                             }`}
                           >
-                            Att #{idx + 1}: {sMetrics.score}/{sMetrics.maxScore} ({sMetrics.percentage}%)
+                            {canShowResults
+                              ? `Attempt #${idx + 1}: ${sMetrics.score}/${sMetrics.maxScore} (${sMetrics.percentage}%)`
+                              : `Attempt #${idx + 1}: Submitted`}
                           </span>
                         );
                       })}
@@ -894,13 +875,13 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
 
                   {/* Action Buttons */}
                   <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
-                    {canRetake ? (
+                    {canEnterAssessment && !isCancelled ? (
                       <button
                         onClick={() => handleStartClick(asm)}
                         className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center space-x-1.5 cursor-pointer shadow-lg ${
                           hasRestartPermission
                             ? 'bg-amber-600 hover:bg-amber-500 text-white shadow-amber-600/30'
-                            : activeInProgSession
+                            : canResume
                             ? 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-indigo-600/30 animate-pulse'
                             : 'bg-indigo-600 hover:bg-indigo-500 text-white shadow-indigo-600/30'
                         }`}
@@ -915,15 +896,19 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
                         <span>
                           {hasRestartPermission
                             ? 'Start Restarted Assessment'
-                            : activeInProgSession
-                            ? 'Resume In-Progress Assessment'
-                            : attemptsUsed > 0
-                            ? `Retake Assessment (Attempt ${attemptsUsed + 1}/${maxAllowed})`
+                            : canResume
+                            ? 'Resume Test'
+                            : canRetake && attemptsUsed > 0
+                            ? `Retake Test (Attempt ${attemptsUsed + 1}/${maxAllowed})`
                             : asm.isPasswordProtected
-                            ? 'Unlock & Start'
-                            : 'Start Assessment'}
+                            ? 'Unlock & Start Test'
+                            : 'Start Test'}
                         </span>
                       </button>
+                    ) : isCancelled ? (
+                      <span className="text-xs font-semibold text-red-400 italic flex items-center gap-1.5 py-1">
+                        <Lock className="w-3.5 h-3.5 text-red-400" /> Assessment cancelled
+                      </span>
                     ) : meta.isUpcoming ? (
                       <button
                         disabled
@@ -933,15 +918,22 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
                         <Clock className="w-3.5 h-3.5 text-amber-400 animate-pulse" />
                         <span>Starts in {formatCountdown(meta.secondsUntilStart)}</span>
                       </button>
-                    ) : isAssessmentClosed ? (
+                    ) : attemptsUsed > 0 ? (
+                      <span className="text-xs font-semibold text-emerald-400 flex items-center gap-1.5 py-1">
+                        <Lock className="w-3.5 h-3.5 text-emerald-400" />
+                        {canonicalStatus === 'expired'
+                          ? 'Attempt Expired'
+                          : canShowResults
+                          ? 'Completed'
+                          : 'Submitted — Awaiting Results'}
+                      </span>
+                    ) : isAssessmentClosed || canonicalStatus === 'expired' ? (
                       <span className="text-xs font-semibold text-zinc-400 italic flex items-center gap-1.5 py-1">
-                        <Lock className="w-3.5 h-3.5 text-zinc-500" /> Assessment closed
+                        <Lock className="w-3.5 h-3.5 text-zinc-500" /> Assessment expired
                       </span>
                     ) : (
                       <span className="text-xs font-semibold text-zinc-400 italic">
-                        {asm?.allowRetake || maxAllowed === 2
-                          ? 'Retake test completed (Allowed only once — 2/2 attempts used)'
-                          : `All ${maxAllowed} attempt${maxAllowed === 1 ? '' : 's'} used`}
+                        {`All ${maxAllowed} attempt${maxAllowed === 1 ? '' : 's'} used`}
                       </span>
                     )}
 
@@ -952,7 +944,7 @@ export const CandidateDashboard: React.FC<CandidateDashboardProps> = ({
                         className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-white/5 hover:bg-white/10 text-zinc-300 hover:text-white border border-white/10 transition cursor-pointer flex items-center space-x-1"
                       >
                         <Eye className="w-3.5 h-3.5 text-indigo-400" />
-                        <span>{canShowResults ? 'View Result' : 'Submission Status'}</span>
+                        <span>{canShowResults ? 'View Result' : 'Awaiting Results'}</span>
                       </button>
                     )}
                   </div>

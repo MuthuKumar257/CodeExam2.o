@@ -19,6 +19,7 @@ import {
 } from '../services/resultPrivacyService.js';
 import { TestService } from '../services/testService.js';
 import { UserService } from '../services/userService.js';
+import { SessionService } from '../services/sessionService.js';
 
 const router = Router();
 
@@ -243,6 +244,9 @@ function buildSupabaseRow(table, id, data) {
       updated_at: new Date().toISOString(),
     };
   }
+  if (table === 'attempts' || table === 'sessions') {
+    return SessionService.buildSessionPersistenceRow({ ...data, id }, table === 'attempts' ? 'attempts' : 'sessions');
+  }
   return { ...data, id, data, updated_at: new Date().toISOString() };
 }
 
@@ -423,7 +427,10 @@ router.get('/all', optionalAuthenticate, async (req, res, next) => {
     const unpackedAssessments = assessments.map(unpackRow);
     const assessmentMap = new Map(unpackedAssessments.map((a) => [String(a.id), a]));
 
-    const unpackedAttempts = attempts.map(unpackRow);
+    const unpackedAttempts = attempts
+      .map(unpackRow)
+      .filter((a) => !a.isProctoringEvent && !a.isAuditLog && !a.isResultRecord)
+      .map((a) => SessionService.normalizeSessionRecord(a, assessmentMap.get(String(a.test_id || a.assessmentId))));
     const visibleAttempts = isPrivileged
       ? unpackedAttempts
       : req.user
@@ -670,6 +677,20 @@ router.post('/save', authenticate, async (req, res, next) => {
     if (config.memoryKey && Array.isArray(memoryStore[config.memoryKey])) {
       const existingRec = memoryStore[config.memoryKey].find((rec) => String(rec.id) === String(id));
       const { data: _nestedData, ...cleanPayload } = payloadToSave || {};
+      if (existingRec && ['attempts', 'sessions'].includes(table)) {
+        const existingCanonical = SessionService.getCanonicalAttemptStatus(existingRec);
+        const incomingCanonical = SessionService.getCanonicalAttemptStatus(cleanPayload);
+        if (existingCanonical === 'completed' && incomingCanonical === 'in_progress' && cleanPayload.forceRestart !== true) {
+          delete cleanPayload.status;
+          delete cleanPayload.state;
+          delete cleanPayload.attempt_status;
+          delete cleanPayload.submissionStatus;
+          delete cleanPayload.canonical_status;
+          cleanPayload.completedAt = existingRec.completedAt || existingRec.completed_at;
+          cleanPayload.completed_at = existingRec.completed_at || existingRec.completedAt;
+          cleanPayload.submitted_at = existingRec.submitted_at || existingRec.completed_at;
+        }
+      }
       if (['users', 'students', 'faculty'].includes(table)) {
         delete cleanPayload.password;
         delete cleanPayload.rawPassword;

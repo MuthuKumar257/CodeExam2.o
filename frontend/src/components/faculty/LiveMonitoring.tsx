@@ -33,6 +33,7 @@ import { createDemoCameraStream, DemoStreamController } from '../../services/dem
 import { createResilientSocket } from '../../services/socketClient';
 import { FacultyWebRTCSubscriber } from '../../services/webrtcProctor';
 import { fetchAssessmentAllocationsApi } from '../../services/api';
+import { isCandidateSessionCompleted } from '../../utils/submissionUtils';
 
 interface LiveMonitoringProps {
   assessments: Assessment[];
@@ -406,25 +407,15 @@ export const LiveMonitoring: React.FC<LiveMonitoringProps> = ({
   const isSessionFinished = (session: CandidateSession) => {
     const parentAsm = liveAssessments.find((a) => a.id === session.assessmentId);
     if (!parentAsm) return true; // Parent assessment closed or ended -> session no longer live
+    if (isCandidateSessionCompleted(session)) return true;
 
     const startTime = new Date(session.startedAt || (session as any).startTime || 0).getTime();
     const durationMins = parentAsm?.durationMinutes || 90;
     const isDurationExpired = startTime > 0 && Date.now() > startTime + durationMins * 60 * 1000;
 
     const st = (session.state || '').toUpperCase();
-    const rawStatus = ((session as any).status || '').toUpperCase();
-    const subSt = ((session as any).submissionStatus || '').toUpperCase();
-
-    const isExplicitlyCompleted = Boolean(session.completedAt) || Boolean(session.endedAt);
     const isTerminated = st === 'TERMINATED_MALPRACTICE' || (session as any).riskCategory === 'MALPRACTICE_TERMINATED';
-    const isClosedOrExpired = Boolean(isDurationExpired) || st === 'CLOSED' || st === 'EXPIRED' || rawStatus === 'CLOSED';
-
-    if (isClosedOrExpired || isTerminated) return true;
-    if (isExplicitlyCompleted && (st === 'SUBMITTED' || st === 'AUTO_SUBMITTED' || st === 'ENDED' || subSt === 'SUBMITTED' || subSt === 'AUTO_SUBMITTED')) {
-      return true;
-    }
-
-    return false;
+    return Boolean(isDurationExpired) || isTerminated;
   };
 
   // Helper to check if a candidate is actively taking the test right now

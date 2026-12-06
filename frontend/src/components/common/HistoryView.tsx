@@ -61,6 +61,8 @@ import {
   getSessionTotalMarksObtained,
   getCandidateSessionMetrics,
   getQuestionMaxMarks,
+  isCandidateSessionCompleted,
+  isCandidateSessionActive,
 } from '../../utils/submissionUtils';
 import { isStudentUser } from '../../utils/classUtils';
 
@@ -500,14 +502,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
       return { total: 0, completed: 0, inProgress: 0, flagged: 0, avgScore: 0, passRate: 0, maxMarks: 100 };
 
     const total = assessmentSessions.length;
-    const completedSessions = assessmentSessions.filter(
-      (s) => s.state === 'SUBMITTED' || s.state === 'AUTO_SUBMITTED' || s.completedAt || s.state === 'TERMINATED_MALPRACTICE'
-    );
+    const completedSessions = assessmentSessions.filter(isCandidateSessionCompleted);
     const completed = completedSessions.length;
-    const inProgress = assessmentSessions.filter((s) => {
-      const isFinished = s.state === 'SUBMITTED' || s.state === 'AUTO_SUBMITTED' || s.completedAt || s.state === 'TERMINATED_MALPRACTICE' || s.state === 'CLOSED';
-      return !isFinished && s.isActive !== false && s.connectionStatus !== 'DISCONNECTED' && (s.state === 'ACTIVE' || s.state === 'IN_PROGRESS' || s.state === 'ENVIRONMENT_CHECK');
-    }).length;
+    const inProgress = assessmentSessions.filter((s) => isCandidateSessionActive(s) && s.isActive !== false && s.connectionStatus !== 'DISCONNECTED').length;
 
     const passingScore =
       selectedAssessment.passingScore !== undefined && selectedAssessment.passingScore !== null
@@ -946,7 +943,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                 const asmCandidateSessions = isStudent
                   ? sessions.filter((s) => s.assessmentId === asm.id && (s.candidateId === currentUser.id || (s as any).studentId === currentUser.id))
                   : sessions.filter((s) => s.assessmentId === asm.id);
-                const completedCount = asmCandidateSessions.filter((s) => s.state === 'SUBMITTED' || s.state === 'AUTO_SUBMITTED' || s.completedAt || s.state === 'TERMINATED_MALPRACTICE').length;
+                const completedCount = asmCandidateSessions.filter(isCandidateSessionCompleted).length;
                 const flaggedCount = asmCandidateSessions.filter(
                   (s) => s.warningsCount >= 3 || s.state === 'FLAGGED' || s.state === 'TERMINATED_MALPRACTICE'
                 ).length;

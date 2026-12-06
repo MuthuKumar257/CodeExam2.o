@@ -9,7 +9,7 @@ FROM node:22-bookworm-slim
 # Avoid interactive prompts during apt installs
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Install all compiler and runtime toolchains
+# Install all compiler and runtime toolchains (including default-java symlink)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     openjdk-17-jdk-headless \
@@ -22,12 +22,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     procps \
     && npm install -g typescript \
+    && JAVA_BIN="$(readlink -f "$(command -v javac)")" \
+    && JAVA_HOME_DIR="$(dirname "$(dirname "$JAVA_BIN")")" \
+    && ln -sfn "$JAVA_HOME_DIR" /usr/lib/jvm/default-java \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
 # Set standard environment variables
-ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
-ENV PATH="/usr/lib/jvm/java-17-openjdk-amd64/bin:${PATH}"
+ENV JAVA_HOME=/usr/lib/jvm/default-java
+ENV PATH="/usr/lib/jvm/default-java/bin:${PATH}"
 ENV NODE_ENV=production
 ENV PORT=3000
 

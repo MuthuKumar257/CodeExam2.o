@@ -135,6 +135,9 @@ export class TestController {
         result.isRestored ? 200 : 201
       );
     } catch (err) {
+      if (err.statusCode && err.errorCode) {
+        return sendError(res, err.message, err.statusCode, err.errorCode, req.requestId);
+      }
       next(err);
     }
   }
@@ -170,7 +173,7 @@ export class TestController {
       if (!session) {
         return sendError(res, 'Session not found.', 404, 'SESSION_NOT_FOUND');
       }
-      if (session.attempt_status === 'AUTO_SUBMITTED') {
+      if (session.attempt_status === 'AUTO_SUBMITTED' && session.canonical_status === 'expired') {
         return sendError(res, 'Attempt expired before the submission was accepted.', 409, 'ATTEMPT_EXPIRED');
       }
       return sendSuccess(
@@ -197,12 +200,19 @@ export class TestController {
         ? req.user.id
         : (requestedStudentId || req.user.id);
       const attempt = await SessionService.getAttempt(req.params.id, studentId);
-      return sendSuccess(
-        res,
-        attempt
-          ? (isStudentUser(req.user) ? redactUnpublishedSessionForStudent(attempt) : attempt)
-          : { status: 'NOT_STARTED', server_time: SessionService.getServerTime().toISOString() }
-      );
+      if (attempt) {
+        return sendSuccess(
+          res,
+          isStudentUser(req.user) ? redactUnpublishedSessionForStudent(attempt) : attempt
+        );
+      }
+      const test = memoryStore.tests.find((t) => String(t.id) === String(req.params.id)) || null;
+      const canonical = SessionService.getCanonicalAttemptStatus(null, test);
+      return sendSuccess(res, {
+        status: canonical.toUpperCase(),
+        canonical_status: canonical,
+        server_time: SessionService.getServerTime().toISOString(),
+      });
     } catch (err) { next(err); }
   }
 
