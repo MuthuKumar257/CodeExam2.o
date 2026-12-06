@@ -149,6 +149,28 @@ export class SessionService {
     if (!test) {
       throw new Error('Test not found or has been deleted.');
     }
+
+    const normalizedCheckEmail = (studentEmail || '').trim().toLowerCase();
+    const matchedAccount = (memoryStore.users || []).find(
+      (u) =>
+        (studentId && String(u.id) === String(studentId)) ||
+        (normalizedCheckEmail && String(u.email || '').trim().toLowerCase() === normalizedCheckEmail)
+    );
+    const isDeletedAccount = Boolean(
+      (studentId && memoryStore.deletedUserIds?.has(String(studentId))) ||
+      matchedAccount?.isDeleted === true ||
+      matchedAccount?.is_deleted === true ||
+      matchedAccount?.deletedAt ||
+      matchedAccount?.deleted_at ||
+      String(matchedAccount?.status || '').toUpperCase() === 'DELETED'
+    );
+    if (isDeletedAccount) {
+      const err = new Error('This student account has been deleted and cannot access examinations.');
+      err.statusCode = 403;
+      err.errorCode = 'ACCOUNT_DELETED';
+      throw err;
+    }
+
     const now = currentTime ? new Date(currentTime) : this.getServerTime();
 
     // 1. Session Locking / Resuming: check for existing active session for this student + test FIRST

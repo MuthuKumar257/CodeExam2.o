@@ -18,6 +18,7 @@ import {
   redactUnpublishedSubmissionForStudent,
 } from '../services/resultPrivacyService.js';
 import { TestService } from '../services/testService.js';
+import { UserService } from '../services/userService.js';
 
 const router = Router();
 
@@ -391,7 +392,10 @@ router.get('/all', optionalAuthenticate, async (req, res, next) => {
       readTable('faculty_settings'),
       readTable('student_settings'),
     ]);
-    const rawUsers = usersRows.map(unpackRow).map(({ password: _password, rawPassword: _rp, tempPassword: _tp, ...user }) => user);
+    const rawUsers = usersRows
+      .map(unpackRow)
+      .filter((u) => !UserService.isDeletedStudent(u))
+      .map(({ password: _password, rawPassword: _rp, tempPassword: _tp, ...user }) => user);
     // Students must never receive peer students' records or scores
     const visibleUsers = isPrivileged
       ? rawUsers
@@ -557,6 +561,15 @@ router.post('/save', authenticate, async (req, res, next) => {
 
     // Check if client dispatched a DELETE action masquerading as a save
     if (data.deleted === true) {
+      if (table === 'users' || table === 'students') {
+        const result = await UserService.deleteStudentAccount({
+          studentId: String(id),
+          actor: req.user,
+          requireStudentRole: table === 'students',
+          requestId: req.requestId,
+        });
+        return sendSuccess(res, { ...result, resolvedTable: config.supabaseTable });
+      }
       if (isSupabaseConfigured && supabase) {
         const { error } = await supabase.from(config.supabaseTable).delete().eq('id', id);
         if (error) throw error;
@@ -776,12 +789,16 @@ router.delete('/:table/:id', authenticate, async (req, res, next) => {
     }
 
     if (table === 'users' || table === 'students') {
-      const user = memoryStore.users.find((record) => String(record.id) === String(id));
-      if (user?.role === 'ADMIN' && user.id === 'usr-admin') {
-        return sendError(res, 'The administrator account cannot be deleted.', 403, 'ADMIN_DELETE_FORBIDDEN');
-      }
-      if (role === 'FACULTY' && user?.role === 'ADMIN') {
-        return sendError(res, 'Faculty members cannot delete administrator accounts.', 403, 'FORBIDDEN');
+      try {
+        const result = await UserService.deleteStudentAccount({
+          studentId: String(id),
+          actor: req.user,
+          requireStudentRole: table === 'students',
+          requestId: req.requestId,
+        });
+        return sendSuccess(res, result, 'Record deleted successfully.');
+      } catch (delErr) {
+        return sendError(res, delErr.message, delErr.statusCode || 500, delErr.errorCode || 'DELETE_FAILED');
       }
     }
 

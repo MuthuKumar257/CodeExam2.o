@@ -14,9 +14,9 @@ export const INITIAL_INSTITUTIONS: Institution[] = [];
 
 export const DEMO_USERS: User[] = [
   {
-    id: 'usr-admin-cse-drngpit',
+    id: 'usr-admin-cse-drngp',
     name: 'CSE Administrator',
-    email: 'cse.admin@drngpit.ac.in',
+    email: 'cse.admin@drngp.ac.in',
     role: 'ADMIN',
     institutionId: 'inst-01',
     institutionName: 'Dr. N.G.P. Institute of Technology',

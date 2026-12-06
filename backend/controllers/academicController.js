@@ -36,7 +36,12 @@ function normalizeClassRow(c, allStudents = null) {
     ? inner.faculty_ids
     : staffIds;
 
-  const listedStudentIds = new Set(studentIds.map((id) => String(id).trim().toLowerCase()).filter(Boolean));
+  const listedStudentIds = new Set(
+    studentIds
+      .filter((id) => !memoryStore.deletedUserIds?.has(String(id).trim()))
+      .map((id) => String(id).trim().toLowerCase())
+      .filter(Boolean)
+  );
   let assignedCount = listedStudentIds.size;
   if (Array.isArray(allStudents)) {
     const clsId = String(inner.id || '').trim().toLowerCase();
@@ -300,7 +305,7 @@ export class AcademicController {
 
       const allStudents = await UserService.getStudentRecords();
       const allFaculty = (memoryStore.users || []).filter(
-        (u) => String(u.role).toUpperCase() === 'FACULTY' && !memoryStore.deletedUserIds?.has(u.id)
+        (u) => String(u.role).toUpperCase() === 'FACULTY' && !UserService.isDeletedStudent(u)
       );
 
       let list = (memoryStore.departments || []).map((d) => normalizeDepartmentRow(d, allStudents, allFaculty)).filter((d) => !memoryStore.deletedDepartmentIds?.has(d.id));
@@ -335,7 +340,9 @@ export class AcademicController {
       }
       if (!found) return sendError(res, 'Department not found.', 404, 'NOT_FOUND');
       const allStudents = await UserService.getStudentRecords();
-      const allFaculty = (memoryStore.users || []).filter((u) => String(u.role).toUpperCase() === 'FACULTY');
+      const allFaculty = (memoryStore.users || []).filter(
+        (u) => String(u.role).toUpperCase() === 'FACULTY' && !UserService.isDeletedStudent(u)
+      );
       return sendSuccess(res, normalizeDepartmentRow(found, allStudents, allFaculty));
     } catch (err) {
       next(err);

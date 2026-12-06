@@ -1,7 +1,7 @@
 import { SupabaseClient, User as SupabaseAuthUser } from '@supabase/supabase-js';
 import { io as createSocketClient } from 'socket.io-client';
 import { compressAvatarImage } from '../utils/imageCompressor';
-import { deduplicateStudentUsersById, deduplicateUsers, isStudentUser } from '../utils/classUtils';
+import { deduplicateStudentUsersById, deduplicateUsers, isStudentUser, isDeletedStudentUser } from '../utils/classUtils';
 import {
   supabase,
   isSupabaseClientConfigured as isSupabaseConfigured,
@@ -121,6 +121,7 @@ const LEGACY_DEMO_USER_EMAILS = new Set([
   'faculty@codeguard.edu',
   'student@codeguard.edu',
   'admin@codeguard.edu',
+  'cse.admin@drngpit.ac.in',
 ]);
 
 export function deduplicateById<T extends { id?: string | number }>(arr: T[] | null | undefined): T[] {
@@ -513,11 +514,25 @@ try {
       }
 
       if (table === 'users' || table === 'students' || table === 'faculty') {
-        if (action === 'delete') localUsers = localUsers.filter((u) => u.id !== id);
+        if (action === 'delete') {
+          localUsers = localUsers.filter((u) => u.id !== id);
+          if (id) {
+            localClasses = localClasses.map((cls) => ({
+              ...cls,
+              studentIds: (cls.studentIds || []).filter((sid) => sid !== id),
+              staffIds: (cls.staffIds || []).filter((sid) => sid !== id),
+              facultyIds: (cls.facultyIds || []).filter((sid) => sid !== id),
+            }));
+            saveStorage(STORAGE_KEYS.CLASSES, localClasses);
+            notify(listeners.classes, localClasses);
+          }
+        }
         else if (action === 'clear_all' || action === 'clear') localUsers = localUsers.filter((u) => u.role === 'ADMIN');
         else if (data) {
-          const incoming = Array.isArray(data) ? data : [data];
-          localUsers = deduplicateUsers([...localUsers, ...incoming.map(normalizeUserFields)]);
+          const incoming = (Array.isArray(data) ? data : [data])
+            .map(normalizeUserFields)
+            .filter((u) => !isDeletedStudentUser(u));
+          localUsers = deduplicateUsers([...localUsers.filter((u) => !isDeletedStudentUser(u)), ...incoming]);
         }
         saveStorage(STORAGE_KEYS.USERS, localUsers);
         notify(listeners.users, localUsers);
@@ -828,8 +843,8 @@ export async function fetchModularStudents(): Promise<void> {
       studentFetchRequestedAfterFlight = false;
       try {
         const records = await fetchAllPaginatedRecords<any>('/api/students', 1000);
-        const serverStudents = records.map(normalizeUserFields);
-        const nonStudents = localUsers.filter((user) => !isStudentUser(user));
+        const serverStudents = records.map(normalizeUserFields).filter((u) => !isDeletedStudentUser(u));
+        const nonStudents = localUsers.filter((user) => !isStudentUser(user) && !isDeletedStudentUser(user));
         localUsers = [
           ...deduplicateUsers(nonStudents),
           ...deduplicateStudentUsersById(serverStudents),
@@ -1738,17 +1753,42 @@ export async function saveUserToFirestore(user: User): Promise<void> {
 }
 
 export async function deleteUserFromFirestore(userId: string): Promise<void> {
-  const wasStudent = localUsers.some((user) => user.id === userId && isStudentUser(user));
-  localUsers = localUsers.filter((u) => u.id !== userId);
-  saveStorage(STORAGE_KEYS.USERS, localUsers);
-  notify(listeners.users, localUsers);
+  const targetUser = localUsers.find((user) => user.id === userId);
+  const wasStudent = Boolean(targetUser && isStudentUser(targetUser));
+  const resource: DeletableResource = wasStudent ? 'students' : 'users';
+  const previousUsers = [...localUsers];
+  const previousClasses = [...localClasses];
+
   try {
-    await deleteFromBackend('users', userId, true);
-    if (wasStudent) {
-      await Promise.all([fetchModularClasses(), fetchModularDepartments()]);
-    }
+    await deleteFromBackend(resource, userId, true);
+
+    localUsers = localUsers.filter((u) => u.id !== userId);
+    saveStorage(STORAGE_KEYS.USERS, localUsers);
+    notify(listeners.users, localUsers);
+
+    localClasses = localClasses.map((cls) => ({
+      ...cls,
+      studentIds: (cls.studentIds || []).filter((id) => id !== userId),
+      staffIds: (cls.staffIds || []).filter((id) => id !== userId),
+      facultyIds: (cls.facultyIds || []).filter((id) => id !== userId),
+    }));
+    saveStorage(STORAGE_KEYS.CLASSES, localClasses);
+    notify(listeners.classes, localClasses);
+
+    await Promise.allSettled([
+      fetchModularStudents(),
+      fetchModularClasses(),
+      fetchModularDepartments(),
+      fetchModularAssessments(),
+    ]);
   } catch (err) {
-    await Promise.all([fetchModularStudents(), fetchModularClasses(), fetchModularDepartments()]);
+    localUsers = previousUsers;
+    localClasses = previousClasses;
+    saveStorage(STORAGE_KEYS.USERS, localUsers);
+    saveStorage(STORAGE_KEYS.CLASSES, localClasses);
+    notify(listeners.users, localUsers);
+    notify(listeners.classes, localClasses);
+    await Promise.allSettled([fetchModularStudents(), fetchModularClasses(), fetchModularDepartments()]);
     throw err;
   }
 }

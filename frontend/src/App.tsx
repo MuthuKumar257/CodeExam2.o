@@ -1098,10 +1098,9 @@ export default function App() {
     try {
       await deleteUserFromFirestore(userId);
 
-      // State update
+      // Update users, classes, and assessments immediately without racing redundant class writes
       setUsers((prev) => prev.filter((u) => u.id !== userId));
 
-      // Remove from classes
       setClasses((prev) =>
         prev.map((cls) => {
           const currentStaff = cls.staffIds || [];
@@ -1110,14 +1109,32 @@ export default function App() {
           const hasStaff = currentStaff.includes(userId) || currentFaculty.includes(userId);
           const hasStudent = currentStudents.includes(userId);
           if (!hasStaff && !hasStudent) return cls;
-          const updated = {
+          const nextStudents = currentStudents.filter((id) => id !== userId);
+          return {
             ...cls,
             staffIds: currentStaff.filter((id) => id !== userId),
             facultyIds: currentFaculty.filter((id) => id !== userId),
-            studentIds: currentStudents.filter((id) => id !== userId),
-          };
-          saveClassToFirestore(updated).catch(console.error);
-          return updated;
+            studentIds: nextStudents,
+            student_ids: nextStudents,
+            studentCount: nextStudents.length,
+            student_count: nextStudents.length,
+          } as any;
+        })
+      );
+
+      setAssessments((prev) =>
+        prev.map((asm) => {
+          const candIds = (asm as any).candidateIds;
+          const candIdsSnake = (asm as any).candidate_ids;
+          const hasMatch =
+            (Array.isArray(candIds) && candIds.includes(userId)) ||
+            (Array.isArray(candIdsSnake) && candIdsSnake.includes(userId));
+          if (!hasMatch) return asm;
+          return {
+            ...asm,
+            ...(Array.isArray(candIds) ? { candidateIds: candIds.filter((id: string) => id !== userId) } : {}),
+            ...(Array.isArray(candIdsSnake) ? { candidate_ids: candIdsSnake.filter((id: string) => id !== userId) } : {}),
+          } as any;
         })
       );
     } catch (e) {
@@ -1128,34 +1145,39 @@ export default function App() {
 
   const handleBulkDeleteUsers = async (userIds: string[]) => {
     if (!userIds || userIds.length === 0) return;
-    const userIdsSet = new Set(userIds);
+    const deletedSet = new Set<string>();
 
     for (const userId of userIds) {
       try {
         await deleteUserFromFirestore(userId);
+        deletedSet.add(userId);
       } catch (err) {
         console.warn(`Bulk delete user warning for ${userId}:`, err);
       }
     }
 
-    setUsers((prev) => prev.filter((u) => !userIdsSet.has(u.id)));
+    if (deletedSet.size === 0) return;
+
+    setUsers((prev) => prev.filter((u) => !deletedSet.has(u.id)));
 
     setClasses((prev) =>
       prev.map((cls) => {
         const currentStaff = cls.staffIds || [];
         const currentFaculty = cls.facultyIds || [];
         const currentStudents = cls.studentIds || [];
-        const hasStaff = currentStaff.some((id) => userIdsSet.has(id)) || currentFaculty.some((id) => userIdsSet.has(id));
-        const hasStudent = currentStudents.some((id) => userIdsSet.has(id));
+        const hasStaff = currentStaff.some((id) => deletedSet.has(id)) || currentFaculty.some((id) => deletedSet.has(id));
+        const hasStudent = currentStudents.some((id) => deletedSet.has(id));
         if (!hasStaff && !hasStudent) return cls;
-        const updated = {
+        const nextStudents = currentStudents.filter((id) => !deletedSet.has(id));
+        return {
           ...cls,
-          staffIds: currentStaff.filter((id) => !userIdsSet.has(id)),
-          facultyIds: currentFaculty.filter((id) => !userIdsSet.has(id)),
-          studentIds: currentStudents.filter((id) => !userIdsSet.has(id)),
-        };
-        saveClassToFirestore(updated).catch(console.error);
-        return updated;
+          staffIds: currentStaff.filter((id) => !deletedSet.has(id)),
+          facultyIds: currentFaculty.filter((id) => !deletedSet.has(id)),
+          studentIds: nextStudents,
+          student_ids: nextStudents,
+          studentCount: nextStudents.length,
+          student_count: nextStudents.length,
+        } as any;
       })
     );
   };

@@ -69,6 +69,10 @@ export class AuthController {
         }
       }
 
+      if (user && UserService.isDeletedStudent(user)) {
+        return sendError(res, 'This student account has been deleted or deactivated.', 403, 'ACCOUNT_DELETED');
+      }
+
       let isAuthenticated = false;
       let supabaseAuthUser = null;
 
@@ -106,6 +110,9 @@ export class AuthController {
 
       if (!user || !isAuthenticated) {
         return sendError(res, 'Invalid email or password credentials.', 401, 'INVALID_CREDENTIALS');
+      }
+      if (UserService.isDeletedStudent(user)) {
+        return sendError(res, 'This student account has been deleted or deactivated.', 403, 'ACCOUNT_DELETED');
       }
 
       if (supabaseAuthUser && !user.auth_user_id) {
@@ -201,6 +208,9 @@ export class AuthController {
       }
 
       const user = await UserService.findUserById(req.user.id);
+      if (user && UserService.isDeletedStudent(user)) {
+        return sendError(res, 'This account has been deleted or deactivated.', 403, 'ACCOUNT_DELETED');
+      }
       if (!user) {
         return sendSuccess(res, req.user);
       }
@@ -265,6 +275,9 @@ export class AuthController {
       }
       if (!user) {
         return sendError(res, 'User identity could not be resolved.', 404, 'USER_NOT_FOUND');
+      }
+      if (UserService.isDeletedStudent(user)) {
+        return sendError(res, 'This account has been deleted or deactivated.', 403, 'ACCOUNT_DELETED');
       }
 
       const role = String(user.role || 'STUDENT').toUpperCase();

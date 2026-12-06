@@ -176,114 +176,19 @@ export class UserController {
   static async deleteUser(req, res, next) {
     const requestId = req.requestId || `REQ-${Date.now().toString(36)}`;
     try {
-      const userId = req.params.id;
-      if (!userId || typeof userId !== 'string' || !userId.trim()) {
-        return sendError(res, 'A valid User ID is required.', 400, 'MISSING_USER_ID', requestId);
-      }
-
-      // 1. Idempotency Check: Was this user already deleted?
-      if (!memoryStore.deletedUserIds) {
-        memoryStore.deletedUserIds = new Set();
-      }
-      if (memoryStore.deletedUserIds.has(userId)) {
-        logger.info(`[UserController] [${requestId}] User ${userId} already deleted. Returning idempotent success.`);
-        return sendSuccess(res, { id: userId, deleted: true, alreadyDeleted: true }, 'User has already been deleted.');
-      }
-
-      // 2. Locate user in memoryStore or Supabase
-      let index = memoryStore.users.findIndex((u) => u.id === userId);
-      let targetUser = index !== -1 ? memoryStore.users[index] : null;
-
-      if (!targetUser && isSupabaseConfigured && supabase) {
-        try {
-          const { data, error } = await supabase.from('users').select('*').eq('id', userId).maybeSingle();
-          if (!error && data) {
-            targetUser = unpackSupabaseRow(data);
-          }
-        } catch (sbLookupErr) {
-          logger.warn(`[UserController] [${requestId}] Supabase lookup before delete notice: ${sbLookupErr?.message}`);
-        }
-      }
-
-      if (!targetUser) {
-        logger.warn(`[UserController] [${requestId}] User ${userId} not found for deletion.`);
-        return sendError(res, 'User not found.', 404, 'NOT_FOUND', requestId);
-      }
-
-      // 3. Never delete master admin
-      if (String(targetUser.role).toUpperCase() === 'ADMIN' && targetUser.id === 'usr-admin') {
-        logger.warn(`[UserController] [${requestId}] Master admin deletion attempt rejected.`);
-        return sendError(res, 'The master administrator account cannot be deleted.', 403, 'ADMIN_DELETE_FORBIDDEN', requestId);
-      }
-
-      // 4. Authorization check: FACULTY can only delete STUDENTS / CANDIDATES
-      const requesterRole = String(req.user?.role || '').toUpperCase();
-      if (requesterRole === 'FACULTY' && !['STUDENT', 'CANDIDATE'].includes(String(targetUser.role).toUpperCase())) {
-        logger.warn(`[UserController] [${requestId}] Unauthorized delete attempt by ${requesterRole} on user ${userId} with role ${targetUser.role}`);
-        return sendError(res, 'Faculty members can only delete student accounts.', 403, 'FORBIDDEN', requestId);
-      }
-
-      // 5. Delete from the authoritative user table before changing the local cache.
-      if (isSupabaseConfigured && supabase) {
-        const { error: usersDelErr } = await supabase.from('users').delete().eq('id', userId);
-        if (usersDelErr?.code === 'PGRST205') {
-          const { error: profilesDelErr } = await supabase.from('profiles').delete().eq('id', userId);
-          if (profilesDelErr) throw profilesDelErr;
-        } else if (usersDelErr) {
-          throw usersDelErr;
-        } else {
-          const { error: profilesDelErr } = await supabase.from('profiles').delete().eq('id', userId);
-          if (profilesDelErr && profilesDelErr.code !== 'PGRST205') {
-            logger.warn(`[UserController] [${requestId}] Could not remove legacy profile: ${profilesDelErr.message}`);
-          }
-        }
-
-        if (supabase.auth?.admin?.deleteUser) {
-          try {
-            await supabase.auth.admin.deleteUser(userId);
-          } catch {}
-        }
-      }
-
-      // 6. Update the local cache after the persistent delete succeeds.
-      if (index !== -1) memoryStore.users.splice(index, 1);
-      memoryStore.deletedUserIds.add(userId);
-
-      // 7. Cascade: clean up user from all classes
-      if (Array.isArray(memoryStore.classes)) {
-        for (const cls of memoryStore.classes) {
-          let modified = false;
-          if (Array.isArray(cls.studentIds) && cls.studentIds.includes(userId)) {
-            cls.studentIds = cls.studentIds.filter((id) => id !== userId);
-            modified = true;
-          }
-          if (Array.isArray(cls.staffIds) && cls.staffIds.includes(userId)) {
-            cls.staffIds = cls.staffIds.filter((id) => id !== userId);
-            modified = true;
-          }
-          if (Array.isArray(cls.facultyIds) && cls.facultyIds.includes(userId)) {
-            cls.facultyIds = cls.facultyIds.filter((id) => id !== userId);
-            modified = true;
-          }
-          if (modified && isSupabaseConfigured && supabase) {
-            try {
-              await supabase.from('classes').update(cls).eq('id', cls.id);
-            } catch (clsErr) {
-              logger.warn(`[UserController] [${requestId}] Failed to update class ${cls.id}:`, clsErr?.message);
-            }
-          }
-        }
-      }
-
-      // 8. Real-time notification & response
-      broadcastDatabaseUpdate({ table: 'users', id: userId, action: 'delete' });
-      broadcastDatabaseUpdate({ table: 'students', id: userId, action: 'delete' });
-      broadcastDatabaseUpdate({ table: 'faculty', id: userId, action: 'delete' });
-
-      logger.info(`[UserController] [${requestId}] User ${userId} (${targetUser.email}) successfully deleted.`);
-      return sendSuccess(res, { id: userId, deleted: true }, 'User deleted successfully.');
+      const result = await UserService.deleteStudentAccount({
+        studentId: req.params.id,
+        actor: req.user,
+        requireStudentRole: false,
+        requestId,
+      });
+      const msg = result.alreadyDeleted ? 'User has already been deleted.' : 'User deleted successfully.';
+      return sendSuccess(res, result, msg);
     } catch (err) {
       logger.error(`[UserController] [${requestId}] Error deleting user: ${err.message}`);
+      if (err.statusCode && err.errorCode) {
+        return sendError(res, err.message, err.statusCode, err.errorCode, requestId);
+      }
       if (typeof next === 'function') {
         return next(err);
       }

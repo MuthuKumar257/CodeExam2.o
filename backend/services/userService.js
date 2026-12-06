@@ -88,10 +88,29 @@ export class UserService {
         : undefined;
 
     const authUid = user.auth_user_id || user.authUserId || null;
+    const isDeleted = this.isDeletedStudent(user);
+    const isActive = !isDeleted && user.is_active !== false && user.isActive !== false;
+    const status = String(user.status || (isDeleted ? 'DELETED' : 'ACTIVE')).toUpperCase();
+    const deletedAt = user.deleted_at || user.deletedAt || (isDeleted ? new Date().toISOString() : null);
+    const deletedBy = user.deleted_by || user.deletedBy || null;
+
+    cleanData.isDeleted = isDeleted;
+    cleanData.is_deleted = isDeleted;
+    cleanData.isActive = isActive;
+    cleanData.is_active = isActive;
+    cleanData.status = status;
+    if (deletedAt) {
+      cleanData.deletedAt = deletedAt;
+      cleanData.deleted_at = deletedAt;
+    }
+    if (deletedBy) {
+      cleanData.deletedBy = deletedBy;
+      cleanData.deleted_by = deletedBy;
+    }
 
     return {
       id: user.id,
-      ...(authUid ? { auth_user_id: authUid } : {}),
+      ...(authUid ? { auth_user_id: authUid } : { auth_user_id: null }),
       name: (user.name || '').trim(),
       email: normalizedEmail || (user.email || '').trim().toLowerCase(),
       role: String(user.role || 'STUDENT').toUpperCase(),
@@ -99,12 +118,565 @@ export class UserService {
       department: user.department || 'Computer Science & Engineering',
       institution_id: user.institution_id || user.institutionId || 'inst-01',
       avatar: user.avatar || null,
-      ...(hashedPassword ? { password: hashedPassword } : {}),
+      password: hashedPassword || null,
       class_ids: classIds,
+      is_deleted: isDeleted,
+      is_active: isActive,
+      status,
+      deleted_at: deletedAt,
+      deleted_by: deletedBy,
       data: cleanData,
       created_at: user.created_at || user.createdAt || new Date().toISOString(),
       updated_at: user.updated_at || user.updatedAt || new Date().toISOString(),
     };
+  }
+
+  static normalizeDepartmentName(dept) {
+    if (!dept || typeof dept !== 'string') return '';
+    const cleaned = dept
+      .trim()
+      .toLowerCase()
+      .replace(/&/g, ' and ')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const aliases = new Map([
+      ['cse', 'computer science and engineering'],
+      ['cs', 'computer science and engineering'],
+      ['computer science', 'computer science and engineering'],
+      ['ece', 'electronics and communication engineering'],
+      ['eee', 'electrical and electronics engineering'],
+      ['it', 'information technology'],
+      ['mech', 'mechanical engineering'],
+      ['civil', 'civil engineering'],
+      ['aids', 'artificial intelligence and data science'],
+      ['ai and ds', 'artificial intelligence and data science'],
+      ['aiml', 'artificial intelligence and machine learning'],
+      ['ai and ml', 'artificial intelligence and machine learning'],
+    ]);
+    return aliases.get(cleaned) || cleaned;
+  }
+
+  static isUuid(value) {
+    return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value.trim());
+  }
+
+  static buildClassPersistenceRow(cls = {}) {
+    const { data: _rawData, ...cleanCls } = cls || {};
+    const studentIds = Array.isArray(cls.student_ids || cls.studentIds)
+      ? Array.from(new Set((cls.student_ids || cls.studentIds).map(String)))
+      : [];
+    const staffIds = Array.isArray(cls.staff_ids || cls.staffIds)
+      ? Array.from(new Set((cls.staff_ids || cls.staffIds).map(String)))
+      : [];
+    const facultyIds = Array.isArray(cls.faculty_ids || cls.facultyIds)
+      ? Array.from(new Set((cls.faculty_ids || cls.facultyIds).map(String)))
+      : staffIds;
+    const studentCount = studentIds.length;
+    const updatedAt = new Date().toISOString();
+    return {
+      id: cls.id,
+      name: cls.name || '',
+      code: cls.code || '',
+      department: cls.department || cls.department_id || cls.departmentId || '',
+      semester: Number(cls.semester || 1),
+      academic_year: cls.academic_year || cls.academicYear || '2025-2026',
+      student_count: studentCount,
+      staff_ids: staffIds,
+      faculty_ids: facultyIds,
+      student_ids: studentIds,
+      data: {
+        ...(_rawData && typeof _rawData === 'object' ? _rawData : {}),
+        ...cleanCls,
+        studentIds,
+        student_ids: studentIds,
+        staffIds,
+        staff_ids: staffIds,
+        facultyIds,
+        faculty_ids: facultyIds,
+        studentCount,
+        student_count: studentCount,
+        updatedAt,
+      },
+      updated_at: updatedAt,
+    };
+  }
+
+  static async resolveActorProfile(actor) {
+    if (!actor) return null;
+    let resolved = { ...actor };
+    const actorId = String(actor.id || '').trim();
+    const actorEmail = this.normalizeEmail(actor.email);
+    const matched = (memoryStore.users || []).find(
+      (u) =>
+        (actorId && String(u.id) === actorId) ||
+        (actorEmail && this.normalizeEmail(u.email) === actorEmail)
+    );
+    if (matched) {
+      resolved = { ...matched, ...resolved, department: resolved.department || matched.department };
+      if (!resolved.classIds && !resolved.class_ids) {
+        resolved.classIds = matched.classIds || matched.class_ids || [];
+      }
+      return resolved;
+    }
+    if (isSupabaseConfigured && supabase && actorId) {
+      const fromDb = await this.findUserInSupabase('id', actorId);
+      if (fromDb) {
+        resolved = { ...fromDb, ...resolved, department: resolved.department || fromDb.department };
+        if (!resolved.classIds && !resolved.class_ids) {
+          resolved.classIds = fromDb.classIds || fromDb.class_ids || [];
+        }
+      }
+    }
+    return resolved;
+  }
+
+  static async canActorDeleteStudent({ actor, targetUser }) {
+    const actorRole = String(actor?.role || '').trim().toUpperCase();
+    if (!actor || !['ADMIN', 'FACULTY'].includes(actorRole)) {
+      const err = new Error('You do not have permission to delete student records.');
+      err.statusCode = 403;
+      err.errorCode = 'FORBIDDEN';
+      throw err;
+    }
+
+    const targetRole = String(targetUser?.role || '').trim().toUpperCase();
+    if (
+      targetRole === 'ADMIN' &&
+      ['usr-admin', 'usr-admin-cse-drngp'].includes(String(targetUser?.id))
+    ) {
+      const err = new Error('The master administrator account cannot be deleted.');
+      err.statusCode = 403;
+      err.errorCode = 'ADMIN_DELETE_FORBIDDEN';
+      throw err;
+    }
+
+    if (actorRole === 'ADMIN') {
+      return true;
+    }
+
+    // FACULTY checks
+    if (!['STUDENT', 'CANDIDATE'].includes(targetRole)) {
+      const err = new Error('Faculty members can only delete student accounts.');
+      err.statusCode = 403;
+      err.errorCode = 'FORBIDDEN';
+      throw err;
+    }
+
+    const resolvedActor = await this.resolveActorProfile(actor);
+    const actorIds = new Set(
+      [
+        resolvedActor?.id,
+        resolvedActor?.uid,
+        resolvedActor?.auth_user_id,
+        this.normalizeEmail(resolvedActor?.email),
+      ]
+        .filter(Boolean)
+        .map((v) => String(v).trim().toLowerCase())
+    );
+    const actorClassIds = new Set(
+      [
+        ...(Array.isArray(resolvedActor?.classIds) ? resolvedActor.classIds : []),
+        ...(Array.isArray(resolvedActor?.class_ids) ? resolvedActor.class_ids : []),
+        ...(Array.isArray(resolvedActor?.data?.classIds) ? resolvedActor.data.classIds : []),
+        ...(Array.isArray(resolvedActor?.data?.class_ids) ? resolvedActor.data.class_ids : []),
+      ]
+        .filter(Boolean)
+        .map((v) => String(v).trim().toLowerCase())
+    );
+
+    const targetIdLower = String(targetUser.id || '').trim().toLowerCase();
+    const targetEmailLower = this.normalizeEmail(targetUser.email);
+    const targetRegLower = this.normalizeRegisterNumber(
+      targetUser.register_number ?? targetUser.registerNumber ?? targetUser.registerNo
+    ).toLowerCase();
+    const targetIdentifiers = new Set([targetIdLower, targetEmailLower, targetRegLower].filter(Boolean));
+    const targetClassIds = new Set(
+      [
+        ...(Array.isArray(targetUser.classIds) ? targetUser.classIds : []),
+        ...(Array.isArray(targetUser.class_ids) ? targetUser.class_ids : []),
+        ...(Array.isArray(targetUser.data?.classIds) ? targetUser.data.classIds : []),
+        ...(Array.isArray(targetUser.data?.class_ids) ? targetUser.data.class_ids : []),
+      ]
+        .filter(Boolean)
+        .map((v) => String(v).trim().toLowerCase())
+    );
+
+    // 1. Check classroom assignment scope
+    let classesList = Array.isArray(memoryStore.classes) ? [...memoryStore.classes] : [];
+    if (classesList.length === 0 && isSupabaseConfigured && supabase) {
+      try {
+        const { data } = await supabase.from('classes').select('*');
+        if (Array.isArray(data)) {
+          classesList = data.map(unpackSupabaseRow);
+        }
+      } catch {}
+    }
+
+    for (const cls of classesList) {
+      if (!cls) continue;
+      const clsIdLower = String(cls.id || '').trim().toLowerCase();
+      const clsNameLower = String(cls.name || cls.className || '').trim().toLowerCase();
+
+      const staffList = [
+        ...(Array.isArray(cls.staffIds) ? cls.staffIds : []),
+        ...(Array.isArray(cls.staff_ids) ? cls.staff_ids : []),
+        ...(Array.isArray(cls.facultyIds) ? cls.facultyIds : []),
+        ...(Array.isArray(cls.faculty_ids) ? cls.faculty_ids : []),
+      ].map((id) => String(id).trim().toLowerCase());
+      const facultyInClass =
+        staffList.some((id) => actorIds.has(id)) ||
+        (clsIdLower && actorClassIds.has(clsIdLower)) ||
+        (clsNameLower && actorClassIds.has(clsNameLower));
+
+      if (!facultyInClass) continue;
+
+      const clsStudents = [
+        ...(Array.isArray(cls.studentIds) ? cls.studentIds : []),
+        ...(Array.isArray(cls.student_ids) ? cls.student_ids : []),
+      ].map((id) => String(id).trim().toLowerCase());
+
+      if (
+        clsStudents.some((sid) => targetIdentifiers.has(sid)) ||
+        (clsIdLower && targetClassIds.has(clsIdLower)) ||
+        (clsNameLower && targetClassIds.has(clsNameLower))
+      ) {
+        return true;
+      }
+    }
+
+    // Direct intersection between faculty classIds and target student classIds
+    for (const cid of targetClassIds) {
+      if (actorClassIds.has(cid)) return true;
+    }
+
+    // 2. Check assessments managed by this faculty containing explicit candidateIds
+    for (const asm of memoryStore.tests || []) {
+      const asmFacultyId = String(asm?.facultyId || asm?.faculty_id || asm?.creatorId || asm?.creator_id || '').trim().toLowerCase();
+      if (!asmFacultyId || !actorIds.has(asmFacultyId)) continue;
+      const candidates = [
+        ...(Array.isArray(asm.candidateIds) ? asm.candidateIds : []),
+        ...(Array.isArray(asm.candidate_ids) ? asm.candidate_ids : []),
+      ].map((id) => String(id).trim().toLowerCase());
+      if (candidates.some((cid) => targetIdentifiers.has(cid))) {
+        return true;
+      }
+    }
+
+    // 3. Department scope match (if student belongs to another dept, must have class match above; if same dept, permitted)
+    const actorDept = this.normalizeDepartmentName(resolvedActor?.department);
+    const targetDept = this.normalizeDepartmentName(targetUser?.department);
+    if (actorDept && targetDept && actorDept === targetDept) {
+      return true;
+    }
+
+    const err = new Error('You are not authorized to delete students outside your assigned classes or department.');
+    err.statusCode = 403;
+    err.errorCode = 'FORBIDDEN';
+    throw err;
+  }
+
+  static async hasHistoricalAcademicRecords(studentId, studentEmail = '') {
+    const normEmail = this.normalizeEmail(studentEmail);
+    const matchesStudent = (rec) => {
+      if (!rec || typeof rec !== 'object') return false;
+      const sid = String(rec.student_id || rec.studentId || rec.candidate_id || rec.candidateId || '').trim();
+      if (sid && sid === String(studentId)) return true;
+      const recEmail = this.normalizeEmail(rec.student_email || rec.candidate_email || rec.candidateEmail);
+      return Boolean(normEmail && recEmail && recEmail === normEmail);
+    };
+
+    const completedStatuses = new Set(['SUBMITTED', 'AUTO_SUBMITTED', 'TERMINATED_MALPRACTICE', 'DISQUALIFIED', 'COMPLETED', 'ENDED']);
+    const hasCompletedSession = (memoryStore.sessions || []).some(
+      (s) =>
+        matchesStudent(s) &&
+        (completedStatuses.has(String(s.status || s.attempt_status || s.state || '').toUpperCase()) ||
+          Boolean(s.submitted_at || s.completed_at || s.ended_at))
+    );
+    if (hasCompletedSession) return true;
+
+    if ((memoryStore.submissions || []).some(matchesStudent)) return true;
+
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const [{ data: subRows }, { data: recRows }, { data: attRows }] = await Promise.all([
+          supabase.from('submissions').select('id').eq('student_id', studentId).limit(1),
+          supabase.from('recordings').select('id').eq('student_id', studentId).limit(1),
+          supabase.from('attempts').select('id,status,submitted_at,completed_at').eq('student_id', studentId).limit(20),
+        ]);
+        if ((subRows && subRows.length > 0) || (recRows && recRows.length > 0)) return true;
+        if (Array.isArray(attRows) && attRows.some((a) => completedStatuses.has(String(a.status || '').toUpperCase()) || a.submitted_at || a.completed_at)) {
+          return true;
+        }
+      } catch {}
+    }
+    return false;
+  }
+
+  static async deleteStudentAccount({ studentId, actor, requireStudentRole = true, requestId = 'DEL-STU' }) {
+    if (!studentId || typeof studentId !== 'string' || !studentId.trim()) {
+      const err = new Error('Student ID is required.');
+      err.statusCode = 400;
+      err.errorCode = 'MISSING_ID';
+      throw err;
+    }
+
+    const trimmedId = studentId.trim();
+    if (!memoryStore.deletedUserIds) {
+      memoryStore.deletedUserIds = new Set();
+    }
+
+    let index = (memoryStore.users || []).findIndex((u) => String(u.id) === trimmedId);
+    let targetUser = index !== -1 ? memoryStore.users[index] : null;
+
+    if (!targetUser && isSupabaseConfigured && supabase) {
+      targetUser = await this.findUserById(trimmedId);
+      if (targetUser) {
+        index = memoryStore.users.findIndex((u) => String(u.id) === trimmedId);
+      }
+    }
+
+    if (!targetUser) {
+      if (memoryStore.deletedUserIds.has(trimmedId)) {
+        return { id: trimmedId, deleted: true, alreadyDeleted: true };
+      }
+      const err = new Error('Student not found.');
+      err.statusCode = 404;
+      err.errorCode = 'NOT_FOUND';
+      throw err;
+    }
+
+    if (this.isDeletedStudent(targetUser) || memoryStore.deletedUserIds.has(trimmedId)) {
+      memoryStore.deletedUserIds.add(trimmedId);
+      return { id: trimmedId, deleted: true, alreadyDeleted: true };
+    }
+
+    if (requireStudentRole && !this.isStudentRecord(targetUser)) {
+      const err = new Error('Student not found.');
+      err.statusCode = 404;
+      err.errorCode = 'NOT_FOUND';
+      throw err;
+    }
+
+    // Enforce backend role + department/classroom authorization before mutating any state
+    await this.canActorDeleteStudent({ actor, targetUser });
+
+    // Capture rollback snapshots so failures never leave partial in-memory/state corruption
+    const usersSnapshot = [...(memoryStore.users || [])];
+    const classesSnapshot = (memoryStore.classes || []).map((c) => ({ ...c }));
+    const testsSnapshot = (memoryStore.tests || []).map((t) => ({ ...t }));
+    const sessionsSnapshot = (memoryStore.sessions || []).map((s) => ({ ...s }));
+    const allocationsSnapshot = [...(memoryStore.allocations || [])];
+    const deletedSetSnapshot = new Set(memoryStore.deletedUserIds);
+
+    const now = new Date().toISOString();
+    const targetEmailNorm = this.normalizeEmail(targetUser.email);
+    const targetReg = this.normalizeRegisterNumber(
+      targetUser.register_number ?? targetUser.registerNumber ?? targetUser.registerNo
+    );
+    const targetIdentifiers = new Set([trimmedId, targetEmailNorm, targetReg.toLowerCase()].filter(Boolean));
+    const authUid = targetUser.auth_user_id || targetUser.authUserId || (this.isUuid(trimmedId) ? trimmedId : null);
+
+    try {
+      const preserveHistory = await this.hasHistoricalAcademicRecords(trimmedId, targetUser.email);
+
+      // 1. Delete Supabase Auth account first if UUID is linked so deleted student cannot re-authenticate
+      if (isSupabaseConfigured && supabase && authUid && this.isUuid(authUid) && supabase.auth?.admin?.deleteUser) {
+        try {
+          await supabase.auth.admin.deleteUser(authUid);
+        } catch (authDelErr) {
+          logger.warn(`[UserService] [${requestId}] Supabase Auth delete warning for ${authUid}: ${authDelErr?.message}`);
+        }
+      }
+
+      // 2. Soft-delete (if academic history exists) or hard-delete user profile in Supabase & memory
+      if (preserveHistory) {
+        const softDeletedUser = {
+          ...targetUser,
+          id: trimmedId,
+          auth_user_id: null,
+          password: null,
+          is_deleted: true,
+          isDeleted: true,
+          is_active: false,
+          isActive: false,
+          status: 'DELETED',
+          deleted_at: now,
+          deletedAt: now,
+          deleted_by: actor?.id || 'SYSTEM',
+          deletedBy: actor?.id || 'SYSTEM',
+          class_ids: [],
+          classIds: [],
+          updated_at: now,
+          updatedAt: now,
+        };
+        if (isSupabaseConfigured && supabase) {
+          const row = this.buildUserSupabaseRow(softDeletedUser);
+          await persistRecordToSupabase('users', row, { onConflict: 'id', fallbackTable: 'profiles' });
+          try {
+            await persistRecordToSupabase('profiles', row, { onConflict: 'id' });
+          } catch {}
+        }
+        if (index !== -1) {
+          memoryStore.users[index] = softDeletedUser;
+        } else {
+          memoryStore.users.push(softDeletedUser);
+        }
+      } else {
+        if (isSupabaseConfigured && supabase) {
+          const { error: usersDelErr } = await supabase.from('users').delete().eq('id', trimmedId);
+          if (usersDelErr && usersDelErr.code !== 'PGRST205') throw usersDelErr;
+          if (usersDelErr?.code === 'PGRST205') {
+            const { error: profDelErr } = await supabase.from('profiles').delete().eq('id', trimmedId);
+            if (profDelErr && profDelErr.code !== 'PGRST205') throw profDelErr;
+          } else {
+            const { error: profDelErr } = await supabase.from('profiles').delete().eq('id', trimmedId);
+            if (profDelErr && profDelErr.code !== 'PGRST205') {
+              logger.warn(`[UserService] [${requestId}] Profile delete warning: ${profDelErr.message}`);
+            }
+          }
+        }
+        if (index !== -1) {
+          memoryStore.users.splice(index, 1);
+        }
+      }
+
+      memoryStore.deletedUserIds.add(trimmedId);
+
+      // 3. Terminate any live/in-progress assessment sessions for the deleted student
+      const activeStates = new Set(['ACTIVE', 'IN_PROGRESS', 'ENVIRONMENT_CHECK']);
+      const completedAssessmentIds = new Set(
+        (memoryStore.sessions || [])
+          .filter(
+            (s) =>
+              (String(s.student_id || s.candidateId || s.studentId) === trimmedId ||
+                (targetEmailNorm && this.normalizeEmail(s.student_email || s.candidateEmail) === targetEmailNorm)) &&
+              !activeStates.has(String(s.status || s.attempt_status || s.state || '').toUpperCase())
+          )
+          .map((s) => String(s.test_id || s.assessmentId || ''))
+          .filter(Boolean)
+      );
+
+      for (const s of memoryStore.sessions || []) {
+        const sOwnerId = String(s.student_id || s.candidateId || s.studentId || '').trim();
+        const sOwnerEmail = this.normalizeEmail(s.student_email || s.candidateEmail);
+        const matches = sOwnerId === trimmedId || (targetEmailNorm && sOwnerEmail === targetEmailNorm);
+        const sState = String(s.status || s.attempt_status || s.state || '').toUpperCase();
+        if (matches && activeStates.has(sState)) {
+          s.status = 'ENDED';
+          s.attempt_status = 'TERMINATED_ACCOUNT_DELETED';
+          s.state = 'ENDED';
+          s.isActive = false;
+          s.is_active = false;
+          s.ended_at = now;
+          s.endedAt = now;
+          s.updated_at = now;
+          if (isSupabaseConfigured && supabase) {
+            try {
+              await persistRecordToSupabase(
+                'attempts',
+                { id: s.id, status: 'ENDED', ended_at: now, data: s, updated_at: now },
+                { onConflict: 'id', fallbackTable: 'sessions' }
+              );
+            } catch {}
+          }
+        }
+      }
+
+      // 4. Remove unsubmitted pre-exam question allocations while keeping allocations tied to submitted history
+      if (Array.isArray(memoryStore.allocations)) {
+        memoryStore.allocations = memoryStore.allocations.filter((alloc) => {
+          const allocStuId = String(alloc.student_id || alloc.studentId || '').trim();
+          const allocTestId = String(alloc.assessment_id || alloc.assessmentId || alloc.test_id || '').trim();
+          if (allocStuId !== trimmedId) return true;
+          return preserveHistory && completedAssessmentIds.has(allocTestId);
+        });
+      }
+      if (isSupabaseConfigured && supabase && !preserveHistory) {
+        try {
+          await supabase.from('student_question_allocations').delete().eq('student_id', trimmedId);
+        } catch {}
+      }
+
+      // 5. Cascade remove student from classes (using proper Supabase snake_case schema mapping!)
+      if (Array.isArray(memoryStore.classes)) {
+        for (const cls of memoryStore.classes) {
+          let modified = false;
+          for (const key of ['studentIds', 'student_ids']) {
+            if (Array.isArray(cls[key])) {
+              const filtered = cls[key].filter((id) => !targetIdentifiers.has(String(id).trim().toLowerCase()));
+              if (filtered.length !== cls[key].length) {
+                cls[key] = filtered;
+                modified = true;
+              }
+            }
+          }
+          if (modified) {
+            const countVal = Array.isArray(cls.studentIds) ? cls.studentIds.length : (cls.student_ids?.length || 0);
+            cls.student_count = countVal;
+            cls.studentCount = countVal;
+            cls.updated_at = now;
+            if (isSupabaseConfigured && supabase) {
+              try {
+                await persistRecordToSupabase('classes', this.buildClassPersistenceRow(cls), { onConflict: 'id' });
+              } catch (clsErr) {
+                logger.warn(`[UserService] [${requestId}] Class cascade update notice (${cls.id}): ${clsErr?.message}`);
+              }
+            }
+          }
+        }
+      }
+
+      // 6. Cascade remove student from assessment candidate assignment lists (preserve tests/results intact)
+      if (Array.isArray(memoryStore.tests)) {
+        for (const test of memoryStore.tests) {
+          let testModified = false;
+          for (const key of ['candidateIds', 'candidate_ids']) {
+            if (Array.isArray(test[key])) {
+              const filtered = test[key].filter((id) => !targetIdentifiers.has(String(id).trim().toLowerCase()));
+              if (filtered.length !== test[key].length) {
+                test[key] = filtered;
+                testModified = true;
+              }
+            }
+          }
+          if (testModified && isSupabaseConfigured && supabase) {
+            try {
+              const updatedData = {
+                ...(test.data && typeof test.data === 'object' ? test.data : {}),
+                candidateIds: test.candidateIds || test.candidate_ids || [],
+                candidate_ids: test.candidate_ids || test.candidateIds || [],
+              };
+              await supabase
+                .from('assessments')
+                .update({ data: updatedData, updated_at: now })
+                .eq('id', test.id);
+            } catch {}
+          }
+        }
+      }
+
+      savePersistentStore();
+
+      const { broadcastDatabaseUpdate } = await import('../websocket/testSocket.js');
+      broadcastDatabaseUpdate({ table: 'users', id: trimmedId, action: 'delete' });
+      broadcastDatabaseUpdate({ table: 'students', id: trimmedId, action: 'delete' });
+
+      return {
+        id: trimmedId,
+        deleted: true,
+        softDeleted: preserveHistory,
+        preservedHistoricalRecords: preserveHistory,
+      };
+    } catch (err) {
+      memoryStore.users = usersSnapshot;
+      memoryStore.classes = classesSnapshot;
+      memoryStore.tests = testsSnapshot;
+      memoryStore.sessions = sessionsSnapshot;
+      memoryStore.allocations = allocationsSnapshot;
+      memoryStore.deletedUserIds = deletedSetSnapshot;
+      throw err;
+    }
   }
 
   static mergeUserIntoMemory(unpacked) {
@@ -332,6 +904,12 @@ export class UserService {
       // Check existing user in database / cache
       const existing = await this.findUserByNormalizedEmail(normalizedEmail);
       if (existing) {
+        if (this.isDeletedStudent(existing)) {
+          const error = new Error('This student account was deleted and cannot be re-registered with the same email.');
+          error.statusCode = 409;
+          error.errorCode = 'STUDENT_DELETED';
+          throw error;
+        }
         const error = new Error('This email is already registered to another person.');
         error.statusCode = 409;
         error.errorCode = 'EMAIL_ALREADY_EXISTS';
@@ -541,7 +1119,7 @@ export class UserService {
           }
           if (Array.isArray(data)) {
             for (const u of data) {
-              const unpacked = u.data && typeof u.data === 'object' ? { ...u.data, ...u } : u;
+              const unpacked = unpackSupabaseRow(u);
               const normEmail = this.normalizeEmail(unpacked.email);
               if (normEmail) {
                 existingEmailMap.set(normEmail, unpacked);
@@ -566,7 +1144,7 @@ export class UserService {
           }
           if (Array.isArray(data)) {
             for (const u of data) {
-              const unpacked = u.data && typeof u.data === 'object' ? { ...u.data, ...u } : u;
+              const unpacked = unpackSupabaseRow(u);
               const rawReg = unpacked.register_number || unpacked.registerNumber || unpacked.registerNo;
               const normReg = this.normalizeRegisterNumber(rawReg);
               if (normReg) {
@@ -585,12 +1163,16 @@ export class UserService {
     for (const candidate of validCandidates) {
       const existingEmail = existingEmailMap.get(candidate.email);
       if (existingEmail) {
+        const isDeleted = this.isDeletedStudent(existingEmail);
         alreadyRegistered.push({
           email: candidate.email,
           name: candidate.name,
           registerNumber: candidate.registerNumber,
           existingId: existingEmail.id,
-          reason: 'Email already registered in database',
+          deleted: isDeleted,
+          reason: isDeleted
+            ? 'Student account was previously deleted'
+            : 'Email already registered in database',
         });
         continue;
       }
@@ -598,12 +1180,16 @@ export class UserService {
       if (candidate.registerNumber) {
         const existingReg = existingRegMap.get(candidate.registerNumber.toUpperCase());
         if (existingReg) {
+          const isDeleted = this.isDeletedStudent(existingReg);
           alreadyRegistered.push({
             email: candidate.email,
             name: candidate.name,
             registerNumber: candidate.registerNumber,
             existingId: existingReg.id,
-            reason: `Register number ${candidate.registerNumber} already registered in database`,
+            deleted: isDeleted,
+            reason: isDeleted
+              ? `Register number ${candidate.registerNumber} belongs to a deleted student account`
+              : `Register number ${candidate.registerNumber} already registered in database`,
           });
           continue;
         }
@@ -752,36 +1338,34 @@ export class UserService {
       };
     };
 
-    // If Supabase is available and has users table, query it with pagination
+    // If Supabase is available and has users table, query active records with pagination
     if (isSupabaseConfigured && supabase) {
       try {
         let sourceTable = 'users';
-        let query = supabase.from('users').select('*', { count: 'exact' });
-        if (role) {
-          const rUpper = String(role).toUpperCase();
-          if (rUpper === 'STUDENT' || rUpper === 'CANDIDATE') {
-            query = query.in('role', ['STUDENT', 'CANDIDATE', 'student', 'candidate']);
-          } else {
-            query = query.eq('role', rUpper);
+        const buildQuery = (tableName, includeActiveFilter = true) => {
+          let q = supabase.from(tableName).select('*', { count: 'exact' });
+          if (includeActiveFilter) {
+            q = q.eq('is_deleted', false);
           }
-        }
-        if (department) query = query.eq('department', department);
+          if (role) {
+            const rUpper = String(role).toUpperCase();
+            if (rUpper === 'STUDENT' || rUpper === 'CANDIDATE') {
+              q = q.in('role', ['STUDENT', 'CANDIDATE', 'student', 'candidate']);
+            } else {
+              q = q.eq('role', rUpper);
+            }
+          }
+          if (department) q = q.eq('department', department);
+          return q;
+        };
 
         const from = (p - 1) * l;
         const to = from + l - 1;
-        let { data, count, error } = await query.range(from, to);
+        let { data, count, error } = await buildQuery('users', true).range(from, to);
 
         if (error && error.code === 'PGRST205') {
           sourceTable = 'profiles';
-          let profileQuery = supabase.from('profiles').select('*', { count: 'exact' });
-          if (role) {
-            const rUpper = String(role).toUpperCase();
-            profileQuery = rUpper === 'STUDENT' || rUpper === 'CANDIDATE'
-              ? profileQuery.in('role', ['STUDENT', 'CANDIDATE', 'student', 'candidate'])
-              : profileQuery.eq('role', rUpper);
-          }
-          if (department) profileQuery = profileQuery.eq('department', department);
-          const profRes = await profileQuery.range(from, to);
+          const profRes = await buildQuery('profiles', true).range(from, to);
           data = profRes.data;
           count = profRes.count;
           error = profRes.error;

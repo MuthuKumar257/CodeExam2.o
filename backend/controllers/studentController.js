@@ -159,67 +159,22 @@ export class StudentController {
   static async deleteStudent(req, res, next) {
     const requestId = req.requestId || `REQ-${Date.now().toString(36)}`;
     try {
-      const studentId = req.params.id;
-      if (!studentId || typeof studentId !== 'string' || !studentId.trim()) {
-        return sendError(res, 'Student ID is required.', 400, 'MISSING_ID', requestId);
-      }
-
-      if (!memoryStore.deletedUserIds) {
-        memoryStore.deletedUserIds = new Set();
-      }
-      if (memoryStore.deletedUserIds.has(studentId)) {
-        return sendSuccess(res, { id: studentId, deleted: true, alreadyDeleted: true }, 'Student already deleted.');
-      }
-
-      const index = memoryStore.users.findIndex((u) => u.id === studentId && ['STUDENT', 'CANDIDATE'].includes(String(u.role).toUpperCase()));
-      if (index === -1) {
-        return sendError(res, 'Student not found.', 404, 'NOT_FOUND', requestId);
-      }
-
-      if (isSupabaseConfigured && supabase) {
-        const usersDelete = await supabase.from('users').delete().eq('id', studentId);
-        if (usersDelete.error && usersDelete.error.code !== 'PGRST205') throw usersDelete.error;
-        if (usersDelete.error?.code === 'PGRST205') {
-          const profilesDelete = await supabase.from('profiles').delete().eq('id', studentId);
-          if (profilesDelete.error) throw profilesDelete.error;
-        } else {
-          const profilesDelete = await supabase.from('profiles').delete().eq('id', studentId);
-          if (profilesDelete.error && profilesDelete.error.code !== 'PGRST205') throw profilesDelete.error;
-        }
-        if (supabase.auth?.admin?.deleteUser) {
-          try { await supabase.auth.admin.deleteUser(studentId); } catch {}
-        }
-      }
-
-      memoryStore.users.splice(index, 1);
-      memoryStore.deletedUserIds.add(studentId);
-
-      // Cascade remove student from classes
-      if (Array.isArray(memoryStore.classes)) {
-        for (const cls of memoryStore.classes) {
-          if (Array.isArray(cls.studentIds) && cls.studentIds.includes(studentId)) {
-            cls.studentIds = cls.studentIds.filter((id) => id !== studentId);
-            if (isSupabaseConfigured && supabase) {
-              try {
-                await supabase.from('classes').update(cls).eq('id', cls.id);
-              } catch {}
-            }
-          }
-        }
-      }
-
-      savePersistentStore();
-
-      const { broadcastDatabaseUpdate } = await import('../websocket/testSocket.js');
-      broadcastDatabaseUpdate({ table: 'users', id: studentId, action: 'delete' });
-      broadcastDatabaseUpdate({ table: 'students', id: studentId, action: 'delete' });
-
-      return sendSuccess(res, { id: studentId, deleted: true }, 'Student deleted.');
+      const result = await UserService.deleteStudentAccount({
+        studentId: req.params.id,
+        actor: req.user,
+        requireStudentRole: true,
+        requestId,
+      });
+      const msg = result.alreadyDeleted ? 'Student already deleted.' : 'Student deleted.';
+      return sendSuccess(res, result, msg);
     } catch (err) {
+      if (err.statusCode && err.errorCode) {
+        return sendError(res, err.message, err.statusCode, err.errorCode, requestId);
+      }
       if (typeof next === 'function') {
         return next(err);
       }
-      return sendError(res, err.message, err.statusCode || 500, err.errorCode || 'INTERNAL_ERROR', requestId);
+      return sendError(res, err.message || 'Unable to delete student.', 500, 'INTERNAL_ERROR', requestId);
     }
   }
 }

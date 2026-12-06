@@ -3,7 +3,7 @@ import * as XLSX from 'xlsx';
 import { GraduationCap, Mail, Plus, Search, UserPlus, CheckCircle2, FileSpreadsheet, Upload, AlertCircle, Trash2, HelpCircle, Download, Key, Loader2, Edit3, RefreshCw } from 'lucide-react';
 import { Classroom, User } from '../../types';
 import { saveUserToFirestore, saveClassToFirestore } from '../../services/firebase';
-import { isStudentAssignedToClass, isStudentUser, syncStudentsToClassroom } from '../../utils/classUtils';
+import { isStudentAssignedToClass, isStudentUser, isDeletedStudentUser, syncStudentsToClassroom } from '../../utils/classUtils';
 
 interface CandidatesPageProps {
   selectedClass: Classroom | null;
@@ -67,6 +67,8 @@ export const CandidatesPage: React.FC<CandidatesPageProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isRemoving, setIsRemoving] = useState(false);
   const [deletingStudentId, setDeletingStudentId] = useState<string | null>(null);
+  const [confirmDeleteStudent, setConfirmDeleteStudent] = useState<User | null>(null);
+  const [deleteModalError, setDeleteModalError] = useState('');
   const [resettingStudentId, setResettingStudentId] = useState<string | null>(null);
   const [selectedStudentIds, setSelectedStudentIds] = useState<string[]>([]);
   const [successMsg, setSuccessMsg] = useState('');
@@ -140,23 +142,32 @@ export const CandidatesPage: React.FC<CandidatesPageProps> = ({
     }
   };
 
-  const handleDeleteStudentClick = async (student: User) => {
-    if (window.confirm("Are you sure you want to delete this item? This action cannot be undone.")) {
-      setDeletingStudentId(student.id);
-      setActionErrorMsg('');
-      try {
-        if (onDeleteStudentUser) {
-          await onDeleteStudentUser(student.id);
-        } else {
-          throw new Error('Student deletion is unavailable.');
-        }
-        setActionBannerMsg(`Student "${student.name}" deleted successfully.`);
-        setTimeout(() => setActionBannerMsg(''), 4000);
-      } catch (err: any) {
-        setActionErrorMsg(err?.message || 'Failed to delete student.');
-      } finally {
-        setDeletingStudentId(null);
+  const handleDeleteStudentClick = (student: User) => {
+    setDeleteModalError('');
+    setConfirmDeleteStudent(student);
+  };
+
+  const handleConfirmDeleteStudent = async () => {
+    const student = confirmDeleteStudent;
+    if (!student) return;
+    setDeletingStudentId(student.id);
+    setDeleteModalError('');
+    setActionErrorMsg('');
+    try {
+      if (!onDeleteStudentUser) {
+        throw new Error('Student deletion is unavailable.');
       }
+      await onDeleteStudentUser(student.id);
+      setSelectedStudentIds((prev) => prev.filter((id) => id !== student.id));
+      setConfirmDeleteStudent(null);
+      setActionBannerMsg(`Student "${student.name}" (${student.id}) deleted successfully.`);
+      setTimeout(() => setActionBannerMsg(''), 4000);
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to delete student.';
+      setDeleteModalError(msg);
+      setActionErrorMsg(msg);
+    } finally {
+      setDeletingStudentId(null);
     }
   };
 
@@ -254,9 +265,9 @@ export const CandidatesPage: React.FC<CandidatesPageProps> = ({
     );
   }
 
-  // Find users belonging to this class
+  // Find active (non-deleted) students belonging to this class
   const classStudents = users.filter(
-    (u) => isStudentUser(u) && isStudentAssignedToClass(selectedClass, u)
+    (u) => isStudentUser(u) && !isDeletedStudentUser(u) && isStudentAssignedToClass(selectedClass, u)
   );
 
   const filteredStudents = classStudents.filter((student) => {
@@ -651,12 +662,18 @@ export const CandidatesPage: React.FC<CandidatesPageProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
-          <div
-            className="flex items-center space-x-2 px-3.5 py-2.5 rounded bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-bold text-xs shadow-sm"
-            title="Auto Sync is active: Candidate rosters are continuously matched and synchronized"
-          >
+          <div className="flex items-center space-x-2">
+            <div className="px-3 py-2 rounded bg-slate-900 border border-slate-800 text-xs font-semibold text-slate-300">
+              <span>{filteredStudents.length}</span>
+              <span className="text-slate-500"> / {classStudents.length} Students</span>
+            </div>
+            <div
+              className="flex items-center space-x-2 px-3.5 py-2.5 rounded bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 font-bold text-xs shadow-sm"
+              title="Auto Sync is active: Candidate rosters are continuously matched and synchronized"
+            >
             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
             <span>Auto Sync Active</span>
+          </div>
           </div>
 
           <button
@@ -1240,6 +1257,97 @@ export const CandidatesPage: React.FC<CandidatesPageProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Confirm Delete Student Modal */}
+      {confirmDeleteStudent && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-student-modal-title"
+        >
+          <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full shadow-2xl p-6 space-y-4">
+            <div className="flex items-start space-x-3">
+              <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 id="delete-student-modal-title" className="text-base font-bold text-white">
+                  Delete Student Account?
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Are you sure you want to delete this student from{' '}
+                  <span className="text-slate-200 font-semibold">{selectedClass.name}</span> and revoke portal access?
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-slate-950 border border-slate-800 p-3.5 space-y-1.5 text-xs">
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Name</span>
+                <span className="text-white font-semibold text-right">{confirmDeleteStudent.name}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Register No</span>
+                <span className="text-slate-300 font-mono text-right">
+                  {confirmDeleteStudent.registerNumber || confirmDeleteStudent.registerNo || (confirmDeleteStudent as any).register_number || 'N/A'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Email</span>
+                <span className="text-slate-300 text-right break-all">{confirmDeleteStudent.email}</span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-500">Student ID</span>
+                <span className="text-slate-400 font-mono text-[11px] text-right">{confirmDeleteStudent.id}</span>
+              </div>
+            </div>
+
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              This will immediately revoke login and exam access and remove classroom assignments. Existing submitted exam history is preserved safely when required.
+            </p>
+
+            {deleteModalError && (
+              <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{deleteModalError}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end space-x-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                disabled={deletingStudentId === confirmDeleteStudent.id}
+                onClick={() => {
+                  setConfirmDeleteStudent(null);
+                  setDeleteModalError('');
+                }}
+                className="px-4 py-2 rounded-xl text-xs bg-slate-800 text-slate-300 hover:bg-slate-700 disabled:opacity-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={deletingStudentId === confirmDeleteStudent.id}
+                onClick={handleConfirmDeleteStudent}
+                className="px-4 py-2 rounded-xl text-xs font-bold bg-rose-600 text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer flex items-center gap-1.5"
+              >
+                {deletingStudentId === confirmDeleteStudent.id ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Deleting...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Confirm Delete</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

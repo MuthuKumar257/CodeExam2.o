@@ -152,11 +152,12 @@ export class FacultyController {
           }
           if (modified && isSupabaseConfigured && supabase) {
             try {
-              await supabase.from('classes').update(cls).eq('id', cls.id);
+              await persistRecordToSupabase('classes', UserService.buildClassPersistenceRow(cls), { onConflict: 'id' });
             } catch {}
           }
         }
       }
+      savePersistentStore();
 
       const { broadcastDatabaseUpdate } = await import('../websocket/testSocket.js');
       broadcastDatabaseUpdate({ table: 'users', id: facultyId, action: 'delete' });

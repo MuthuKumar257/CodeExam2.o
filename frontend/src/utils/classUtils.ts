@@ -140,7 +140,7 @@ export function getAssessmentEligibleStudentCount(
 }
 
 export function isStudentAssignedToClass(cls: Classroom, stu: User): boolean {
-  if (!cls || !stu) return false;
+  if (!cls || !stu || isDeletedStudentUser(stu)) return false;
   const cStudentIds = [
     ...(cls.studentIds || []),
     ...((cls as any).student_ids || []),
@@ -219,12 +219,21 @@ export function isFacultyAssignedToClass(cls: Classroom, fac: User): boolean {
 export function syncStudentsToClassroom(cls: Classroom, allUsers: User[]): { updatedClass: Classroom; updatedUsers: User[] } {
   if (!cls) return { updatedClass: cls, updatedUsers: [] };
 
+  const deletedIds = new Set(
+    allUsers
+      .filter(isDeletedStudentUser)
+      .map((u) => String(u.id || '').trim())
+      .filter(Boolean)
+  );
+
   const matchedStudents = allUsers.filter(
-    (u) => isStudentUser(u) && isStudentAssignedToClass(cls, u)
+    (u) => isStudentUser(u) && !isDeletedStudentUser(u) && isStudentAssignedToClass(cls, u)
   );
 
   const matchedIds = matchedStudents.map((s) => s.id);
-  const existingIds = (cls.studentIds || []).map((id) => String(id).trim());
+  const existingIds = (cls.studentIds || [])
+    .map((id) => String(id).trim())
+    .filter((id) => Boolean(id) && !deletedIds.has(id));
 
   // Deduplicate merged IDs
   const combinedIds = Array.from(new Set([...existingIds, ...matchedIds]));

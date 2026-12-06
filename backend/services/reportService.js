@@ -1,10 +1,11 @@
 import { memoryStore } from './supabaseService.js';
+import { UserService } from './userService.js';
 
 export class ReportService {
   static async getOverviewReport() {
     const activeTests = memoryStore.tests.filter((t) => !t.is_deleted && t.status !== 'DELETED');
-    const totalStudents = memoryStore.users.filter((u) => u.role === 'STUDENT').length;
-    const totalFaculty = memoryStore.users.filter((u) => u.role === 'FACULTY').length;
+    const totalStudents = memoryStore.users.filter((u) => UserService.isStudentRecord(u) && !UserService.isDeletedStudent(u)).length;
+    const totalFaculty = memoryStore.users.filter((u) => String(u.role || '').toUpperCase() === 'FACULTY' && !UserService.isDeletedStudent(u)).length;
     const totalQuestions = memoryStore.questions.length;
     const totalSessions = memoryStore.sessions.length;
     const completedSessions = memoryStore.sessions.filter(

@@ -10,6 +10,26 @@ if (!JWT_SECRET) {
 }
 const allowDevHeaderAuth = process.env.NODE_ENV !== 'production' && process.env.ALLOW_INSECURE_DEV_AUTH !== 'false';
 
+function isUserAccountDeleted(userId, email = '') {
+  if (userId && memoryStore.deletedUserIds?.has(String(userId))) return true;
+  const emailNorm = typeof email === 'string' ? email.trim().toLowerCase() : '';
+  const match = (memoryStore.users || []).find(
+    (u) =>
+      (userId && String(u.id) === String(userId)) ||
+      (emailNorm && String(u.email || '').trim().toLowerCase() === emailNorm)
+  );
+  if (!match) return false;
+  const status = String(match.status || '').toUpperCase();
+  return Boolean(
+    memoryStore.deletedUserIds?.has(match.id) ||
+    match.isDeleted === true ||
+    match.is_deleted === true ||
+    match.deletedAt ||
+    match.deleted_at ||
+    status === 'DELETED'
+  );
+}
+
 function getBearerToken(req) {
   const header = req.headers.authorization;
   if (typeof header !== 'string' || !header.startsWith('Bearer ')) return null;
@@ -38,6 +58,9 @@ export async function authenticate(req, res, next) {
   if (token) {
     try {
       const decoded = jwt.verify(token, JWT_SECRET);
+      if (isUserAccountDeleted(decoded?.id, decoded?.email)) {
+        return sendError(res, 'This account has been deleted or deactivated.', 403, 'ACCOUNT_DELETED', req.requestId);
+      }
       req.user = decoded;
       return next();
     } catch (err) {
@@ -49,6 +72,9 @@ export async function authenticate(req, res, next) {
             const appUser = memoryStore.users.find(
               (u) => (u.email || '').toLowerCase() === emailLower || u.id === data.user.id
             );
+            if (isUserAccountDeleted(appUser?.id || data.user.id, data.user.email)) {
+              return sendError(res, 'This account has been deleted or deactivated.', 403, 'ACCOUNT_DELETED', req.requestId);
+            }
             req.user = {
               id: appUser?.id || data.user.id,
               email: data.user.email,
@@ -74,6 +100,9 @@ export async function authenticate(req, res, next) {
   // development. A caller-supplied x-user-id cannot establish session ownership.
   const devUser = isHeartbeatRoute ? null : getDevHeaderUser(req);
   if (devUser) {
+    if (isUserAccountDeleted(devUser.id, devUser.email)) {
+      return sendError(res, 'This account has been deleted or deactivated.', 403, 'ACCOUNT_DELETED', req.requestId);
+    }
     req.user = {
       id: devUser.id,
       email: devUser.email,
@@ -102,7 +131,10 @@ export async function optionalAuthenticate(req, res, next) {
 
   if (token) {
     try {
-      req.user = jwt.verify(token, JWT_SECRET);
+      const decoded = jwt.verify(token, JWT_SECRET);
+      if (!isUserAccountDeleted(decoded?.id, decoded?.email)) {
+        req.user = decoded;
+      }
       return next();
     } catch {
       if (isSupabaseConfigured && supabase) {
@@ -113,6 +145,9 @@ export async function optionalAuthenticate(req, res, next) {
             const appUser = memoryStore.users.find(
               (u) => (u.email || '').toLowerCase() === emailLower || u.id === data.user.id
             );
+            if (isUserAccountDeleted(appUser?.id || data.user.id, data.user.email)) {
+              return sendError(res, 'This account has been deleted or deactivated.', 403, 'ACCOUNT_DELETED', req.requestId);
+            }
             req.user = {
               id: appUser?.id || data.user.id,
               email: data.user.email,

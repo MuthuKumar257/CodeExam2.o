@@ -62,9 +62,9 @@ logDatabaseStartup({ configured: isSupabaseConfigured, url: supabaseUrl });
 // Initial seed data for out-of-the-box readiness
 export const defaultUsers = [
   {
-    id: 'usr-admin-cse-drngpit',
+    id: 'usr-admin-cse-drngp',
     name: 'CSE Administrator',
-    email: 'cse.admin@drngpit.ac.in',
+    email: 'cse.admin@drngp.ac.in',
     password: '$2a$10$CQSSpupAtyPZZUxWYOw2uOJ.aR5jd3zZtgx802BRQmVXf5aJr9bC.', // Admin@123
     role: 'ADMIN',
     department: 'Computer Science and Engineering',
@@ -218,6 +218,18 @@ export async function syncFromSupabaseOnStartup() {
       if (production) throw userLoad.error;
     } else {
       memoryStore.users = userLoad.rows.map(unpackSupabaseRow);
+      if (!memoryStore.deletedUserIds) memoryStore.deletedUserIds = new Set();
+      for (const u of memoryStore.users) {
+        if (
+          u.is_deleted === true ||
+          u.isDeleted === true ||
+          u.deleted_at ||
+          u.deletedAt ||
+          String(u.status || '').toUpperCase() === 'DELETED'
+        ) {
+          memoryStore.deletedUserIds.add(u.id);
+        }
+      }
       logger.info(`[StartupSync] Successfully synced ${memoryStore.users.length} users from Supabase PostgreSQL.`);
     }
 
