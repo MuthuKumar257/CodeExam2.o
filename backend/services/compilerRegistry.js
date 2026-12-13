@@ -466,9 +466,16 @@ export function getLanguageSpec(lang) {
 }
 
 /**
- * Checks availability of all registered toolchains on current host
+ * Checks availability of all registered toolchains on current host (and Judge0 when configured)
  */
 export async function auditToolchains() {
+  const { isJudge0Configured, verifyJudge0Connection } = await import('./judge0Service.js');
+  const judge0Active = isJudge0Configured();
+  let judge0Status = null;
+  if (judge0Active) {
+    judge0Status = await verifyJudge0Connection().catch(() => null);
+  }
+
   const report = {};
   for (const [id, spec] of Object.entries(LANGUAGE_REGISTRY)) {
     let compilerAvailable = true;
@@ -495,6 +502,7 @@ export async function auditToolchains() {
     }
 
     const readyLocally = compilerAvailable && runtimeAvailable;
+    const judge0Lang = judge0Status?.supportedLanguages?.[id] || null;
 
     report[id] = {
       id,
@@ -514,6 +522,21 @@ export async function auditToolchains() {
         version: runtimeVersion,
       } : null,
       sandboxFallbackAvailable: Boolean(spec.judge0Id),
+      judge0: judge0Active
+        ? {
+            configured: true,
+            connected: Boolean(judge0Status?.reachable && judge0Status?.authenticated),
+            available: Boolean(judge0Lang?.available),
+            languageId: judge0Lang?.judge0Id ?? null,
+            languageName: judge0Lang?.judge0Name ?? null,
+          }
+        : {
+            configured: false,
+            connected: false,
+            available: false,
+            languageId: null,
+            languageName: null,
+          },
     };
   }
   return report;
@@ -524,17 +547,35 @@ export async function auditToolchains() {
  */
 export async function logStartupDiagnostics() {
   try {
+    const { isJudge0Configured, verifyJudge0Connection } = await import('./judge0Service.js');
+    if (isJudge0Configured()) {
+      const j0 = await verifyJudge0Connection({ forceRefresh: true });
+      logger.info('========================================================================');
+      logger.info(`🌐  JUDGE0 EXECUTION SANDBOX: ${j0.reachable && j0.authenticated ? 'CONNECTED' : 'UNAVAILABLE'} (${j0.message})`);
+      if (j0.reachable && j0.authenticated) {
+        logger.info(`    Version: ${j0.version || 'Judge0 API'} | Catalog languages: ${j0.totalJudge0Languages} | Latency: ${j0.latencyMs}ms`);
+        for (const lang of Object.values(j0.supportedLanguages || {})) {
+          logger.info(`    • [${lang.id.toUpperCase().padEnd(10)}] ${lang.available ? `ID ${lang.judge0Id} (${lang.judge0Name})` : 'NOT AVAILABLE ON JUDGE0'}`);
+        }
+      }
+      logger.info('========================================================================');
+    }
+
     const report = await auditToolchains();
     logger.info('========================================================================');
     logger.info('🛠️   CODEEXAM COMPILER & RUNTIME TOOLCHAIN AUDIT');
     logger.info('========================================================================');
     for (const item of Object.values(report)) {
-      const statusIcon = item.readyLocally ? '✅ READY (Local)' : (item.sandboxFallbackAvailable ? '🌐 ACTIVE (Sandbox Fallback)' : '⚠️  UNAVAILABLE');
+      const statusIcon = item.judge0?.available
+        ? `🌐 ACTIVE (Judge0 ID ${item.judge0.languageId})`
+        : item.readyLocally
+        ? '✅ READY (Local)'
+        : (item.sandboxFallbackAvailable ? '🌐 ACTIVE (Sandbox Fallback)' : '⚠️  UNAVAILABLE');
       logger.info(`  • [${item.id.toUpperCase().padEnd(10)}] ${item.name.padEnd(24)} -> ${statusIcon}`);
-      if (item.compiler && !item.compiler.available) {
+      if (!item.judge0?.available && item.compiler && !item.compiler.available) {
         logger.warn(`      Missing compiler: ${item.compiler.command} (Path: ${item.compiler.resolvedPath})`);
       }
-      if (item.runtime && !item.runtime.available) {
+      if (!item.judge0?.available && item.runtime && !item.runtime.available) {
         logger.warn(`      Missing runtime: ${item.runtime.command} (Path: ${item.runtime.resolvedPath})`);
       }
     }

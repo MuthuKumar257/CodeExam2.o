@@ -28,6 +28,8 @@ export class SubmissionService {
     code,
     language = 'javascript',
     submissionId = randomUUID(),
+    timeLimitMs = 5000,
+    memoryLimitMb = 256,
   }) {
     const { language: normalizedLanguage } = getLanguageConfig(language);
     const requestFingerprint = createHash('sha256')
@@ -38,7 +40,16 @@ export class SubmissionService {
     if (pending) return pending;
 
     const execution = this.processSubmission({
-      studentId, studentName, testId, questionId, sessionId, code, language: normalizedLanguage, submissionId,
+      studentId,
+      studentName,
+      testId,
+      questionId,
+      sessionId,
+      code,
+      language: normalizedLanguage,
+      submissionId,
+      timeLimitMs,
+      memoryLimitMb,
     });
     this.inFlight.set(requestKey, execution);
     try {
@@ -57,17 +68,25 @@ export class SubmissionService {
     code,
     language,
     submissionId,
+    timeLimitMs = 5000,
+    memoryLimitMb = 256,
   }) {
     const requestStarted = Date.now();
     const question = await QuestionService.getQuestionById(questionId, 'FACULTY');
     if (!question) {
-      throw new Error('Question not found.');
+      const err = new Error('Question not found.');
+      err.statusCode = 404;
+      err.errorCode = 'QUESTION_NOT_FOUND';
+      throw err;
     }
     const { config: languageConfig } = getLanguageConfig(language);
 
     const testcases = await QuestionService.getAllTestcasesForEvaluation(questionId);
     if (testcases.length === 0) {
-      throw new Error('No test cases are configured for this question.');
+      const err = new Error('No test cases are configured for this question.');
+      err.statusCode = 400;
+      err.errorCode = 'MISSING_TEST_CASES';
+      throw err;
     }
     const totalCount = testcases.length;
     const comparisonMode = question.comparisonMode || question.comparison_mode || 'TRIM_WHITESPACE';
@@ -83,12 +102,25 @@ export class SubmissionService {
     const testcaseResults = [];
     let passedCount = 0;
     const executionStarted = Date.now();
-    const batch = await executeCodeBatchInSandbox(language, code, testcases);
+    const batch = await executeCodeBatchInSandbox(language, code, testcases, timeLimitMs, memoryLimitMb);
     const hasCompilationError = batch.results.some((result) => result.status === 'compilation_error');
     const isToolchainUnavailable = batch.results.some((result) => result.status === 'compiler_unavailable');
+
+    if (isToolchainUnavailable) {
+      const sandboxErr = new Error(
+        'Code execution sandbox is temporarily unavailable. Your previous answers and marks have been preserved.'
+      );
+      sandboxErr.statusCode = 503;
+      sandboxErr.errorCode = 'EXECUTION_SERVICE_UNAVAILABLE';
+      throw sandboxErr;
+    }
+
     const hasTimeLimitExceeded = batch.results.some((result) => result.status === 'time_limit_exceeded');
+    const hasMemoryLimitExceeded = batch.results.some((result) => result.status === 'memory_limit_exceeded');
     const hasRuntimeError = batch.results.some((result) =>
-      result.status === 'runtime_error' || result.status === 'output_limit_exceeded'
+      result.status === 'runtime_error' ||
+      result.status === 'output_limit_exceeded' ||
+      result.status === 'memory_limit_exceeded'
     );
 
     for (let i = 0; i < testcases.length; i++) {
@@ -105,7 +137,7 @@ export class SubmissionService {
       }
 
       const tcWeight = testcaseWeights[i] || 0;
-      const marksAwarded = isPassed && !hasRuntimeError && !hasCompilationError && !isToolchainUnavailable
+      const marksAwarded = isPassed && !hasRuntimeError && !hasCompilationError && !hasTimeLimitExceeded && !isToolchainUnavailable
         ? tcWeight
         : 0;
 
@@ -120,6 +152,8 @@ export class SubmissionService {
         actual_output: isHidden ? (isPassed ? '[Matched]' : '[Mismatch]') : runResult.stdout,
         error: runResult.stderr || null,
         execution_time: runResult.executionTime || 0,
+        memory_kb: runResult.memoryKb || 0,
+        memory_usage_mb: runResult.memoryUsageMb || 0,
         marks_awarded: roundMarks(marksAwarded),
         max_marks: roundMarks(tcWeight),
       });
@@ -134,7 +168,7 @@ export class SubmissionService {
     let hiddenPassedCount = 0;
     let hiddenTotalCount = testcases.filter(isHiddenTestCase).length;
 
-    if (!hasCompilationError && !isToolchainUnavailable && !hasRuntimeError) {
+    if (!hasCompilationError && !isToolchainUnavailable && !hasRuntimeError && !hasTimeLimitExceeded) {
       const tcBased = calculateTestCaseBasedScore({
         testcases,
         testcaseResults,
@@ -152,9 +186,11 @@ export class SubmissionService {
         ? 'COMPILATION_ERROR'
         : hasTimeLimitExceeded
           ? 'TIME_LIMIT_EXCEEDED'
-          : hasRuntimeError
-            ? 'RUNTIME_ERROR'
-            : (passedCount === totalCount && totalCount > 0 ? 'ACCEPTED' : (passedCount > 0 ? 'PARTIAL' : 'WRONG_ANSWER'));
+          : hasMemoryLimitExceeded
+            ? 'MEMORY_LIMIT_EXCEEDED'
+            : hasRuntimeError
+              ? 'RUNTIME_ERROR'
+              : (passedCount === totalCount && totalCount > 0 ? 'ACCEPTED' : (passedCount > 0 ? 'PARTIAL' : 'WRONG_ANSWER'));
     const compilationStatus = isToolchainUnavailable
       ? 'unavailable'
       : hasCompilationError
@@ -164,9 +200,11 @@ export class SubmissionService {
           : 'not_required';
     const executionStatus = hasTimeLimitExceeded
       ? 'time_limit_exceeded'
-      : hasRuntimeError
-        ? 'runtime_error'
-        : 'completed';
+      : hasMemoryLimitExceeded
+        ? 'memory_limit_exceeded'
+        : hasRuntimeError
+          ? 'runtime_error'
+          : 'completed';
 
     const newSubmission = {
       id: submissionId,
@@ -195,12 +233,18 @@ export class SubmissionService {
         ? batch.results.find((result) => result.status === 'compilation_error')?.stderr
         : undefined,
       executionStatus,
+      executionTime: batch.metrics.executionTime,
+      memoryUsageMb: batch.metrics.memoryUsageMb ?? 0,
+      memoryKb: batch.metrics.memoryKb ?? 0,
       submitted_at: new Date().toISOString(),
       execution_metrics: {
         requestTime: executionStarted - requestStarted,
         queueTime: 0,
         compileTime: batch.metrics.compileTime,
         executionTime: batch.metrics.executionTime,
+        memoryUsageMb: batch.metrics.memoryUsageMb ?? 0,
+        memoryKb: batch.metrics.memoryKb ?? 0,
+        executionEngine: batch.metrics.executionEngine || 'sandbox',
         databaseTime: 0,
         totalTime: Date.now() - requestStarted,
       },

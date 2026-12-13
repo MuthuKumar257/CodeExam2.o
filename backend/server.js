@@ -34,6 +34,7 @@ import { logger } from './utils/logger.js';
 import { SessionService } from './services/sessionService.js';
 import { sendError, sendSuccess } from './utils/response.js';
 import { logStartupDiagnostics, auditToolchains } from './services/compilerRegistry.js';
+import { verifyJudge0Connection } from './services/judge0Service.js';
 import { isDriveConfigured } from './services/googleDriveService.js';
 import { resumePendingUploads } from './services/recordingService.js';
 
@@ -98,6 +99,27 @@ app.get('/api/health/compilers', async (req, res) => {
       success: false,
       message: 'Failed to audit toolchains',
       error: err.message,
+    });
+  }
+});
+
+app.get('/api/health/judge0', async (req, res) => {
+  try {
+    const status = await verifyJudge0Connection({ forceRefresh: req.query.refresh === 'true' });
+    const httpCode = !status.configured || (status.reachable && status.authenticated) ? 200 : 503;
+    return res.status(httpCode).json({
+      success: status.configured ? (status.reachable && status.authenticated) : true,
+      service: 'CodeExam Judge0 Execution Bridge',
+      ...status,
+    });
+  } catch (err) {
+    return res.status(503).json({
+      success: false,
+      service: 'CodeExam Judge0 Execution Bridge',
+      configured: Boolean(process.env.JUDGE0_URL),
+      reachable: false,
+      authenticated: false,
+      message: 'Unable to verify Judge0 connectivity.',
     });
   }
 });

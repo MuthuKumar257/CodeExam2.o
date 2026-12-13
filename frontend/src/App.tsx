@@ -2184,7 +2184,7 @@ export default function App() {
       headers['Authorization'] = `Bearer ${authToken}`;
     }
 
-    const res = await fetch('/api/code/submit', {
+    const res = await fetch(`${API_BASE}/api/code/submit`, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -2200,7 +2200,9 @@ export default function App() {
     });
     const payload = await res.json().catch(() => null);
     if (!res.ok) {
-      throw new Error(payload?.message || `Submission failed with HTTP ${res.status}.`);
+      throw new Error(
+        payload?.message || payload?.error?.message || `Submission failed with HTTP ${res.status}.`
+      );
     }
 
     const data = payload?.data || payload;

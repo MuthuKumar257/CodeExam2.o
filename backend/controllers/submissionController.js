@@ -15,6 +15,99 @@ import { randomUUID } from 'crypto';
 import { isStudentUser } from '../middleware/authMiddleware.js';
 import { sendSuccess, sendPaginated, sendError } from '../utils/response.js';
 
+const MAX_SOURCE_CODE_BYTES = Math.max(1024, Number(process.env.MAX_SOURCE_CODE_BYTES || 65536));
+const MAX_STDIN_BYTES = Math.max(1024, Number(process.env.MAX_STDIN_BYTES || 100000));
+const MAX_ADHOC_TESTCASES = 50;
+
+function validateCodeExecutionPayload({ submittedCode, input, testCases, timeLimitMs, memoryLimitMb }) {
+  if (typeof submittedCode !== 'string') {
+    return { error: 'Source code must be a string.', status: 400, code: 'INVALID_SOURCE_CODE' };
+  }
+  if (Buffer.byteLength(submittedCode, 'utf8') > MAX_SOURCE_CODE_BYTES) {
+    return {
+      error: `Source code exceeds maximum allowed size (${Math.round(MAX_SOURCE_CODE_BYTES / 1024)} KB).`,
+      status: 413,
+      code: 'SOURCE_CODE_TOO_LARGE',
+    };
+  }
+  if (input !== undefined && input !== null) {
+    if (typeof input !== 'string') {
+      return { error: 'Standard input must be a string.', status: 400, code: 'INVALID_INPUT' };
+    }
+    if (Buffer.byteLength(input, 'utf8') > MAX_STDIN_BYTES) {
+      return { error: 'Standard input exceeds maximum allowed size.', status: 413, code: 'INPUT_TOO_LARGE' };
+    }
+  }
+  if (Array.isArray(testCases) && testCases.length > MAX_ADHOC_TESTCASES) {
+    return { error: `At most ${MAX_ADHOC_TESTCASES} test cases may be run at once.`, status: 400, code: 'TOO_MANY_TEST_CASES' };
+  }
+  const clampedTimeoutMs = Math.max(500, Math.min(Number(timeLimitMs) || 5000, 15000));
+  const clampedMemoryMb = Math.max(32, Math.min(Number(memoryLimitMb) || 256, 512));
+  return { clampedTimeoutMs, clampedMemoryMb };
+}
+
+async function verifyStudentExecutionContext({ user, testId, sessionId, questionId }) {
+  if (!user || !isStudentUser(user)) return null;
+  if (!sessionId && !testId) return null;
+
+  let session = null;
+  if (sessionId) {
+    session = await SessionService.getSessionById(sessionId);
+    if (!session) {
+      return { error: 'Assessment session not found.', status: 404, code: 'SESSION_NOT_FOUND' };
+    }
+    const sessStudentId = String(session.student_id || session.candidateId || session.studentId || '');
+    const sessStudentEmail = String(session.student_email || session.candidateEmail || '').toLowerCase();
+    const userIds = [user.id, user.supabase_uid, user.auth_user_id].filter(Boolean).map(String);
+    const userEmail = String(user.email || '').toLowerCase();
+    const owns = (sessStudentId && userIds.includes(sessStudentId)) || (userEmail && sessStudentEmail === userEmail);
+    if (!owns) {
+      return { error: 'Access denied. Session belongs to another student.', status: 403, code: 'FORBIDDEN' };
+    }
+    const sessTestId = String(session.test_id || session.assessmentId || '');
+    if (testId && sessTestId && sessTestId !== String(testId)) {
+      return { error: 'Assessment attempt does not match this assessment.', status: 409, code: 'INVALID_ATTEMPT' };
+    }
+    const test = memoryStore.tests.find((t) => String(t.id) === String(sessTestId || testId)) || null;
+    const canonical = SessionService.getCanonicalAttemptStatus(session, test);
+    if (canonical === 'completed' || canonical === 'cancelled') {
+      return { error: 'This assessment attempt is already finalized.', status: 409, code: 'ATTEMPT_ALREADY_FINALIZED' };
+    }
+    const sessionEndTime = session.end_time || session.endTime || session.test_end_time || session.testEndTime;
+    if (canonical === 'expired' || (sessionEndTime && Date.now() >= new Date(sessionEndTime).getTime())) {
+      return { error: 'Assessment attempt has expired.', status: 409, code: 'ATTEMPT_EXPIRED' };
+    }
+    if (questionId) {
+      const allocatedList = session.allocated_question_ids || session.questionOrder;
+      if (Array.isArray(allocatedList) && allocatedList.length > 0 && !allocatedList.map(String).includes(String(questionId))) {
+        return { error: 'Access denied. This question was not allocated to your session.', status: 403, code: 'FORBIDDEN' };
+      }
+    }
+  } else if (testId) {
+    const test = memoryStore.tests.find((t) => String(t.id) === String(testId)) || null;
+    if (test) {
+      if (String(test.status || '').toUpperCase() === 'CANCELLED') {
+        return { error: 'This assessment has been cancelled.', status: 409, code: 'ASSESSMENT_CANCELLED' };
+      }
+      const allowedCandidates = Array.isArray(test.candidateIds) ? test.candidateIds.map(String) : [];
+      if (allowedCandidates.length > 0 && !allowedCandidates.includes(String(user.id))) {
+        return { error: 'You are not assigned to this assessment.', status: 403, code: 'FORBIDDEN' };
+      }
+    }
+  }
+  return null;
+}
+
+function sanitizePublicExecutionMessage(msg) {
+  if (!msg) return undefined;
+  const str = String(msg);
+  // Strip any accidental internal URL/host details from execution infrastructure errors
+  if (/https?:\/\/[^\s]+/i.test(str) && !str.includes('error:')) {
+    return 'Code execution sandbox is temporarily unavailable. Please try again shortly.';
+  }
+  return str;
+}
+
 function isPrivilegedViewer(user) {
   const role = String(user?.role || '').toUpperCase();
   return role === 'ADMIN' || role === 'FACULTY';
@@ -139,22 +232,62 @@ export class SubmissionController {
   }
   static async runCode(req, res, next) {
     try {
-      const { language, code, sourceCode, input, testCases, questionId, question_id, comparisonMode } = req.body;
+      const {
+        language,
+        code,
+        sourceCode,
+        input,
+        testCases,
+        questionId,
+        question_id,
+        testId,
+        test_id,
+        assessmentId,
+        sessionId,
+        session_id,
+        comparisonMode,
+        timeLimitMs,
+        memoryLimitMb,
+      } = req.body;
       const submittedCode = code ?? sourceCode;
-      if (!language || submittedCode === undefined) {
+      if (!language || submittedCode === undefined || submittedCode === null) {
         return sendError(res, 'Language and code are required.', 400, 'MISSING_FIELDS');
       }
-      const { language: normalizedLanguage, config: languageConfig } = getLanguageConfig(language);
+      const payloadCheck = validateCodeExecutionPayload({
+        submittedCode,
+        input,
+        testCases,
+        timeLimitMs,
+        memoryLimitMb,
+      });
+      if (payloadCheck.error) {
+        return sendError(res, payloadCheck.error, payloadCheck.status, payloadCheck.code, req.requestId);
+      }
 
+      const { language: normalizedLanguage, config: languageConfig } = getLanguageConfig(language);
       const targetQuestionId = questionId || question_id;
+      const targetTestId = testId || test_id || assessmentId;
+      const targetSessionId = sessionId || session_id;
+
+      const accessError = await verifyStudentExecutionContext({
+        user: req.user,
+        testId: targetTestId,
+        sessionId: targetSessionId,
+        questionId: targetQuestionId,
+      });
+      if (accessError) {
+        return sendError(res, accessError.error, accessError.status, accessError.code, req.requestId);
+      }
+
       let resolvedCases = Array.isArray(testCases) ? testCases : null;
       let effectiveComparisonMode = comparisonMode;
+      const hasExplicitCustomInput = input !== undefined && !Array.isArray(testCases);
       const maskUnpublishedAssessmentResults =
         isStudentUser(req.user) &&
         targetQuestionId &&
         !hasPublishedAssessmentForQuestion(req.user, targetQuestionId);
 
-      if (targetQuestionId) {
+      if (targetQuestionId && !hasExplicitCustomInput) {
         const dbCases = await QuestionService.getAllTestcasesForEvaluation(targetQuestionId);
         if (dbCases.length > 0) {
           resolvedCases = dbCases;
@@ -169,7 +302,13 @@ export class SubmissionController {
         if (resolvedCases.length === 0) {
           return sendError(res, 'At least one test case is required to evaluate code.', 400, 'MISSING_TEST_CASES', req.requestId);
         }
-        const batch = await executeCodeBatchInSandbox(normalizedLanguage, submittedCode, resolvedCases);
+        const batch = await executeCodeBatchInSandbox(
+          normalizedLanguage,
+          submittedCode,
+          resolvedCases,
+          payloadCheck.clampedTimeoutMs,
+          payloadCheck.clampedMemoryMb
+        );
         const results = batch.results.map((result, index) => {
           const testCase = resolvedCases[index] || {};
           const expected = testCase.expectedOutput ?? testCase.expected_output ?? testCase.output ?? '';
@@ -181,9 +320,10 @@ export class SubmissionController {
             expectedOutput: isPublic ? expected : '[Concealed]',
             actualOutput: isPublic ? result.stdout ?? '' : '[Concealed]',
             isPublic,
-            error: result.stderr || undefined,
+            error: sanitizePublicExecutionMessage(result.stderr) || undefined,
             executionStatus: result.status,
-            executionTime: result.executionTime,
+            executionTime: result.executionTime ?? 0,
+            memoryUsageMb: result.memoryUsageMb ?? 0,
           };
         });
         const visibleResults = maskUnpublishedAssessmentResults
@@ -198,12 +338,18 @@ export class SubmissionController {
             )
           : batch.results;
         const hasTimeLimitExceeded = visibleExecutionResults.some((result) => result.status === 'time_limit_exceeded');
+        const hasMemoryLimitExceeded = visibleExecutionResults.some((result) => result.status === 'memory_limit_exceeded');
         const hasRuntimeError = visibleExecutionResults.some((result) =>
-          result.status === 'runtime_error' || result.status === 'output_limit_exceeded'
+          result.status === 'runtime_error' || result.status === 'output_limit_exceeded' || result.status === 'memory_limit_exceeded'
         );
-        const firstRuntimeError = visibleExecutionResults.find((result) =>
-          result.status === 'runtime_error' || result.status === 'output_limit_exceeded'
-        )?.stderr;
+        const firstRuntimeError = sanitizePublicExecutionMessage(
+          visibleExecutionResults.find((result) =>
+            result.status === 'runtime_error' ||
+            result.status === 'output_limit_exceeded' ||
+            result.status === 'memory_limit_exceeded' ||
+            result.status === 'time_limit_exceeded'
+          )?.stderr
+        );
         const firstCompilationError = batch.results.find((result) =>
           result.status === 'compilation_error'
         )?.stderr;
@@ -215,13 +361,17 @@ export class SubmissionController {
             ? 'Compilation Error'
             : hasTimeLimitExceeded
               ? 'Time Limit Exceeded'
-              : hasRuntimeError
-                ? 'Runtime Error'
-                : maskUnpublishedAssessmentResults && totalCount === 0
-                  ? 'Executed'
-                  : (passedCount === totalCount && totalCount > 0 ? 'Accepted' : 'Wrong Answer');
+              : hasMemoryLimitExceeded
+                ? 'Memory Limit Exceeded'
+                : hasRuntimeError
+                  ? 'Runtime Error'
+                  : maskUnpublishedAssessmentResults && totalCount === 0
+                    ? 'Executed'
+                    : (passedCount === totalCount && totalCount > 0 ? 'Accepted' : 'Wrong Answer');
+        const firstVisiblePublicOutput = visibleResults.find((r) => r.isPublic && r.actualOutput !== '[Concealed]')?.actualOutput ?? '';
         return sendSuccess(res, {
           status: statusLabel,
+          stdout: firstVisiblePublicOutput,
           compilationStatus: isToolchainUnavailable
             ? 'unavailable'
             : hasCompilationError
@@ -230,45 +380,73 @@ export class SubmissionController {
                 ? 'completed'
                 : 'not_required',
           compilationError: batch.compileError || firstCompilationError,
-          executionStatus: hasTimeLimitExceeded
-            ? 'time_limit_exceeded'
-            : hasCompilationError || isToolchainUnavailable
-              ? 'not_started'
-              : hasRuntimeError
-              ? 'runtime_error'
-              : 'completed',
+          executionStatus: isToolchainUnavailable
+            ? 'unavailable'
+            : hasTimeLimitExceeded
+              ? 'time_limit_exceeded'
+              : hasMemoryLimitExceeded
+                ? 'memory_limit_exceeded'
+                : hasCompilationError
+                  ? 'not_started'
+                  : hasRuntimeError
+                    ? 'runtime_error'
+                    : 'completed',
           runtimeError: firstRuntimeError,
-          stderr: batch.compileError || firstCompilationError || firstRuntimeError || batch.toolchainError,
+          stderr: batch.compileError || firstCompilationError || firstRuntimeError || sanitizePublicExecutionMessage(batch.toolchainError),
           language: batch.language,
           testCasesPassed: passedCount,
           totalTestCases: totalCount,
           testCaseResults: visibleResults,
-          executionTimeMs: batch.metrics.executionTime,
+          executionTimeMs: batch.metrics.executionTime ?? 0,
+          memoryUsageMb: batch.metrics.memoryUsageMb ?? 0,
+          memoryKb: batch.metrics.memoryKb ?? 0,
           metrics: batch.metrics,
-          toolchainError: batch.toolchainError || undefined,
+          toolchainError: sanitizePublicExecutionMessage(batch.toolchainError),
         });
       }
 
-      const result = await executeCodeInSandbox(normalizedLanguage, submittedCode, input ?? '');
+      const result = await executeCodeInSandbox(
+        normalizedLanguage,
+        submittedCode,
+        input ?? '',
+        payloadCheck.clampedTimeoutMs,
+        payloadCheck.clampedMemoryMb
+      );
       const expectedOutput = req.body.expectedOutput;
+      const sanitizedError = sanitizePublicExecutionMessage(result.stderr);
       const status = !result.success
-        ? result.status === 'compilation_error'
-          ? 'Compilation Error'
-          : result.status === 'time_limit_exceeded'
-            ? 'Time Limit Exceeded'
-            : 'Runtime Error'
+        ? result.status === 'compiler_unavailable'
+          ? 'Compiler Unavailable'
+          : result.status === 'compilation_error'
+            ? 'Compilation Error'
+            : result.status === 'time_limit_exceeded'
+              ? 'Time Limit Exceeded'
+              : result.status === 'memory_limit_exceeded'
+                ? 'Memory Limit Exceeded'
+                : 'Runtime Error'
         : expectedOutput !== undefined && !evaluateOutput(result.stdout, expectedOutput, comparisonMode)
           ? 'Wrong Answer'
           : 'Passed';
       return sendSuccess(res, {
         status,
+        compilationStatus: result.status === 'compilation_error'
+          ? 'failed'
+          : result.status === 'compiler_unavailable'
+            ? 'unavailable'
+            : languageConfig.isCompiled
+              ? 'completed'
+              : 'not_required',
+        compilationError: result.status === 'compilation_error' ? sanitizedError : undefined,
+        executionStatus: result.status || (result.success ? 'completed' : 'runtime_error'),
         input: input ?? '',
         yourOutput: result.stdout ?? '',
         stdout: result.stdout ?? '',
         expectedOutput,
         executionTimeMs: result.executionTime ?? 0,
-        error: result.stderr || undefined,
-        stderr: result.stderr || undefined,
+        memoryUsageMb: result.memoryUsageMb ?? 0,
+        memoryKb: result.memoryKb ?? 0,
+        error: sanitizedError || undefined,
+        stderr: sanitizedError || undefined,
       });
     } catch (err) {
       next(err);
@@ -313,6 +491,14 @@ export class SubmissionController {
       if (!targetTestId || !targetQuestionId || submittedCode === undefined || submittedCode === null || !language) {
         return sendError(res, 'Missing required fields (testId, questionId, code).', 400, 'MISSING_FIELDS');
       }
+      const payloadCheck = validateCodeExecutionPayload({
+        submittedCode,
+        timeLimitMs: req.body.timeLimitMs,
+        memoryLimitMb: req.body.memoryLimitMb,
+      });
+      if (payloadCheck.error) {
+        return sendError(res, payloadCheck.error, payloadCheck.status, payloadCheck.code, req.requestId);
+      }
       const { language: normalizedLanguage } = getLanguageConfig(language);
 
       if (!targetStudentId) {
@@ -335,8 +521,13 @@ export class SubmissionController {
               return sendError(res, 'Access denied. This question was not allocated to your session.', 403, 'FORBIDDEN', req.requestId);
             }
           }
-          const sessionEndTime = session.end_time || session.endTime;
-          if (sessionEndTime && Date.now() >= new Date(sessionEndTime).getTime()) {
+          const test = memoryStore.tests.find((t) => String(t.id) === String(targetTestId)) || null;
+          const canonical = SessionService.getCanonicalAttemptStatus(session, test);
+          if (canonical === 'completed' || canonical === 'cancelled') {
+            return sendError(res, 'This assessment attempt has already been submitted.', 409, 'ATTEMPT_ALREADY_FINALIZED');
+          }
+          const sessionEndTime = session.end_time || session.endTime || session.test_end_time || session.testEndTime;
+          if (canonical === 'expired' || (sessionEndTime && Date.now() >= new Date(sessionEndTime).getTime())) {
             return sendError(res, 'Assessment attempt has expired.', 409, 'ATTEMPT_EXPIRED');
           }
         }
@@ -351,11 +542,14 @@ export class SubmissionController {
         code: submittedCode,
         language: normalizedLanguage,
         submissionId: submission_id || submissionId || randomUUID(),
+        timeLimitMs: payloadCheck.clampedTimeoutMs,
+        memoryLimitMb: payloadCheck.clampedMemoryMb,
       });
 
       const isToolchainUnavailable = submission.resultStatus === 'COMPILER_UNAVAILABLE' || submission.status === 'COMPILER_UNAVAILABLE';
       const isCompilationError = submission.resultStatus === 'COMPILATION_ERROR' || submission.status === 'COMPILATION_ERROR';
       const isTimeLimit = submission.resultStatus === 'TIME_LIMIT_EXCEEDED';
+      const isMemoryLimit = submission.resultStatus === 'MEMORY_LIMIT_EXCEEDED';
       const isRuntimeError = submission.resultStatus === 'RUNTIME_ERROR';
 
       const statusLabel = isToolchainUnavailable
@@ -364,9 +558,11 @@ export class SubmissionController {
           ? 'Compilation Error'
           : isTimeLimit
             ? 'Time Limit Exceeded'
-            : isRuntimeError
-              ? 'Runtime Error'
-              : (submission.passed_count === submission.total_testcases && submission.total_testcases > 0 ? 'Accepted' : 'Wrong Answer');
+            : isMemoryLimit
+              ? 'Memory Limit Exceeded'
+              : isRuntimeError
+                ? 'Runtime Error'
+                : (submission.passed_count === submission.total_testcases && submission.total_testcases > 0 ? 'Accepted' : 'Wrong Answer');
 
       const firstError = submission.testcase_results.find((r) => r.error)?.error || null;
       const privileged = isPrivilegedViewer(req.user);
@@ -400,8 +596,10 @@ export class SubmissionController {
         totalTestCases: submission.total_testcases,
         hiddenTestCasesPassed: submission.hidden_passed_count,
         hiddenTotalTestCases: submission.hidden_total_count,
-        executionTimeMs: submission.executionTime,
-        stderr: firstError,
+        executionTimeMs: submission.executionTime ?? 0,
+        memoryUsageMb: submission.memoryUsageMb ?? 0,
+        memoryKb: submission.memoryKb ?? 0,
+        stderr: submission.compilationError || firstError || undefined,
         testCaseResults: submission.testcase_results.map((result) => {
           const isHidden = isHiddenTestCase(result);
           const base = {
@@ -454,7 +652,10 @@ export class SubmissionController {
         marks: submission.score,
         maxScore: submission.max_score,
         maxMarks: submission.max_score,
-        executionTime: submission.executionTime,
+        executionTime: submission.executionTime ?? 0,
+        executionTimeMs: submission.executionTime ?? 0,
+        memoryUsageMb: submission.memoryUsageMb ?? 0,
+        memoryKb: submission.memoryKb ?? 0,
         results: sanitizedSubmission.testcase_results,
         submission: sanitizedSubmission,
         session: updatedSession,

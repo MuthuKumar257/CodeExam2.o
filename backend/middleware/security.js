@@ -68,3 +68,50 @@ export function rateLimit(req, res, next) {
   }
   return next();
 }
+
+const executionBuckets = new Map();
+const execCleanupTimer = setInterval(() => {
+  const now = Date.now();
+  const winMs = Number(process.env.EXECUTION_RATE_LIMIT_WINDOW_MS) || 60_000;
+  for (const [key, bucket] of executionBuckets.entries()) {
+    if (now - bucket.startedAt > winMs * 2) {
+      executionBuckets.delete(key);
+    }
+  }
+}, 5 * 60_000);
+if (execCleanupTimer.unref) execCleanupTimer.unref();
+
+export function clearExecutionRateLimits() {
+  executionBuckets.clear();
+}
+
+export function executionRateLimit(req, res, next) {
+  const windowMs = Math.max(1000, Number(process.env.EXECUTION_RATE_LIMIT_WINDOW_MS) || 60_000);
+  const maxExecRequests = Math.max(1, Number(process.env.EXECUTION_RATE_LIMIT_MAX) || 120);
+
+  const userId = req.user?.id || req.user?.email;
+  const forwarded = req.headers['x-forwarded-for'];
+  const ip = typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : req.ip || req.socket?.remoteAddress || 'unknown';
+  const key = userId ? `exec:user:${userId}` : `exec:ip:${ip}`;
+
+  const now = Date.now();
+  const current = executionBuckets.get(key);
+  if (!current || now - current.startedAt >= windowMs) {
+    executionBuckets.set(key, { startedAt: now, count: 1 });
+    return next();
+  }
+
+  current.count += 1;
+  if (current.count > maxExecRequests) {
+    const retryAfterSeconds = Math.max(1, Math.ceil((windowMs - (now - current.startedAt)) / 1000));
+    res.setHeader('Retry-After', String(retryAfterSeconds));
+    return res.status(429).json({
+      success: false,
+      message: 'Too many code execution requests. Please wait a few seconds before trying again.',
+      errorCode: 'EXECUTION_RATE_LIMITED',
+      retryAfterSeconds,
+      requestId: req.requestId,
+    });
+  }
+  return next();
+}

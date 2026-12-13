@@ -13,6 +13,7 @@ import {
   detectJavaMainClass,
   normalizeOutput,
 } from './compilerRegistry.js';
+import { executeBatchViaJudge0, isJudge0Configured } from './judge0Service.js';
 import { logger } from '../utils/logger.js';
 
 export { LANGUAGE_REGISTRY, normalizeLanguage, getLanguageSpec };
@@ -168,163 +169,46 @@ function spawnProcess(command, args, options, input, timeoutMs = 5000) {
 }
 
 /**
- * Sandboxed Cloud Execution Fallback via Judge0 API
- * Invoked if a local compiler or runtime is missing on the host.
+ * Sandboxed Cloud Execution via Judge0 API
+ * Used as the primary execution engine whenever JUDGE0_URL is configured (all environments)
+ * and required in production unless local execution is explicitly permitted.
  */
-async function executeViaCloudSandbox(spec, code, testCases = [], timeoutMs = 5000) {
-  if (!spec.judge0Id) {
-    throw new Error(`Cloud sandbox has no language mapping for ${spec.id}`);
-  }
-  const sandboxBaseUrl = process.env.JUDGE0_URL;
-  if (!sandboxBaseUrl) {
-    throw new Error('Code execution requires a configured private Judge0 sandbox (JUDGE0_URL).');
-  }
-  let sandboxUrl;
-  try {
-    sandboxUrl = new URL('/submissions?wait=true', sandboxBaseUrl);
-  } catch {
-    throw new Error('JUDGE0_URL must be a valid URL.');
-  }
-  if (!['https:', 'http:'].includes(sandboxUrl.protocol)) {
-    throw new Error('JUDGE0_URL must use HTTP or HTTPS.');
-  }
-
-  // Adjust Java code for single-class execution if necessary
-  let sourceToSubmit = code;
-  if (spec.id === 'java') {
-    const mainClass = detectJavaMainClass(code);
-    if (mainClass !== 'Main') {
-      // If code declares 'public class CustomName', replace it with 'public class Main'
-      sourceToSubmit = code.replace(
-        new RegExp(`public\\s+(?:final\\s+|abstract\\s+)*class\\s+${mainClass}\\b`),
-        'public class Main'
-      );
-    }
-  }
-
-  const results = [];
-  const startedAt = Date.now();
-
-  for (let i = 0; i < testCases.length; i++) {
-    const tc = testCases[i];
-    const inputStr = tc?.input == null ? '' : String(tc.input);
-
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), Math.max(timeoutMs + 3000, 8000));
-
-      const headers = { 'Content-Type': 'application/json' };
-      if (process.env.JUDGE0_AUTH_TOKEN) {
-        headers['X-Auth-Token'] = process.env.JUDGE0_AUTH_TOKEN;
-      }
-      const response = await fetch(sandboxUrl, {
-        method: 'POST',
-        headers,
-        redirect: 'error',
-        body: JSON.stringify({
-          language_id: spec.judge0Id,
-          source_code: sourceToSubmit,
-          stdin: inputStr,
-          cpu_time_limit: Math.min(Math.ceil(timeoutMs / 1000), 5),
-        }),
-        signal: controller.signal,
-      });
-
-      clearTimeout(timer);
-
-      if (!response.ok) {
-        throw new Error(`Judge0 responded with HTTP ${response.status}`);
-      }
-
-      const data = await response.json();
-      const statusId = data.status?.id;
-      const execTime = data.time ? Math.round(parseFloat(data.time) * 1000) : 50;
-
-      if (statusId === 6 || data.compile_output) {
-        results.push({
-          success: false,
-          status: 'compilation_error',
-          stdout: '',
-          stderr: data.compile_output || data.stderr || 'Compilation Error',
-          executionTime: execTime,
-        });
-      } else if (statusId === 5) {
-        results.push({
-          success: false,
-          status: 'time_limit_exceeded',
-          stdout: data.stdout || '',
-          stderr: 'Time Limit Exceeded: Process exceeded time limit.',
-          executionTime: execTime,
-        });
-      } else if (statusId >= 7) {
-        results.push({
-          success: false,
-          status: 'runtime_error',
-          stdout: data.stdout || '',
-          stderr: data.stderr || data.message || `Runtime Error (Status ${statusId})`,
-          executionTime: execTime,
-        });
-      } else {
-        results.push({
-          success: true,
-          status: 'passed',
-          stdout: data.stdout || '',
-          stderr: '',
-          executionTime: execTime,
-        });
-      }
-    } catch (err) {
-      logger.warn(`[CloudSandbox] Error executing testcase ${i} for ${spec.id}: ${err.message}`);
-      results.push({
-        success: false,
-        status: 'compiler_unavailable',
-        stdout: '',
-        stderr: `Execution service error: ${err.message}`,
-      });
-    }
-  }
-
-  return {
-    results,
-    language: spec.id,
-    metrics: {
-      workerCount: 1,
-      compileTime: 0,
-      executionTime: Date.now() - startedAt,
-      totalTime: Date.now() - startedAt,
-      executionEngine: 'judge0_sandbox',
-    },
-  };
+async function executeViaCloudSandbox(spec, code, testCases = [], timeoutMs = 5000, memoryLimitMb = 256) {
+  return executeBatchViaJudge0(spec, code, testCases, timeoutMs, memoryLimitMb);
 }
 
 /**
  * Main batch executor: executes user code against test cases in an isolated workspace
  */
-export async function executeCodeBatchInSandbox(language, code, testCases = [], timeoutMs = 5000) {
+export async function executeCodeBatchInSandbox(language, code, testCases = [], timeoutMs = 5000, memoryLimitMb = 256) {
   const spec = getLanguageSpec(language);
   const cases = Array.isArray(testCases) ? testCases : [];
   const startedAt = Date.now();
 
-  // Production requires an explicit isolated Judge0 sandbox unless ALLOW_LOCAL_TOOLCHAIN_EXECUTION=true
-  // is explicitly enabled (e.g. single-container Docker deployment with preinstalled compilers).
-  const allowProductionLocalExecution = process.env.ALLOW_LOCAL_TOOLCHAIN_EXECUTION === 'true' && !process.env.JUDGE0_URL;
-  if (!['development', 'test'].includes(process.env.NODE_ENV) && !allowProductionLocalExecution) {
+  // Execute via deployed Judge0 whenever JUDGE0_URL is configured, or in production when local execution is disallowed.
+  const allowProductionLocalExecution = process.env.ALLOW_LOCAL_TOOLCHAIN_EXECUTION === 'true' && !isJudge0Configured();
+  const mustUseJudge0 = isJudge0Configured() || (!['development', 'test'].includes(process.env.NODE_ENV) && !allowProductionLocalExecution);
+  if (mustUseJudge0) {
     try {
-      return await executeViaCloudSandbox(spec, code, cases, timeoutMs);
+      return await executeViaCloudSandbox(spec, code, cases, timeoutMs, memoryLimitMb);
     } catch (sandboxErr) {
       logger.error(`[CodeRunner] Isolated sandbox unavailable for ${spec.name}: ${sandboxErr.message}`);
+      const isMissingUrl = !isJudge0Configured();
       return {
         results: cases.map(() => ({
           success: false,
           status: 'compiler_unavailable',
           stdout: '',
-          stderr: 'Secure code execution is unavailable. Please contact the system administrator.',
+          stderr: 'Secure code execution is temporarily unavailable. Please try again shortly.',
           executionTime: 0,
-          memory: 0,
+          memoryKb: 0,
+          memoryUsageMb: 0,
         })),
         metrics: { workerCount: 0, compileTime: 0, executionTime: 0, totalTime: Date.now() - startedAt },
         language: spec.id,
-        toolchainError: sandboxErr.message,
+        toolchainError: isMissingUrl
+          ? 'Code execution requires a configured private Judge0 sandbox (JUDGE0_URL).'
+          : 'Secure code execution sandbox is temporarily unavailable.',
       };
     }
   }
@@ -522,12 +406,23 @@ export async function executeCodeBatchInSandbox(language, code, testCases = [], 
 /**
  * Single code execution helper
  */
-export async function executeCodeInSandbox(language, code, input = '', timeoutMs = 5000) {
-  const batch = await executeCodeBatchInSandbox(language, code, [{ input }], timeoutMs);
-  return batch.results[0] || {
-    success: false,
-    status: 'runtime_error',
-    stdout: '',
-    stderr: 'No execution result returned.',
+export async function executeCodeInSandbox(language, code, input = '', timeoutMs = 5000, memoryLimitMb = 256) {
+  const batch = await executeCodeBatchInSandbox(language, code, [{ input }], timeoutMs, memoryLimitMb);
+  const first = batch.results[0];
+  if (!first) {
+    return {
+      success: false,
+      status: 'runtime_error',
+      stdout: '',
+      stderr: 'No execution result returned.',
+      executionTime: 0,
+      memoryUsageMb: 0,
+      memoryKb: 0,
+    };
+  }
+  return {
+    ...first,
+    memoryUsageMb: first.memoryUsageMb ?? batch.metrics?.memoryUsageMb ?? 0,
+    memoryKb: first.memoryKb ?? batch.metrics?.memoryKb ?? 0,
   };
 }

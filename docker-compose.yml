@@ -24,6 +24,11 @@ services:
       SUPABASE_JWKS_URL: ${SUPABASE_JWKS_URL:?SUPABASE_JWKS_URL is required}
       REDIS_URL: redis://redis:6379
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      JUDGE0_URL: ${JUDGE0_URL:-}
+      JUDGE0_TOKEN: ${JUDGE0_TOKEN:-}
+      JUDGE0_TIMEOUT: ${JUDGE0_TIMEOUT:-30}
+      JUDGE0_POLL_INTERVAL: ${JUDGE0_POLL_INTERVAL:-1000}
+      JUDGE0_MAX_POLL_ATTEMPTS: ${JUDGE0_MAX_POLL_ATTEMPTS:-30}
     depends_on:
       redis:
         condition: service_started

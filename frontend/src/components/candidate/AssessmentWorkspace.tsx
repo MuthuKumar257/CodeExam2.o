@@ -1505,7 +1505,9 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
   const [warningsCount, setWarningsCount] = useState<number>(session.warningsCount || 0);
   const warningsCountRef = useRef<number>(session.warningsCount || 0);
   const [warningsHistory, setWarningsHistory] = useState<{ type: string; message: string; timestamp: string }[]>([]);
-  const [isFullscreen, setIsFullscreen] = useState<boolean>(!!document.fullscreenElement);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(
+    typeof document !== 'undefined' ? !!document.fullscreenElement : false
+  );
   const [isAutoSubmitting, setIsAutoSubmitting] = useState<boolean>(false);
   const [warningMessage, setWarningMessage] = useState<string | null>(null);
   const [showWarningsHistoryModal, setShowWarningsHistoryModal] = useState<boolean>(false);
@@ -2566,7 +2568,17 @@ fn main() {
         : (currentQuestion.sampleTestCases?.[0]?.output || currentQuestion.testCases?.[0]?.expectedOutput);
 
       const activeQuesLang = languageMap[currentQuestion.id] || selectedLanguage;
-      const res = await executeCustomInput(activeQuesLang, currentCode, inputToUse, sampleOutput);
+      const res = await executeCustomInput(
+        activeQuesLang,
+        currentCode,
+        inputToUse,
+        sampleOutput,
+        {
+          assessmentId: assessment.id,
+          sessionId: session?.id,
+          questionId: currentQuestion.id,
+        }
+      );
       setCustomResult(res);
     } catch (err: any) {
       setCustomResult({
@@ -2625,10 +2637,14 @@ fn main() {
         activeQuesLang,
         currentCode,
         allCases,
-        3000,
+        5000,
         256,
         currentQuestion.comparisonMode || 'TRIM_WHITESPACE',
-        currentQuestion.id
+        currentQuestion.id,
+        {
+          assessmentId: assessment.id,
+          sessionId: session?.id,
+        }
       );
       updateRunResult(currentQuestion.id, res);
       setTcFilter('ALL');
@@ -3373,9 +3389,16 @@ fn main() {
                     </span>
                   </div>
 
-                  <span className="text-[11px] text-slate-500 font-mono">
-                    Execution Time: {((customResult.executionTimeMs || 10) / 1000).toFixed(2)}s
-                  </span>
+                  <div className="flex items-center gap-3 text-[11px] text-slate-400 font-mono">
+                    <span>
+                      Execution Time: {((customResult.executionTimeMs ?? 0) / 1000).toFixed(2)}s
+                    </span>
+                    {customResult.memoryUsageMb !== undefined && (
+                      <span>
+                        Memory: {Number(customResult.memoryUsageMb || 0).toFixed(2)} MB
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 {/* Compiler / Runtime error message */}
@@ -3475,21 +3498,36 @@ fn main() {
                       <div className="text-right">
                         <span className="text-[10px] text-slate-400 uppercase font-bold block">Execution Time</span>
                         <span className="font-mono text-xs font-bold text-slate-300">
-                          {((runResult.executionTimeMs || 12) / 1000).toFixed(2)}s
+                          {((runResult.executionTimeMs ?? 0) / 1000).toFixed(2)}s
                         </span>
                       </div>
+                      {runResult.memoryUsageMb !== undefined && (
+                        <>
+                          <div className="w-px h-8 bg-slate-800" />
+                          <div className="text-right">
+                            <span className="text-[10px] text-slate-400 uppercase font-bold block">Memory Used</span>
+                            <span className="font-mono text-xs font-bold text-slate-300">
+                              {Number(runResult.memoryUsageMb || 0).toFixed(2)} MB
+                            </span>
+                          </div>
+                        </>
+                      )}
                     </div>
                   </div>
 
                   {/* COMPILATION / RUNTIME ERROR TRACE */}
-                  {runResult.stderr && (
+                  {(runResult.compilationError || runResult.runtimeError || runResult.stderr) && (
                     <div className="p-3.5 rounded-xl bg-rose-950/50 border border-rose-500/40 text-rose-200 text-xs whitespace-pre-wrap leading-relaxed">
                       <div className="flex items-center space-x-2 font-bold text-rose-400 mb-1 font-sans text-xs">
                         <AlertTriangle className="w-4 h-4 shrink-0" />
-                        <span>Compilation / Runtime Error Diagnostics:</span>
+                        <span>
+                          {runResult.compilationError
+                            ? 'Compilation Error Diagnostics:'
+                            : 'Runtime / Execution Error Diagnostics:'}
+                        </span>
                       </div>
                       <div className="font-mono text-[11px] bg-slate-950/80 p-2.5 rounded-lg border border-rose-500/30 text-rose-300 mt-1">
-                        {runResult.stderr}
+                        {runResult.compilationError || runResult.runtimeError || runResult.stderr}
                       </div>
                     </div>
                   )}

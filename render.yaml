@@ -16,4 +16,15 @@ services:
         sync: false
       - key: JWT_SECRET
         sync: false
+      - key: JUDGE0_URL
+        sync: false
+      - key: JUDGE0_TOKEN
+        sync: false
+      - key: JUDGE0_TIMEOUT
+        value: "30"
+      - key: JUDGE0_POLL_INTERVAL
+        value: "1000"
+      - key: JUDGE0_MAX_POLL_ATTEMPTS
+        value: "30"
+
 

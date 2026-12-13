@@ -1,16 +1,29 @@
 import { CodeExecutionResult, TestCase } from '../types';
 import { getLocalStoredUser } from './firebase';
+import { API_BASE } from './supabaseDatabase';
 
 export type ComparisonMode = 'EXACT' | 'TRIM_WHITESPACE' | 'TOKEN_BASED';
 
 export interface SingleExecutionResult {
-  status: 'Passed' | 'Wrong Answer' | 'Compilation Error' | 'Runtime Error' | 'Time Limit Exceeded';
+  status:
+    | 'Passed'
+    | 'Wrong Answer'
+    | 'Compilation Error'
+    | 'Runtime Error'
+    | 'Time Limit Exceeded'
+    | 'Memory Limit Exceeded'
+    | 'Compiler Unavailable';
   input: string;
   yourOutput: string;
   expectedOutput?: string;
   executionTimeMs: number;
+  memoryUsageMb?: number;
+  memoryKb?: number;
+  compilationError?: string;
   error?: string;
 }
+
+const EXECUTION_FETCH_TIMEOUT_MS = 60000;
 
 function codeExecutionAuthHeaders(): Headers {
   const headers = new Headers({ 'Content-Type': 'application/json' });
@@ -30,11 +43,14 @@ export async function executeCustomInput(
   language: string,
   sourceCode: string,
   input: string,
-  expectedOutput?: string
+  expectedOutput?: string,
+  context?: { assessmentId?: string; sessionId?: string; questionId?: string }
 ): Promise<SingleExecutionResult> {
   const startedAt = Date.now();
+  const controller = new AbortController();
+  const abortTimer = setTimeout(() => controller.abort(), EXECUTION_FETCH_TIMEOUT_MS);
   try {
-    const response = await fetch('/api/code/run', {
+    const response = await fetch(`${API_BASE}/api/code/run`, {
       method: 'POST',
       headers: codeExecutionAuthHeaders(),
       body: JSON.stringify({
@@ -42,18 +58,28 @@ export async function executeCustomInput(
         sourceCode,
         input,
         expectedOutput,
+        ...(context?.assessmentId ? { assessmentId: context.assessmentId, testId: context.assessmentId } : {}),
+        ...(context?.sessionId ? { sessionId: context.sessionId } : {}),
+        ...(context?.questionId ? { questionId: context.questionId } : {}),
       }),
+      signal: controller.signal,
     });
     const payload = await response.json().catch(() => null);
     const raw = payload?.data || payload;
     if (!response.ok) {
+      const errorMsg =
+        payload?.message ||
+        payload?.error?.message ||
+        raw?.message ||
+        `Code execution request failed with HTTP ${response.status}.`;
       return {
-        status: 'Runtime Error',
+        status: response.status === 503 ? 'Compiler Unavailable' : 'Runtime Error',
         input,
         yourOutput: '',
         expectedOutput,
         executionTimeMs: Date.now() - startedAt,
-        error: raw?.message || `Code execution request failed with HTTP ${response.status}.`,
+        memoryUsageMb: 0,
+        error: errorMsg,
       };
     }
     return {
@@ -62,17 +88,28 @@ export async function executeCustomInput(
       yourOutput: raw.yourOutput ?? raw.stdout ?? '',
       expectedOutput: raw.expectedOutput ?? expectedOutput,
       executionTimeMs: raw.executionTimeMs ?? raw.executionTime ?? 0,
+      memoryUsageMb: raw.memoryUsageMb ?? 0,
+      memoryKb: raw.memoryKb ?? 0,
+      compilationError: raw.compilationError || undefined,
       error: raw.error || raw.stderr || undefined,
     };
   } catch (error) {
+    const isAbort = error instanceof Error && error.name === 'AbortError';
     return {
-      status: 'Runtime Error',
+      status: isAbort ? 'Time Limit Exceeded' : 'Runtime Error',
       input,
       yourOutput: '',
       expectedOutput,
       executionTimeMs: Date.now() - startedAt,
-      error: error instanceof Error ? error.message : String(error),
+      memoryUsageMb: 0,
+      error: isAbort
+        ? 'Execution request timed out while waiting for the server.'
+        : error instanceof Error
+        ? error.message
+        : String(error),
     };
+  } finally {
+    clearTimeout(abortTimer);
   }
 }
 
@@ -80,10 +117,11 @@ export async function executeCodeInSandbox(
   language: string,
   sourceCode: string,
   testCases: TestCase[],
-  timeLimitMs: number = 3000,
+  timeLimitMs: number = 5000,
   memoryLimitMb: number = 256,
   comparisonMode: ComparisonMode = 'TRIM_WHITESPACE',
-  questionId?: string
+  questionId?: string,
+  context?: { assessmentId?: string; sessionId?: string }
 ): Promise<CodeExecutionResult> {
   const safeTestCases = Array.isArray(testCases) ? testCases : [];
   if (safeTestCases.length === 0 && !questionId) {
@@ -100,15 +138,17 @@ export async function executeCodeInSandbox(
   }
 
   const controller = new AbortController();
-  const abortTimer = setTimeout(() => controller.abort(), 12000);
+  const abortTimer = setTimeout(() => controller.abort(), EXECUTION_FETCH_TIMEOUT_MS);
   try {
-    const response = await fetch('/api/code/run', {
+    const response = await fetch(`${API_BASE}/api/code/run`, {
       method: 'POST',
       headers: codeExecutionAuthHeaders(),
       body: JSON.stringify({
         language,
         sourceCode,
         ...(questionId ? { questionId } : {}),
+        ...(context?.assessmentId ? { assessmentId: context.assessmentId, testId: context.assessmentId } : {}),
+        ...(context?.sessionId ? { sessionId: context.sessionId } : {}),
         ...(safeTestCases.length > 0 ? { testCases: safeTestCases } : {}),
         timeLimitMs,
         memoryLimitMb,
@@ -118,9 +158,12 @@ export async function executeCodeInSandbox(
     });
     const payload = await response.json().catch(() => null);
     if (!response.ok) {
-      const error = payload?.message || `Code execution request failed with HTTP ${response.status}.`;
+      const error =
+        payload?.message ||
+        payload?.error?.message ||
+        `Code execution request failed with HTTP ${response.status}.`;
       return {
-        status: 'Runtime Error',
+        status: response.status === 503 ? 'Compiler Unavailable' : 'Runtime Error',
         stdout: '',
         stderr: error,
         executionTimeMs: 0,
@@ -145,10 +188,15 @@ export async function executeCodeInSandbox(
     }
     return data;
   } catch (error) {
+    const isAbort = error instanceof Error && error.name === 'AbortError';
     return {
-      status: 'Runtime Error',
+      status: isAbort ? 'Time Limit Exceeded' : 'Runtime Error',
       stdout: '',
-      stderr: error instanceof Error ? error.message : String(error),
+      stderr: isAbort
+        ? 'Execution request timed out while waiting for the server.'
+        : error instanceof Error
+        ? error.message
+        : String(error),
       executionTimeMs: 0,
       memoryUsageMb: 0,
       testCasesPassed: 0,
