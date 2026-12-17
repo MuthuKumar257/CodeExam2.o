@@ -1,5 +1,7 @@
 import express from 'express';
 import http from 'http';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import cors from 'cors';
 import dotenv from 'dotenv';
 import { Server as SocketIOServer } from 'socket.io';
@@ -38,7 +40,11 @@ import { verifyJudge0Connection } from './services/judge0Service.js';
 import { isDriveConfigured } from './services/googleDriveService.js';
 import { resumePendingUploads } from './services/recordingService.js';
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
 dotenv.config();
+dotenv.config({ path: path.join(__dirname, '.env') });
 
 const app = express();
 app.set('trust proxy', 1);
@@ -356,9 +362,15 @@ async function startServer() {
   });
 }
 
-const isDirectRun = process.argv[1] && (
-  process.argv[1].endsWith('server.js') || process.argv[1].endsWith('server')
-);
+const currentFilePath = path.resolve(__filename);
+const entryArgPath = process.argv[1] ? path.resolve(process.argv[1]) : '';
+const pmExecPath = process.env.pm_exec_path ? path.resolve(process.env.pm_exec_path) : '';
+
+// PM2 fork mode invokes ProcessContainerFork.js as process.argv[1] and passes the target entrypoint
+// in process.env.pm_exec_path; match both direct node invocation and PM2 fork invocation.
+const isDirectRun =
+  (entryArgPath && (entryArgPath === currentFilePath || entryArgPath.endsWith('server.js') || entryArgPath.endsWith('server'))) ||
+  (pmExecPath && pmExecPath === currentFilePath);
 
 if (isDirectRun && process.env.NODE_ENV !== 'test') {
   startServer().catch((err) => {
