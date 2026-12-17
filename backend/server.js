@@ -203,9 +203,6 @@ app.use('/api/classes', classesRouter);
 app.use('/api/departments', departmentsRouter);
 app.use('/api/institutions', institutionsRouter);
 app.use(['/api/tests', '/api/assessments'], testRoutes);
-setInterval(() => {
-  SessionService.expireDueSessions().catch((err) => logger.error('Assessment expiration worker failed:', err));
-}, 1000).unref();
 app.use('/api/questions', questionRoutes);
 app.use('/api/testcases', testcaseRoutes);
 app.use('/api/code', codeRoutes);
@@ -243,21 +240,35 @@ const io = new SocketIOServer(server, {
 setupWebSocket(io);
 
 // Graceful Shutdown
+let expirationWorkerTimer = null;
 function setupGracefulShutdown() {
   const shutdown = (signal) => {
     logger.info(`Received ${signal}. Starting graceful shutdown...`);
-    io.close(() => {
-      logger.info('Socket.IO closed.');
-    });
+    if (expirationWorkerTimer) {
+      clearInterval(expirationWorkerTimer);
+      expirationWorkerTimer = null;
+    }
+    try {
+      io.close(() => {
+        logger.info('Socket.IO closed.');
+      });
+    } catch {}
+
+    if (!server.listening) {
+      process.exit(0);
+      return;
+    }
+
     server.close(() => {
       logger.info('HTTP server closed.');
       process.exit(0);
     });
+    server.closeAllConnections?.();
 
     setTimeout(() => {
       logger.error('Shutdown timed out. Forcing process exit.');
       process.exit(1);
-    }, 5000);
+    }, 5000).unref();
   };
 
   process.on('SIGTERM', () => shutdown('SIGTERM'));
@@ -317,19 +328,29 @@ async function startServer() {
   // list/report handlers. In production, a failed sessions/submissions read
   // aborts startup instead of returning an empty in-memory view as success.
   await syncFromSupabaseOnStartup();
-  await logStartupDiagnostics();
-
-  if (isDriveConfigured()) {
-    resumePendingUploads().catch((resumeErr) => {
-      logger.warn(`[RecordingService] Startup pending upload resume warning: ${resumeErr.message}`);
-    });
-  }
 
   return new Promise((resolve) => {
     server.listen(PORT, () => {
       logger.info(`[SERVER] CodeExam server started on port ${PORT}`);
       logger.info(`🔌 WebSocket Realtime engine active on port ${PORT}`);
       logger.info(`📦 Database: ${isSupabaseConfigured ? 'Supabase PostgreSQL' : 'Resilient In-Memory Mode'}`);
+
+      // Start background expiration & diagnostic tasks only after DB hydration + HTTP bind
+      if (!expirationWorkerTimer) {
+        expirationWorkerTimer = setInterval(() => {
+          SessionService.expireDueSessions().catch((err) => logger.error('Assessment expiration worker failed:', err));
+        }, 2000);
+        expirationWorkerTimer.unref?.();
+      }
+      logStartupDiagnostics().catch((diagErr) => {
+        logger.warn(`Startup diagnostics notice: ${diagErr?.message || diagErr}`);
+      });
+      if (isDriveConfigured()) {
+        resumePendingUploads().catch((resumeErr) => {
+          logger.warn(`[RecordingService] Startup pending upload resume warning: ${resumeErr.message}`);
+        });
+      }
+
       resolve(server);
     });
   });

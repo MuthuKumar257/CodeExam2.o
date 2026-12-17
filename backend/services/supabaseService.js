@@ -141,6 +141,7 @@ export const memoryStore = {
 };
 
 let saveTimeout = null;
+let lastPersistedSnapshot = null;
 export function savePersistentStore(immediate = false) {
   // Never present ephemeral host storage as successful production persistence.
   if (production || testing) return;
@@ -150,7 +151,7 @@ export function savePersistentStore(immediate = false) {
       if (!fs.existsSync(dataDir)) {
         fs.mkdirSync(dataDir, { recursive: true });
       }
-      const dataToSave = {
+      const snapshotObj = {
         users: memoryStore.users,
         questions: memoryStore.questions,
         testcases: memoryStore.testcases,
@@ -164,9 +165,19 @@ export function savePersistentStore(immediate = false) {
         recordings: memoryStore.recordings,
         deletedUserIds: Array.from(memoryStore.deletedUserIds || []),
         settings: memoryStore.settings,
+      };
+      const snapshotKey = JSON.stringify(snapshotObj);
+      if (snapshotKey === lastPersistedSnapshot && fs.existsSync(STORE_FILE_PATH)) {
+        return;
+      }
+      const dataToSave = {
+        ...snapshotObj,
         saved_at: new Date().toISOString(),
       };
-      fs.writeFileSync(STORE_FILE_PATH, JSON.stringify(dataToSave, null, 2), 'utf-8');
+      const tmpPath = `${STORE_FILE_PATH}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(dataToSave, null, 2), 'utf-8');
+      fs.renameSync(tmpPath, STORE_FILE_PATH);
+      lastPersistedSnapshot = snapshotKey;
     } catch (err) {
       logger.warn('[Persistence] Error writing db_store.json:', err.message);
     }
@@ -208,7 +219,45 @@ export async function syncFromSupabaseOnStartup() {
       return { rows, error: null };
     };
 
-    let userLoad = await loadTablePages('users');
+    const mergeById = (...lists) => {
+      const mergedMap = new Map();
+      for (const list of lists) {
+        for (const item of list) {
+          if (!item || item.id === undefined || item.id === null) continue;
+          const key = String(item.id);
+          if (!mergedMap.has(key)) {
+            mergedMap.set(key, item);
+          } else {
+            mergedMap.set(key, { ...mergedMap.get(key), ...item });
+          }
+        }
+      }
+      return Array.from(mergedMap.values());
+    };
+
+    const [
+      initialUserLoad,
+      sessRes,
+      attRes,
+      subRes,
+      asmtRes,
+      legacyTestRes,
+      qRes,
+      tcRes,
+      legacyTcRes,
+    ] = await Promise.all([
+      loadTablePages('users'),
+      loadTablePages('sessions'),
+      loadTablePages('attempts'),
+      loadTablePages('submissions'),
+      loadTablePages('assessments'),
+      loadTablePages('tests'),
+      loadTablePages('questions'),
+      loadTablePages('testcases'),
+      loadTablePages('test_cases'),
+    ]);
+
+    let userLoad = initialUserLoad;
     if (userLoad.error?.code === 'PGRST205') {
       userLoad = await loadTablePages('profiles');
     }
@@ -233,26 +282,6 @@ export async function syncFromSupabaseOnStartup() {
       logger.info(`[StartupSync] Successfully synced ${memoryStore.users.length} users from Supabase PostgreSQL.`);
     }
 
-    // Merge canonical & legacy table pairs cleanly on startup so no record written
-    // via either /api/tests or /api/db/save is ever dropped after a redeploy/restart.
-    const mergeById = (...lists) => {
-      const mergedMap = new Map();
-      for (const list of lists) {
-        for (const item of list) {
-          if (!item || item.id === undefined || item.id === null) continue;
-          const key = String(item.id);
-          if (!mergedMap.has(key)) {
-            mergedMap.set(key, item);
-          } else {
-            mergedMap.set(key, { ...mergedMap.get(key), ...item });
-          }
-        }
-      }
-      return Array.from(mergedMap.values());
-    };
-
-    const sessRes = await loadTablePages('sessions');
-    const attRes = await loadTablePages('attempts');
     if (sessRes.error && attRes.error) {
       logger.error(`[StartupSync] Could not load sessions/attempts from Supabase: ${sessRes.error.message}`);
       if (production) throw sessRes.error;
@@ -267,7 +296,6 @@ export async function syncFromSupabaseOnStartup() {
       }
     }
 
-    const subRes = await loadTablePages('submissions');
     if (subRes.error) {
       logger.error(`[StartupSync] Could not load submissions from Supabase: ${subRes.error.message}`);
       if (production) throw subRes.error;
@@ -276,8 +304,6 @@ export async function syncFromSupabaseOnStartup() {
       logger.info(`[StartupSync] Restored ${memoryStore.submissions.length} submissions from Supabase.`);
     }
 
-    const asmtRes = await loadTablePages('assessments');
-    const legacyTestRes = await loadTablePages('tests');
     if (asmtRes.error && legacyTestRes.error) {
       logger.error(`[StartupSync] Could not load assessments from Supabase: ${asmtRes.error.message}`);
       if (production) throw asmtRes.error;
@@ -290,7 +316,6 @@ export async function syncFromSupabaseOnStartup() {
       logger.info(`[StartupSync] Restored ${mergedAssessments.length} assessments from Supabase.`);
     }
 
-    const qRes = await loadTablePages('questions');
     if (qRes.error) {
       logger.error(`[StartupSync] Could not load questions from Supabase: ${qRes.error.message}`);
       if (production) throw qRes.error;
@@ -299,8 +324,6 @@ export async function syncFromSupabaseOnStartup() {
       logger.info(`[StartupSync] Restored ${memoryStore.questions.length} questions from Supabase.`);
     }
 
-    const tcRes = await loadTablePages('testcases');
-    const legacyTcRes = await loadTablePages('test_cases');
     if (tcRes.error && legacyTcRes.error) {
       logger.error(`[StartupSync] Could not load testcases from Supabase: ${tcRes.error.message}`);
       if (production) throw tcRes.error;
@@ -313,36 +336,38 @@ export async function syncFromSupabaseOnStartup() {
       logger.info(`[StartupSync] Restored ${mergedCases.length} testcases from Supabase.`);
     }
 
-    for (const [table, memoryKey] of [
-      ['student_question_allocations', 'allocations'],
-      ['classes', 'classes'],
-      ['departments', 'departments'],
-      ['institutions', 'institutions'],
-      ['recordings', 'recordings'],
-    ]) {
-      try {
-        const res = await loadTablePages(table);
-        if (!res.error) {
-          memoryStore[memoryKey] = res.rows.map(unpackSupabaseRow);
-          logger.info(`[StartupSync] Restored ${memoryStore[memoryKey].length} ${table} from Supabase.`);
-        } else {
-          logger.warn(`[StartupSync] Could not load ${table} from Supabase: ${res.error.message}`);
+    await Promise.all([
+      ...[
+        ['student_question_allocations', 'allocations'],
+        ['classes', 'classes'],
+        ['departments', 'departments'],
+        ['institutions', 'institutions'],
+        ['recordings', 'recordings'],
+      ].map(async ([table, memoryKey]) => {
+        try {
+          const res = await loadTablePages(table);
+          if (!res.error) {
+            memoryStore[memoryKey] = res.rows.map(unpackSupabaseRow);
+            logger.info(`[StartupSync] Restored ${memoryStore[memoryKey].length} ${table} from Supabase.`);
+          } else {
+            logger.warn(`[StartupSync] Could not load ${table} from Supabase: ${res.error.message}`);
+          }
+        } catch (tableErr) {
+          logger.warn(`[StartupSync] Failed to load ${table} from Supabase: ${tableErr.message}`);
         }
-      } catch (tableErr) {
-        logger.warn(`[StartupSync] Failed to load ${table} from Supabase: ${tableErr.message}`);
-      }
-    }
-
-    // Restore persistent settings from Supabase
-    try {
-      const { data: sData } = await supabase.from('settings').select('*').limit(1).maybeSingle();
-      if (sData) {
-        memoryStore.settings = { ...memoryStore.settings, ...unpackSupabaseRow(sData) };
-        logger.info('[StartupSync] Restored system settings from Supabase.');
-      }
-    } catch (sErr) {
-      logger.warn('[StartupSync] Could not load settings from Supabase:', sErr.message);
-    }
+      }),
+      (async () => {
+        try {
+          const { data: sData } = await supabase.from('settings').select('*').limit(1).maybeSingle();
+          if (sData) {
+            memoryStore.settings = { ...memoryStore.settings, ...unpackSupabaseRow(sData) };
+            logger.info('[StartupSync] Restored system settings from Supabase.');
+          }
+        } catch (sErr) {
+          logger.warn('[StartupSync] Could not load settings from Supabase:', sErr.message);
+        }
+      })(),
+    ]);
 
     savePersistentStore(true);
   } catch (err) {

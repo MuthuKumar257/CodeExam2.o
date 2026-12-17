@@ -958,12 +958,18 @@ export class SessionService {
   }
 
   static async expireDueSessions() {
-    const now = this.getServerTime();
-    for (const session of memoryStore.sessions) {
-      if (['IN_PROGRESS', 'ACTIVE'].includes(session.attempt_status || session.status) &&
-          session.end_time && new Date(session.end_time).getTime() <= now.getTime()) {
-        await this.autoSubmitSession(session.id, now);
+    if (this._isExpiringDueSessions) return;
+    this._isExpiringDueSessions = true;
+    try {
+      const now = this.getServerTime();
+      for (const session of memoryStore.sessions) {
+        if (['IN_PROGRESS', 'ACTIVE'].includes(session.attempt_status || session.status) &&
+            session.end_time && new Date(session.end_time).getTime() <= now.getTime()) {
+          await this.autoSubmitSession(session.id, now);
+        }
       }
+    } finally {
+      this._isExpiringDueSessions = false;
     }
   }
 

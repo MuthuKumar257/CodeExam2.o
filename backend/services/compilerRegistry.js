@@ -477,68 +477,70 @@ export async function auditToolchains() {
   }
 
   const report = {};
-  for (const [id, spec] of Object.entries(LANGUAGE_REGISTRY)) {
-    let compilerAvailable = true;
-    let compilerPath = null;
-    let compilerVersion = null;
+  await Promise.all(
+    Object.entries(LANGUAGE_REGISTRY).map(async ([id, spec]) => {
+      let compilerAvailable = true;
+      let compilerPath = null;
+      let compilerVersion = null;
 
-    if (spec.compilerCommand) {
-      compilerPath = await resolveExecutable(spec.compilerCommand, spec.compilerEnvVar);
-      const test = await testExecutable(compilerPath, spec.id === 'java' ? ['-version'] : ['--version']);
-      compilerAvailable = test.available;
-      compilerVersion = test.version;
-    }
+      if (spec.compilerCommand) {
+        compilerPath = await resolveExecutable(spec.compilerCommand, spec.compilerEnvVar);
+        const test = await testExecutable(compilerPath, spec.id === 'java' ? ['-version'] : ['--version']);
+        compilerAvailable = test.available;
+        compilerVersion = test.version;
+      }
 
-    let runtimeAvailable = true;
-    let runtimePath = null;
-    let runtimeVersion = null;
+      let runtimeAvailable = true;
+      let runtimePath = null;
+      let runtimeVersion = null;
 
-    if (spec.runtimeCommand) {
-      const compilerDir = compilerPath && path.isAbsolute(compilerPath) ? [path.dirname(compilerPath)] : [];
-      runtimePath = await resolveExecutable(spec.runtimeCommand, spec.runtimeEnvVar, compilerDir);
-      const test = await testExecutable(runtimePath, spec.id === 'java' ? ['-version'] : ['--version']);
-      runtimeAvailable = test.available;
-      runtimeVersion = test.version;
-    }
+      if (spec.runtimeCommand) {
+        const compilerDir = compilerPath && path.isAbsolute(compilerPath) ? [path.dirname(compilerPath)] : [];
+        runtimePath = await resolveExecutable(spec.runtimeCommand, spec.runtimeEnvVar, compilerDir);
+        const test = await testExecutable(runtimePath, spec.id === 'java' ? ['-version'] : ['--version']);
+        runtimeAvailable = test.available;
+        runtimeVersion = test.version;
+      }
 
-    const readyLocally = compilerAvailable && runtimeAvailable;
-    const judge0Lang = judge0Status?.supportedLanguages?.[id] || null;
+      const readyLocally = compilerAvailable && runtimeAvailable;
+      const judge0Lang = judge0Status?.supportedLanguages?.[id] || null;
 
-    report[id] = {
-      id,
-      name: spec.name,
-      isCompiled: spec.isCompiled,
-      readyLocally,
-      compiler: spec.compilerCommand ? {
-        command: spec.compilerCommand,
-        resolvedPath: compilerPath,
-        available: compilerAvailable,
-        version: compilerVersion,
-      } : null,
-      runtime: spec.runtimeCommand ? {
-        command: spec.runtimeCommand,
-        resolvedPath: runtimePath,
-        available: runtimeAvailable,
-        version: runtimeVersion,
-      } : null,
-      sandboxFallbackAvailable: Boolean(spec.judge0Id),
-      judge0: judge0Active
-        ? {
-            configured: true,
-            connected: Boolean(judge0Status?.reachable && judge0Status?.authenticated),
-            available: Boolean(judge0Lang?.available),
-            languageId: judge0Lang?.judge0Id ?? null,
-            languageName: judge0Lang?.judge0Name ?? null,
-          }
-        : {
-            configured: false,
-            connected: false,
-            available: false,
-            languageId: null,
-            languageName: null,
-          },
-    };
-  }
+      report[id] = {
+        id,
+        name: spec.name,
+        isCompiled: spec.isCompiled,
+        readyLocally,
+        compiler: spec.compilerCommand ? {
+          command: spec.compilerCommand,
+          resolvedPath: compilerPath,
+          available: compilerAvailable,
+          version: compilerVersion,
+        } : null,
+        runtime: spec.runtimeCommand ? {
+          command: spec.runtimeCommand,
+          resolvedPath: runtimePath,
+          available: runtimeAvailable,
+          version: runtimeVersion,
+        } : null,
+        sandboxFallbackAvailable: Boolean(spec.judge0Id),
+        judge0: judge0Active
+          ? {
+              configured: true,
+              connected: Boolean(judge0Status?.reachable && judge0Status?.authenticated),
+              available: Boolean(judge0Lang?.available),
+              languageId: judge0Lang?.judge0Id ?? null,
+              languageName: judge0Lang?.judge0Name ?? null,
+            }
+          : {
+              configured: false,
+              connected: false,
+              available: false,
+              languageId: null,
+              languageName: null,
+            },
+      };
+    })
+  );
   return report;
 }
 
