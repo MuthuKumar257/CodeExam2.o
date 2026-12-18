@@ -1,9 +1,9 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef } from 'react';
 import * as XLSX from 'xlsx';
 import { GraduationCap, Mail, Plus, Search, UserPlus, CheckCircle2, FileSpreadsheet, Upload, AlertCircle, Trash2, HelpCircle, Download, Key, Loader2, Edit3, RefreshCw } from 'lucide-react';
 import { Classroom, User } from '../../types';
-import { saveUserToFirestore, saveClassToFirestore, isUserTombstonedOrDeleted } from '../../services/firebase';
-import { isStudentAssignedToClass, isStudentUser, isDeletedStudentUser, syncStudentsToClassroom } from '../../utils/classUtils';
+import { saveUserToFirestore, isUserTombstonedOrDeleted } from '../../services/firebase';
+import { isStudentAssignedToClass, isStudentUser, isDeletedStudentUser } from '../../utils/classUtils';
 
 interface CandidatesPageProps {
   selectedClass: Classroom | null;
@@ -206,52 +206,8 @@ export const CandidatesPage: React.FC<CandidatesPageProps> = ({
     XLSX.writeFile(workbook, 'student_import_template.xlsx');
   };
 
-  // Auto sync roster whenever selectedClass or users list changes
-  const lastAutoSyncedKey = useRef<string>('');
-  useEffect(() => {
-    if (deletingStudentId) return;
-    if (!selectedClass || !users || users.length === 0) return;
-
-    const activeUsers = users.filter((u) => !isUserTombstonedOrDeleted(u) && !isDeletedStudentUser(u));
-    const currentKey = `${selectedClass.id}_${(selectedClass.studentIds || []).length}_${activeUsers.length}`;
-    if (lastAutoSyncedKey.current === currentKey) return;
-
-    let isMounted = true;
-    const performAutoSync = async () => {
-      try {
-        const { updatedClass, updatedUsers } = syncStudentsToClassroom(selectedClass, activeUsers);
-
-        if (updatedClass.studentIds.length !== (selectedClass.studentIds || []).length) {
-          if (onUpdateClass && isMounted) {
-            await onUpdateClass(updatedClass);
-          } else {
-            await saveClassToFirestore(updatedClass);
-          }
-        }
-
-        for (const u of updatedUsers) {
-          if (isUserTombstonedOrDeleted(u)) continue;
-          if (onUpdateUser && isMounted) {
-            await onUpdateUser(u);
-          } else {
-            await saveUserToFirestore(u);
-          }
-        }
-
-        if (isMounted) {
-          lastAutoSyncedKey.current = currentKey;
-        }
-      } catch (err) {
-        console.warn('[CandidatesPage] Background auto-sync error:', err);
-      }
-    };
-
-    performAutoSync();
-
-    return () => {
-      isMounted = false;
-    };
-  }, [selectedClass, users, onUpdateClass, onUpdateUser, deletingStudentId]);
+  // Passive background useEffect roster writes are intentionally disabled here so
+  // viewing candidates or deleting students never fires cascading UPSERT storms.
 
   if (!selectedClass) {
     return (

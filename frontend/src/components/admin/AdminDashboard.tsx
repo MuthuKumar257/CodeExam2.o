@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState } from 'react';
 import {
   deduplicateStudentUsersById,
   deduplicateUsers,
@@ -796,17 +796,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         studentIds: (classObj.studentIds || []).filter((id) => id !== actualStudentId),
         updatedAt: new Date().toISOString(),
       };
-      await saveClassToFirestore(updatedClassObj).catch(console.error);
-      if (onUpdateClass) onUpdateClass(updatedClassObj);
+      if (onUpdateClass) {
+        await onUpdateClass(updatedClassObj);
+      } else {
+        await saveClassToFirestore(updatedClassObj).catch(console.error);
+      }
 
-      if (stuUser) {
+      if (stuUser && !isUserTombstonedOrDeleted(stuUser)) {
         const updatedStuUser: User = {
           ...stuUser,
           classIds: [],
           updatedAt: new Date().toISOString(),
         };
-        await saveUserToFirestore(updatedStuUser).catch(console.error);
-        if (onUpdateUser) onUpdateUser(updatedStuUser);
+        if (onUpdateUser) {
+          await onUpdateUser(updatedStuUser);
+        } else {
+          await saveUserToFirestore(updatedStuUser).catch(console.error);
+        }
       }
     } else {
       // Enroll into this class -> Remove from any other class first
@@ -817,8 +823,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             studentIds: otherClass.studentIds.filter((id) => id !== actualStudentId),
             updatedAt: new Date().toISOString(),
           };
-          await saveClassToFirestore(updatedOther).catch(console.error);
-          if (onUpdateClass) onUpdateClass(updatedOther);
+          if (onUpdateClass) {
+            await onUpdateClass(updatedOther);
+          } else {
+            await saveClassToFirestore(updatedOther).catch(console.error);
+          }
         }
       }
 
@@ -828,17 +837,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         studentIds: Array.from(new Set([...(classObj.studentIds || []), actualStudentId])),
         updatedAt: new Date().toISOString(),
       };
-      await saveClassToFirestore(updatedClassObj).catch(console.error);
-      if (onUpdateClass) onUpdateClass(updatedClassObj);
+      if (onUpdateClass) {
+        await onUpdateClass(updatedClassObj);
+      } else {
+        await saveClassToFirestore(updatedClassObj).catch(console.error);
+      }
 
-      if (stuUser) {
+      if (stuUser && !isUserTombstonedOrDeleted(stuUser)) {
         const updatedStuUser: User = {
           ...stuUser,
           classIds: [classObj.id],
           updatedAt: new Date().toISOString(),
         };
-        await saveUserToFirestore(updatedStuUser).catch(console.error);
-        if (onUpdateUser) onUpdateUser(updatedStuUser);
+        if (onUpdateUser) {
+          await onUpdateUser(updatedStuUser);
+        } else {
+          await saveUserToFirestore(updatedStuUser).catch(console.error);
+        }
       }
     }
   };
@@ -858,14 +873,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               studentIds: cls.studentIds.filter((id) => id !== stu.id),
               updatedAt: new Date().toISOString(),
             };
-            await saveClassToFirestore(updatedCls).catch(console.error);
-            if (onUpdateClass) onUpdateClass(updatedCls);
+            if (onUpdateClass) {
+              await onUpdateClass(updatedCls);
+            } else {
+              await saveClassToFirestore(updatedCls).catch(console.error);
+            }
           }
         }
 
         const updatedStu: User = { ...stu, classIds: [], updatedAt: new Date().toISOString() };
-        await saveUserToFirestore(updatedStu);
-        if (onUpdateUser) onUpdateUser(updatedStu);
+        if (onUpdateUser) {
+          await onUpdateUser(updatedStu);
+        } else {
+          await saveUserToFirestore(updatedStu);
+        }
 
         setUserSuccessMsg(`Unassigned "${stu.name}" from all classes.`);
       } else {
@@ -880,8 +901,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               studentIds: cls.studentIds.filter((id) => id !== stu.id),
               updatedAt: new Date().toISOString(),
             };
-            await saveClassToFirestore(updatedCls).catch(console.error);
-            if (onUpdateClass) onUpdateClass(updatedCls);
+            if (onUpdateClass) {
+              await onUpdateClass(updatedCls);
+            } else {
+              await saveClassToFirestore(updatedCls).catch(console.error);
+            }
           }
         }
 
@@ -889,13 +913,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const currentStudents = targetClass.studentIds || [];
         const newStudents = Array.from(new Set([...currentStudents, stu.id]));
         const updatedCls: Classroom = { ...targetClass, studentIds: newStudents, updatedAt: new Date().toISOString() };
-        await saveClassToFirestore(updatedCls);
-        if (onUpdateClass) onUpdateClass(updatedCls);
+        if (onUpdateClass) {
+          await onUpdateClass(updatedCls);
+        } else {
+          await saveClassToFirestore(updatedCls);
+        }
 
         // 3. Update student (only 1 class)
         const updatedStu: User = { ...stu, classIds: [targetClass.id], updatedAt: new Date().toISOString() };
-        await saveUserToFirestore(updatedStu);
-        if (onUpdateUser) onUpdateUser(updatedStu);
+        if (onUpdateUser) {
+          await onUpdateUser(updatedStu);
+        } else {
+          await saveUserToFirestore(updatedStu);
+        }
 
         setUserSuccessMsg(`Assigned "${stu.name}" to class "${targetClass.name}".`);
       }
@@ -952,20 +982,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         studentIds: mergedStudents,
         updatedAt: new Date().toISOString(),
       };
-      await saveClassToFirestore(updatedTargetClass);
-      if (onUpdateClass) onUpdateClass(updatedTargetClass);
+      if (onUpdateClass) {
+        await onUpdateClass(updatedTargetClass);
+      } else {
+        await saveClassToFirestore(updatedTargetClass);
+      }
 
-      // 3. Update each student to point ONLY to target class
+      // 3. Update each student to point ONLY to target class (only if actually changed)
       for (const stuId of idsToAssign) {
         const stu = users.find((u) => u.id === stuId);
-        if (stu) {
-          const updated: User = {
-            ...stu,
-            classIds: [targetClass.id],
-            updatedAt: new Date().toISOString(),
-          };
-          await saveUserToFirestore(updated);
-          if (onUpdateUser) onUpdateUser(updated);
+        if (stu && !isUserTombstonedOrDeleted(stu)) {
+          const alreadySingle = stu.classIds?.length === 1 && stu.classIds[0] === targetClass.id;
+          if (!alreadySingle) {
+            const updated: User = {
+              ...stu,
+              classIds: [targetClass.id],
+              updatedAt: new Date().toISOString(),
+            };
+            if (onUpdateUser) {
+              await onUpdateUser(updated);
+            } else {
+              await saveUserToFirestore(updated);
+            }
+          }
         }
       }
 
@@ -1001,31 +1040,47 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
 
       for (const stu of candidateMembers) {
+        if (isUserTombstonedOrDeleted(stu) || isDeletedStudentUser(stu)) continue;
         // Find best matching class
         const matchedClass = classes.find((cls) => isStudentAssignedToClass(cls, stu));
         if (matchedClass) {
           classAssignments[matchedClass.id].push(stu.id);
-          const updatedStu: User = {
-            ...stu,
-            classIds: [matchedClass.id],
-            updatedAt: new Date().toISOString(),
-          };
-          await saveUserToFirestore(updatedStu);
-          if (onUpdateUser) onUpdateUser(updatedStu);
-          syncCount++;
+          const alreadySynced = stu.classIds?.length === 1 && stu.classIds[0] === matchedClass.id;
+          if (!alreadySynced) {
+            const updatedStu: User = {
+              ...stu,
+              classIds: [matchedClass.id],
+              updatedAt: new Date().toISOString(),
+            };
+            if (onUpdateUser) {
+              await onUpdateUser(updatedStu);
+            } else {
+              await saveUserToFirestore(updatedStu);
+            }
+            syncCount++;
+          }
         }
       }
 
-      // Save updated classrooms
+      // Save updated classrooms only if membership changed
       for (const cls of classes) {
         const newStudentIds = Array.from(new Set(classAssignments[cls.id] || []));
-        const updatedClass: Classroom = {
-          ...cls,
-          studentIds: newStudentIds,
-          updatedAt: new Date().toISOString(),
-        };
-        await saveClassToFirestore(updatedClass);
-        if (onUpdateClass) onUpdateClass(updatedClass);
+        const existingIds = cls.studentIds || [];
+        const isSame =
+          newStudentIds.length === existingIds.length &&
+          newStudentIds.every((id) => existingIds.includes(id));
+        if (!isSame) {
+          const updatedClass: Classroom = {
+            ...cls,
+            studentIds: newStudentIds,
+            updatedAt: new Date().toISOString(),
+          };
+          if (onUpdateClass) {
+            await onUpdateClass(updatedClass);
+          } else {
+            await saveClassToFirestore(updatedClass);
+          }
+        }
       }
 
       setUserSuccessMsg(`Auto-sync completed: ${syncCount} students matched & synced exclusively to their respective classes.`);
@@ -1037,72 +1092,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  // Automated background roster synchronization when candidates or classes change
-  const adminAutoSyncRef = useRef<string>('');
-  useEffect(() => {
-    if (deletingUserId || isBulkDeletingStudents) return;
-    if (classes.length === 0 || candidateMembers.length === 0) return;
-    const currentKey = `${classes.length}_${candidateMembers.length}_${classes.map((c) => c.studentIds?.length || 0).join('-')}`;
-    if (adminAutoSyncRef.current === currentKey) return;
-
-    let isMounted = true;
-    const autoSyncRosters = async () => {
-      try {
-        const classAssignments: Record<string, string[]> = {};
-        classes.forEach((c) => {
-          classAssignments[c.id] = [];
-        });
-
-        for (const stu of candidateMembers) {
-          if (isUserTombstonedOrDeleted(stu)) continue;
-          const matchedClass = classes.find((cls) => isStudentAssignedToClass(cls, stu));
-          if (matchedClass) {
-            classAssignments[matchedClass.id].push(stu.id);
-            if (!stu.classIds?.includes(matchedClass.id)) {
-              const updatedStu: User = {
-                ...stu,
-                classIds: [matchedClass.id],
-                updatedAt: new Date().toISOString(),
-              };
-              if (onUpdateUser && isMounted) {
-                await onUpdateUser(updatedStu);
-              } else {
-                await saveUserToFirestore(updatedStu);
-              }
-            }
-          }
-        }
-
-        for (const cls of classes) {
-          const newStudentIds = Array.from(new Set(classAssignments[cls.id] || []));
-          if (newStudentIds.length !== (cls.studentIds || []).length) {
-            const updatedClass: Classroom = {
-              ...cls,
-              studentIds: newStudentIds,
-              updatedAt: new Date().toISOString(),
-            };
-            if (onUpdateClass && isMounted) {
-              await onUpdateClass(updatedClass);
-            } else {
-              await saveClassToFirestore(updatedClass);
-            }
-          }
-        }
-
-        if (isMounted) {
-          adminAutoSyncRef.current = currentKey;
-        }
-      } catch (e) {
-        console.warn('[AdminDashboard] Auto-sync roster background error:', e);
-      }
-    };
-
-    autoSyncRosters();
-
-    return () => {
-      isMounted = false;
-    };
-  }, [classes, candidateMembers, onUpdateUser, onUpdateClass, deletingUserId, isBulkDeletingStudents]);
+  // Passive background useEffect roster writes were removed so viewing/deleting users
+  // never triggers cascading N^2 UPSERT storms or resurrects recently deleted records.
 
   // Roster modal helpers
   const handleEnrollAllInClassModal = async (targetClass: Classroom) => {

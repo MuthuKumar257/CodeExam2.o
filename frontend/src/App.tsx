@@ -1304,6 +1304,7 @@ export default function App() {
       const newStudentIdSet = new Set(newStudentIds.map((s) => String(s).toLowerCase().trim()));
 
       // Update classes in state & Firestore: remove newly assigned students from ALL OTHER classes
+      const otherClassesToPersist: Classroom[] = [];
       setClasses((prev) =>
         prev.map((c) => {
           if (c.id === normalizedClass.id) {
@@ -1316,83 +1317,92 @@ export default function App() {
           );
           if (filteredStudents.length !== otherStudents.length) {
             const updatedOtherClass = { ...c, studentIds: filteredStudents };
-            saveClassToFirestore(updatedOtherClass).catch(console.error);
+            otherClassesToPersist.push(updatedOtherClass);
             return updatedOtherClass;
           }
           return c;
         })
       );
+      otherClassesToPersist.forEach((cls) => {
+        saveClassToFirestore(cls).catch(console.error);
+      });
 
       await saveClassToFirestore(normalizedClass);
 
-      // Sync user records with strict one-class rule for students
+      // Sync user records with strict one-class rule for students (skipping deleted/tombstoned users)
+      const usersToPersist = new Map<string, User>();
       setUsers((prev) =>
-        prev.map((u) => {
-          const uid = String(u.id).toLowerCase();
-          const uReg = u.registerNumber ? String(u.registerNumber).toLowerCase() : '';
-          const uRegNo = u.registerNo ? String(u.registerNo).toLowerCase() : '';
-          const uEmail = u.email ? String(u.email).toLowerCase() : '';
+        prev
+          .filter((u) => !isUserTombstonedOrDeleted(u))
+          .map((u) => {
+            const uid = String(u.id).toLowerCase();
+            const uReg = u.registerNumber ? String(u.registerNumber).toLowerCase() : '';
+            const uRegNo = u.registerNo ? String(u.registerNo).toLowerCase() : '';
+            const uEmail = u.email ? String(u.email).toLowerCase() : '';
 
-          if (isStudentUser(u)) {
-            const isAssignedToThisClass =
-              newStudentIdSet.has(uid) ||
-              (uReg && newStudentIdSet.has(uReg)) ||
-              (uRegNo && newStudentIdSet.has(uRegNo)) ||
-              (uEmail && newStudentIdSet.has(uEmail));
+            if (isStudentUser(u)) {
+              const isAssignedToThisClass =
+                newStudentIdSet.has(uid) ||
+                (uReg && newStudentIdSet.has(uReg)) ||
+                (uRegNo && newStudentIdSet.has(uRegNo)) ||
+                (uEmail && newStudentIdSet.has(uEmail));
 
-            const currentClassIds = u.classIds || [];
-            const isCurrentlyMarkedForThisClass =
-              currentClassIds.includes(normalizedClass.id) || currentClassIds.includes(normalizedClass.name);
+              const currentClassIds = u.classIds || [];
+              const isCurrentlyMarkedForThisClass =
+                currentClassIds.includes(normalizedClass.id) || currentClassIds.includes(normalizedClass.name);
 
-            if (isAssignedToThisClass) {
-              if (currentClassIds.length !== 1 || currentClassIds[0] !== normalizedClass.id) {
+              if (isAssignedToThisClass) {
+                if (currentClassIds.length !== 1 || currentClassIds[0] !== normalizedClass.id) {
+                  const updatedU = {
+                    ...u,
+                    classIds: [normalizedClass.id],
+                    updatedAt: new Date().toISOString(),
+                  };
+                  usersToPersist.set(updatedU.id, updatedU);
+                  return updatedU;
+                }
+              } else if (isCurrentlyMarkedForThisClass) {
+                // Was removed from this class
                 const updatedU = {
                   ...u,
-                  classIds: [normalizedClass.id],
+                  classIds: currentClassIds.filter((cid) => cid !== normalizedClass.id && cid !== normalizedClass.name),
                   updatedAt: new Date().toISOString(),
                 };
-                saveUserToFirestore(updatedU).catch(console.error);
+                usersToPersist.set(updatedU.id, updatedU);
                 return updatedU;
               }
-            } else if (isCurrentlyMarkedForThisClass) {
-              // Was removed from this class
-              const updatedU = {
-                ...u,
-                classIds: currentClassIds.filter((cid) => cid !== normalizedClass.id && cid !== normalizedClass.name),
-                updatedAt: new Date().toISOString(),
-              };
-              saveUserToFirestore(updatedU).catch(console.error);
-              return updatedU;
-            }
-          } else if (u.role === 'FACULTY') {
-            const assignedFaculty = Array.from(
-              new Set([...(normalizedClass.staffIds || []), ...(normalizedClass.facultyIds || [])])
-            ).map((s) => String(s).toLowerCase().trim());
-            const isStaffAssigned = assignedFaculty.includes(uid) || (uEmail && assignedFaculty.includes(uEmail));
-            const currentClassIds = u.classIds || [];
-            const hasClassId = currentClassIds.includes(normalizedClass.id);
+            } else if (u.role === 'FACULTY') {
+              const assignedFaculty = Array.from(
+                new Set([...(normalizedClass.staffIds || []), ...(normalizedClass.facultyIds || [])])
+              ).map((s) => String(s).toLowerCase().trim());
+              const isStaffAssigned = assignedFaculty.includes(uid) || (uEmail && assignedFaculty.includes(uEmail));
+              const currentClassIds = u.classIds || [];
+              const hasClassId = currentClassIds.includes(normalizedClass.id);
 
-            if (isStaffAssigned && !hasClassId) {
-              const updatedU = {
-                ...u,
-                classIds: [...currentClassIds, normalizedClass.id],
-                updatedAt: new Date().toISOString(),
-              };
-              saveUserToFirestore(updatedU).catch(console.error);
-              return updatedU;
-            } else if (!isStaffAssigned && hasClassId) {
-              const updatedU = {
-                ...u,
-                classIds: currentClassIds.filter((cid) => cid !== normalizedClass.id),
-                updatedAt: new Date().toISOString(),
-              };
-              saveUserToFirestore(updatedU).catch(console.error);
-              return updatedU;
+              if (isStaffAssigned && !hasClassId) {
+                const updatedU = {
+                  ...u,
+                  classIds: [...currentClassIds, normalizedClass.id],
+                  updatedAt: new Date().toISOString(),
+                };
+                usersToPersist.set(updatedU.id, updatedU);
+                return updatedU;
+              } else if (!isStaffAssigned && hasClassId) {
+                const updatedU = {
+                  ...u,
+                  classIds: currentClassIds.filter((cid) => cid !== normalizedClass.id),
+                  updatedAt: new Date().toISOString(),
+                };
+                usersToPersist.set(updatedU.id, updatedU);
+                return updatedU;
+              }
             }
-          }
-          return u;
-        })
+            return u;
+          })
       );
+      usersToPersist.forEach((updatedU) => {
+        saveUserToFirestore(updatedU).catch(console.error);
+      });
     } catch (e) {
       console.error('Failed to update class in Firestore:', e);
     }
