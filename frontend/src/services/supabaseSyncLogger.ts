@@ -613,9 +613,22 @@ class SupabaseSyncLogger {
           // Backend fetch failed (e.g. offline, network disconnected)
         }
 
-        // Direct Supabase PostgREST fallback (ONLY when backend was unreachable due to network disconnect, not on HTTP responses)
+        // Direct Supabase PostgREST fallback (ONLY when backend was unreachable due to network disconnect,
+        // not on HTTP responses, and never for admin/RLS-protected tables)
+        const rlsBackendOnlyTables = new Set([
+          'users',
+          'students',
+          'faculty',
+          'classes',
+          'departments',
+          'institutions',
+          'questions',
+          'testcases',
+          'assessments',
+          'tests',
+        ]);
         const isTransportOffline = !logEntry.execution.httpStatus || logEntry.execution.httpStatus >= 502;
-        if (!backendSuccess && isTransportOffline && supabase) {
+        if (!backendSuccess && isTransportOffline && supabase && !rlsBackendOnlyTables.has(table)) {
           let resolvedTable = table;
           if (table === 'sessions' || table === 'candidate_sessions') {
             resolvedTable = 'attempts';

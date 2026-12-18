@@ -398,7 +398,7 @@ router.get('/all', optionalAuthenticate, async (req, res, next) => {
     ]);
     const rawUsers = usersRows
       .map(unpackRow)
-      .filter((u) => !UserService.isDeletedStudent(u))
+      .filter((u) => !UserService.isDeletedStudent(u) && !memoryStore.deletedUserIds?.has(String(u.id || '').trim()))
       .map(({ password: _password, rawPassword: _rp, tempPassword: _tp, ...user }) => user);
     // Students must never receive peer students' records or scores
     const visibleUsers = isPrivileged
@@ -674,6 +674,27 @@ router.post('/save', authenticate, async (req, res, next) => {
 
     // Merge partial updates with existing record so updates never accidentally wipe
     // existing questions, assignments, schedules, passwords, or allocations.
+    if (['users', 'students', 'faculty'].includes(table)) {
+      const trimmedId = String(id).trim();
+      const existingUserRec = (memoryStore.users || []).find(
+        (rec) => String(rec.id) === String(id) || String(rec.id || '').trim() === trimmedId
+      );
+      if (
+        memoryStore.deletedUserIds?.has(String(id)) ||
+        memoryStore.deletedUserIds?.has(trimmedId) ||
+        (existingUserRec && UserService.isDeletedStudent(existingUserRec))
+      ) {
+        if (!memoryStore.deletedUserIds) memoryStore.deletedUserIds = new Set();
+        memoryStore.deletedUserIds.add(trimmedId);
+        return sendSuccess(res, {
+          id,
+          ignoredDeletedUser: true,
+          deleted: true,
+          resolvedTable: config.supabaseTable,
+        });
+      }
+    }
+
     if (config.memoryKey && Array.isArray(memoryStore[config.memoryKey])) {
       const existingRec = memoryStore[config.memoryKey].find((rec) => String(rec.id) === String(id));
       const { data: _nestedData, ...cleanPayload } = payloadToSave || {};
@@ -712,6 +733,21 @@ router.post('/save', authenticate, async (req, res, next) => {
         };
       } else {
         payloadToSave = { ...cleanPayload, id };
+      }
+    }
+
+    if (table === 'classes' && payloadToSave && typeof payloadToSave === 'object') {
+      const isDeletedMemberId = (memberId) => {
+        const trimmed = String(memberId || '').trim();
+        if (!trimmed) return true;
+        if (memoryStore.deletedUserIds?.has(trimmed) || memoryStore.deletedUserIds?.has(String(memberId))) return true;
+        const userRec = (memoryStore.users || []).find((u) => String(u.id || '').trim() === trimmed);
+        return Boolean(userRec && UserService.isDeletedStudent(userRec));
+      };
+      for (const field of ['studentIds', 'student_ids', 'staffIds', 'staff_ids', 'facultyIds', 'faculty_ids']) {
+        if (Array.isArray(payloadToSave[field])) {
+          payloadToSave[field] = payloadToSave[field].filter((memberId) => !isDeletedMemberId(memberId));
+        }
       }
     }
 

@@ -16,6 +16,7 @@ export interface QueuedWriteTask<T = any> {
   retries: number;
   maxRetries: number;
   traceId: string;
+  cancelled?: boolean;
   resolve?: (value: { success: boolean; data?: T; error?: string }) => void;
   reject?: (reason?: any) => void;
 }
@@ -91,15 +92,19 @@ export class ClientWriteQueue {
       if (!raw) return;
       const parsed: QueuedWriteTask[] = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        // Stale DELETE actions or non-assessment writes that exceeded retry limits or are older than 12h should not be re-attempted
+        // Stale DELETE actions or non-assessment writes that exceeded retry limits or are stale should not be re-attempted
+        const CRITICAL_TABLES = new Set(['submissions', 'attempts', 'sessions', 'answers', 'proctoring_events']);
+        const USER_OR_ROSTER_TABLES = new Set(['users', 'students', 'faculty', 'classes', 'departments', 'institutions']);
         const validTasks = parsed.filter((item) => {
           if (item.action === 'DELETE') return false;
-          if (item.retries > 5 && !['submissions', 'attempts', 'sessions', 'answers', 'proctoring_events'].includes(item.table)) {
-            return false;
-          }
-          const isStale = (Date.now() - (item.enqueuedAt || 0)) > 12 * 60 * 60 * 1000;
-          if (isStale && !['submissions', 'attempts'].includes(item.table)) {
-            return false;
+          if (!CRITICAL_TABLES.has(item.table)) {
+            if (item.retries > (USER_OR_ROSTER_TABLES.has(item.table) ? 2 : 3)) {
+              return false;
+            }
+            const maxAgeMs = USER_OR_ROSTER_TABLES.has(item.table) ? 10 * 60 * 1000 : 60 * 60 * 1000;
+            if ((Date.now() - (item.enqueuedAt || 0)) > maxAgeMs) {
+              return false;
+            }
           }
           return true;
         });
@@ -255,6 +260,56 @@ export class ClientWriteQueue {
     });
   }
 
+  /**
+   * Cancels queued or retrying writes for a specific record (e.g. when a user is deleted)
+   * so stale background retries never resurrect the deleted record.
+   */
+  public cancelWrites(tables: string | string[], recordId: string, actions: SyncAction[] = ['UPSERT']): number {
+    const targetTables = new Set((Array.isArray(tables) ? tables : [tables]).map((t) => String(t).toLowerCase()));
+    const targetActions = new Set(actions);
+    const trimmedRecordId = String(recordId || '').trim();
+    if (!trimmedRecordId) return 0;
+
+    let cancelledCount = 0;
+    const remaining: QueuedWriteTask[] = [];
+    for (const task of this.queue) {
+      const matches =
+        targetTables.has(String(task.table).toLowerCase()) &&
+        String(task.recordId).trim() === trimmedRecordId &&
+        targetActions.has(task.action);
+
+      if (matches) {
+        task.cancelled = true;
+        cancelledCount++;
+        if (task.state === 'SENDING') {
+          remaining.push(task);
+        } else {
+          task.resolve?.({ success: false, error: 'Write cancelled because record was deleted' });
+        }
+      } else {
+        remaining.push(task);
+      }
+    }
+
+    if (cancelledCount > 0) {
+      this.queue = remaining;
+      for (const [key, inFlightTask] of this.inFlight.entries()) {
+        if (
+          targetTables.has(String(inFlightTask.table).toLowerCase()) &&
+          String(inFlightTask.recordId).trim() === trimmedRecordId &&
+          targetActions.has(inFlightTask.action)
+        ) {
+          inFlightTask.cancelled = true;
+          this.inFlight.delete(key);
+        }
+      }
+      this.persistQueue();
+      this.notify();
+    }
+
+    return cancelledCount;
+  }
+
   private async processNext() {
     if (this.activeCount >= this.maxConcurrency || this.queue.length === 0) {
       return;
@@ -264,6 +319,14 @@ export class ClientWriteQueue {
     if (taskIndex === -1) return;
 
     const task = this.queue[taskIndex];
+    if (task.cancelled) {
+      this.queue.splice(taskIndex, 1);
+      this.persistQueue();
+      task.resolve?.({ success: false, error: 'Write cancelled' });
+      this.notify();
+      this.processNext();
+      return;
+    }
     task.state = 'SENDING';
     this.activeCount++;
     const flightKey = `${task.table}:${task.recordId}`;
@@ -287,7 +350,12 @@ export class ClientWriteQueue {
         (result.logEntry?.execution?.httpStatus === 404 ||
           /not found|already deleted|USER_NOT_FOUND|CLASS_NOT_FOUND/i.test(result.error || ''));
 
-      if (result.success || isAlreadyDeleted) {
+      if (task.cancelled) {
+        const removeIdx = this.queue.findIndex((t) => t.id === task.id);
+        if (removeIdx >= 0) this.queue.splice(removeIdx, 1);
+        this.persistQueue();
+        task.resolve?.({ success: false, error: 'Write cancelled' });
+      } else if (result.success || isAlreadyDeleted) {
         task.state = 'SUCCESS';
         this.processedCount++;
         // Remove task from queue
@@ -314,7 +382,7 @@ export class ClientWriteQueue {
         // HTTP 429 is temporary rate limiting; allow up to 30 retries with cooldown backoff rather than dropping data
         const canRetry = !isPermanentError && (task.retries < task.maxRetries || isCritical || (is429 && task.retries < 30));
 
-        if (canRetry) {
+        if (canRetry && !task.cancelled) {
           task.retries++;
           task.state = 'RETRY';
           let backoffDelay: number;
@@ -333,6 +401,15 @@ export class ClientWriteQueue {
 
           this.persistQueue();
           setTimeout(() => {
+            if (task.cancelled) {
+              const idx = this.queue.findIndex((t) => t.id === task.id);
+              if (idx >= 0) this.queue.splice(idx, 1);
+              this.persistQueue();
+              task.resolve?.({ success: false, error: 'Write cancelled' });
+              this.notify();
+              this.processNext();
+              return;
+            }
             task.state = 'PENDING';
             this.sortQueue();
             this.persistQueue();

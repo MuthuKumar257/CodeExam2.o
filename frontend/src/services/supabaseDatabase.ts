@@ -395,12 +395,70 @@ export function normalizeAssessmentFields(asm: any): Assessment {
 }
 
 // Initial Memory Store
+const DELETED_USERS_TOMBSTONE_KEY = 'codeguard_deleted_user_ids';
+const DELETED_USER_TOMBSTONE_TTL_MS = 30 * 60 * 1000;
+
+function loadDeletedUserTombstones(): Map<string, number> {
+  try {
+    const raw = localStorage.getItem(DELETED_USERS_TOMBSTONE_KEY);
+    if (!raw) return new Map();
+    const parsed = JSON.parse(raw);
+    const now = Date.now();
+    const map = new Map<string, number>();
+    if (Array.isArray(parsed)) {
+      for (const entry of parsed) {
+        if (Array.isArray(entry) && entry[0]) {
+          const ts = Number(entry[1] || 0);
+          if (!ts || now - ts < DELETED_USER_TOMBSTONE_TTL_MS) {
+            map.set(String(entry[0]).trim(), ts || now);
+          }
+        }
+      }
+    }
+    return map;
+  } catch {
+    return new Map();
+  }
+}
+
+const localDeletedUserTombstones = loadDeletedUserTombstones();
+
+function persistDeletedUserTombstones(): void {
+  try {
+    const entries = Array.from(localDeletedUserTombstones.entries()).slice(-500);
+    localStorage.setItem(DELETED_USERS_TOMBSTONE_KEY, JSON.stringify(entries));
+  } catch {}
+}
+
+export function markUserDeletedLocally(userId: string): void {
+  const trimmed = String(userId || '').trim();
+  if (!trimmed) return;
+  localDeletedUserTombstones.set(trimmed, Date.now());
+  persistDeletedUserTombstones();
+}
+
+export function unmarkUserDeletedLocally(userId: string): void {
+  const trimmed = String(userId || '').trim();
+  if (!trimmed) return;
+  localDeletedUserTombstones.delete(trimmed);
+  persistDeletedUserTombstones();
+}
+
+export function isUserTombstonedOrDeleted(user: any): boolean {
+  if (!user || typeof user !== 'object') return false;
+  const trimmedId = String(user.id || '').trim();
+  return Boolean(
+    (trimmedId && localDeletedUserTombstones.has(trimmedId)) ||
+    isDeletedStudentUser(user)
+  );
+}
+
 const localFallback = <T>(seed: T): T => {
   if (import.meta.env.PROD && Array.isArray(seed)) return [] as unknown as T;
   return seed;
 };
 let localUsers: User[] = loadStorage(STORAGE_KEYS.USERS, localFallback(DEMO_USERS))
-  .filter((u) => !LEGACY_DEMO_USER_EMAILS.has(u.email?.toLowerCase() || ''));
+  .filter((u) => !LEGACY_DEMO_USER_EMAILS.has(u.email?.toLowerCase() || '') && !isUserTombstonedOrDeleted(u));
 saveStorage(STORAGE_KEYS.USERS, localUsers);
 
 let localClasses: Classroom[] = loadStorage(STORAGE_KEYS.CLASSES, localFallback(INITIAL_CLASSES))
@@ -535,7 +593,11 @@ try {
 
       if (table === 'users' || table === 'students' || table === 'faculty') {
         if (action === 'delete') {
-          localUsers = localUsers.filter((u) => u.id !== id);
+          if (id) {
+            clientWriteQueue.cancelWrites(['users', 'students', 'faculty'], String(id));
+            markUserDeletedLocally(String(id));
+          }
+          localUsers = localUsers.filter((u) => String(u.id).trim() !== String(id || '').trim() && !isUserTombstonedOrDeleted(u));
           if (id) {
             localClasses = localClasses.map((cls) => ({
               ...cls,
@@ -551,8 +613,8 @@ try {
         else if (data) {
           const incoming = (Array.isArray(data) ? data : [data])
             .map(normalizeUserFields)
-            .filter((u) => !isDeletedStudentUser(u));
-          localUsers = deduplicateUsers([...localUsers.filter((u) => !isDeletedStudentUser(u)), ...incoming]);
+            .filter((u) => !isUserTombstonedOrDeleted(u));
+          localUsers = deduplicateUsers([...localUsers.filter((u) => !isUserTombstonedOrDeleted(u)), ...incoming]);
         }
         saveStorage(STORAGE_KEYS.USERS, localUsers);
         notify(listeners.users, localUsers);
@@ -931,8 +993,8 @@ export async function fetchModularStudents(): Promise<void> {
       studentFetchRequestedAfterFlight = false;
       try {
         const records = await fetchAllPaginatedRecords<any>('/api/students', 1000);
-        const serverStudents = records.map(normalizeUserFields).filter((u) => !isDeletedStudentUser(u));
-        const nonStudents = localUsers.filter((user) => !isStudentUser(user) && !isDeletedStudentUser(user));
+        const serverStudents = records.map(normalizeUserFields).filter((u) => !isUserTombstonedOrDeleted(u));
+        const nonStudents = localUsers.filter((user) => !isStudentUser(user) && !isUserTombstonedOrDeleted(user));
         localUsers = [
           ...deduplicateUsers(nonStudents),
           ...deduplicateStudentUsersById(serverStudents),
@@ -985,8 +1047,8 @@ export async function fetchModularFaculty(): Promise<void> {
     if (!res.ok) return;
     const json = await res.json();
     if (json.success && Array.isArray(json.data)) {
-      const serverFaculty = json.data.map(normalizeUserFields);
-      const nonFaculty = localUsers.filter((u) => String(u.role).toUpperCase() !== 'FACULTY');
+      const serverFaculty = json.data.map(normalizeUserFields).filter((u: User) => !isUserTombstonedOrDeleted(u));
+      const nonFaculty = localUsers.filter((u) => String(u.role).toUpperCase() !== 'FACULTY' && !isUserTombstonedOrDeleted(u));
       localUsers = deduplicateUsers([...nonFaculty, ...serverFaculty]);
       saveStorage(STORAGE_KEYS.USERS, localUsers);
       notify(listeners.users, localUsers);
@@ -1257,7 +1319,17 @@ export async function reconcileAllData(): Promise<{ success: boolean; message: s
       const json = await res.json();
       if (json.success && json.data) {
         const d = json.data;
-        if (d.users) { localUsers = mergeArraySmart(localUsers, d.users); saveStorage(STORAGE_KEYS.USERS, localUsers); notify(listeners.users, localUsers); }
+        if (d.users) {
+          const incomingUsers = (Array.isArray(d.users) ? d.users : [d.users])
+            .map(normalizeUserFields)
+            .filter((u) => !isUserTombstonedOrDeleted(u));
+          localUsers = mergeArraySmart(
+            localUsers.filter((u) => !isUserTombstonedOrDeleted(u)),
+            incomingUsers
+          ).filter((u) => !isUserTombstonedOrDeleted(u));
+          saveStorage(STORAGE_KEYS.USERS, localUsers);
+          notify(listeners.users, localUsers);
+        }
         if (d.assessments) {
           const rawAsms = Array.isArray(d.assessments) ? d.assessments : [d.assessments];
           const normalized = rawAsms.map(normalizeAssessmentFields);
@@ -1841,9 +1913,12 @@ export function subscribeUsers(callback: (users: User[]) => void): Unsubscribe {
 }
 
 export async function saveUserToFirestore(user: User): Promise<void> {
+  if (isUserTombstonedOrDeleted(user)) {
+    return;
+  }
   const cleanedRaw = cleanObject(user) as any;
   const { password: _p, rawPassword: _rp, tempPassword: _tp, ...cleaned } = cleanedRaw;
-  localUsers = deduplicateById([cleaned as User, ...localUsers.filter((u) => u.id !== user.id)]);
+  localUsers = deduplicateById([cleaned as User, ...localUsers.filter((u) => u.id !== user.id && !isUserTombstonedOrDeleted(u))]);
   saveStorage(STORAGE_KEYS.USERS, localUsers);
   notify(listeners.users, localUsers);
   try {
@@ -1852,7 +1927,7 @@ export async function saveUserToFirestore(user: User): Promise<void> {
       await Promise.all([fetchModularClasses(), fetchModularDepartments()]);
     }
   } catch (err) {
-    await Promise.all([fetchModularStudents(), fetchModularClasses(), fetchModularDepartments()]);
+    await Promise.all([fetchModularStudents(), fetchModularFaculty(), fetchModularClasses(), fetchModularDepartments()]);
     throw err;
   }
 }
@@ -1863,11 +1938,16 @@ export async function deleteUserFromFirestore(userId: string): Promise<void> {
   const resource: DeletableResource = wasStudent ? 'students' : 'users';
   const previousUsers = [...localUsers];
   const previousClasses = [...localClasses];
+  const previousAssessments = [...localAssessments];
+
+  clientWriteQueue.cancelWrites(['users', 'students', 'faculty'], userId);
+  markUserDeletedLocally(userId);
 
   try {
     await deleteFromBackend(resource, userId, true);
+    clientWriteQueue.cancelWrites(['users', 'students', 'faculty'], userId);
 
-    localUsers = localUsers.filter((u) => u.id !== userId);
+    localUsers = localUsers.filter((u) => String(u.id).trim() !== String(userId).trim() && !isUserTombstonedOrDeleted(u));
     saveStorage(STORAGE_KEYS.USERS, localUsers);
     notify(listeners.users, localUsers);
 
@@ -1880,20 +1960,33 @@ export async function deleteUserFromFirestore(userId: string): Promise<void> {
     saveStorage(STORAGE_KEYS.CLASSES, localClasses);
     notify(listeners.classes, localClasses);
 
+    localAssessments = localAssessments.map((asm: any) => ({
+      ...asm,
+      ...(Array.isArray(asm.candidateIds) ? { candidateIds: asm.candidateIds.filter((id: string) => id !== userId) } : {}),
+      ...(Array.isArray(asm.candidate_ids) ? { candidate_ids: asm.candidate_ids.filter((id: string) => id !== userId) } : {}),
+    }));
+    saveStorage(STORAGE_KEYS.ASSESSMENTS, localAssessments);
+    notify(listeners.assessments, localAssessments);
+
     await Promise.allSettled([
       fetchModularStudents(),
+      fetchModularFaculty(),
       fetchModularClasses(),
       fetchModularDepartments(),
       fetchModularAssessments(),
     ]);
   } catch (err) {
+    unmarkUserDeletedLocally(userId);
     localUsers = previousUsers;
     localClasses = previousClasses;
+    localAssessments = previousAssessments;
     saveStorage(STORAGE_KEYS.USERS, localUsers);
     saveStorage(STORAGE_KEYS.CLASSES, localClasses);
+    saveStorage(STORAGE_KEYS.ASSESSMENTS, localAssessments);
     notify(listeners.users, localUsers);
     notify(listeners.classes, localClasses);
-    await Promise.allSettled([fetchModularStudents(), fetchModularClasses(), fetchModularDepartments()]);
+    notify(listeners.assessments, localAssessments);
+    await Promise.allSettled([fetchModularStudents(), fetchModularFaculty(), fetchModularClasses(), fetchModularDepartments()]);
     throw err;
   }
 }

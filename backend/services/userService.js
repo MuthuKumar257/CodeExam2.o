@@ -30,6 +30,7 @@ export class UserService {
   static isDeletedStudent(user) {
     return Boolean(
       memoryStore.deletedUserIds?.has(user?.id) ||
+      memoryStore.deletedUserIds?.has(String(user?.id || '').trim()) ||
       user?.isDeleted === true ||
       user?.is_deleted === true ||
       user?.deletedAt ||
@@ -602,7 +603,7 @@ export class UserService {
       if (Array.isArray(memoryStore.classes)) {
         for (const cls of memoryStore.classes) {
           let modified = false;
-          for (const key of ['studentIds', 'student_ids']) {
+          for (const key of ['studentIds', 'student_ids', 'staffIds', 'staff_ids', 'facultyIds', 'faculty_ids']) {
             if (Array.isArray(cls[key])) {
               const filtered = cls[key].filter((id) => !targetIdentifiers.has(String(id).trim().toLowerCase()));
               if (filtered.length !== cls[key].length) {
@@ -1399,7 +1400,9 @@ export class UserService {
         if (error) throw error;
 
         if (!error && Array.isArray(data)) {
-          const safeData = data.map(normalizeUser).filter((u) => !this.isDeletedStudent(u));
+          const safeData = data
+            .map(normalizeUser)
+            .filter((u) => !this.isDeletedStudent(u) && !memoryStore.deletedUserIds?.has(String(u.id || '').trim()));
           const total = count ?? safeData.length;
           return {
             data: safeData,
@@ -1417,7 +1420,7 @@ export class UserService {
       }
     }
 
-    users = users.filter((u) => !this.isDeletedStudent(u));
+    users = users.filter((u) => !this.isDeletedStudent(u) && !memoryStore.deletedUserIds?.has(String(u.id || '').trim()));
     const total = users.length;
     const startIndex = (p - 1) * l;
     const paginated = users.slice(startIndex, startIndex + l).map(normalizeUser);

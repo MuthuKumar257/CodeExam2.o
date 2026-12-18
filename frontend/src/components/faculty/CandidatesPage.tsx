@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import * as XLSX from 'xlsx';
 import { GraduationCap, Mail, Plus, Search, UserPlus, CheckCircle2, FileSpreadsheet, Upload, AlertCircle, Trash2, HelpCircle, Download, Key, Loader2, Edit3, RefreshCw } from 'lucide-react';
 import { Classroom, User } from '../../types';
-import { saveUserToFirestore, saveClassToFirestore } from '../../services/firebase';
+import { saveUserToFirestore, saveClassToFirestore, isUserTombstonedOrDeleted } from '../../services/firebase';
 import { isStudentAssignedToClass, isStudentUser, isDeletedStudentUser, syncStudentsToClassroom } from '../../utils/classUtils';
 
 interface CandidatesPageProps {
@@ -209,30 +209,32 @@ export const CandidatesPage: React.FC<CandidatesPageProps> = ({
   // Auto sync roster whenever selectedClass or users list changes
   const lastAutoSyncedKey = useRef<string>('');
   useEffect(() => {
+    if (deletingStudentId) return;
     if (!selectedClass || !users || users.length === 0) return;
 
-    const currentKey = `${selectedClass.id}_${(selectedClass.studentIds || []).length}_${users.length}`;
+    const activeUsers = users.filter((u) => !isUserTombstonedOrDeleted(u) && !isDeletedStudentUser(u));
+    const currentKey = `${selectedClass.id}_${(selectedClass.studentIds || []).length}_${activeUsers.length}`;
     if (lastAutoSyncedKey.current === currentKey) return;
 
     let isMounted = true;
     const performAutoSync = async () => {
       try {
-        const { updatedClass, updatedUsers } = syncStudentsToClassroom(selectedClass, users);
+        const { updatedClass, updatedUsers } = syncStudentsToClassroom(selectedClass, activeUsers);
 
-        let didUpdate = false;
         if (updatedClass.studentIds.length !== (selectedClass.studentIds || []).length) {
-          didUpdate = true;
-          await saveClassToFirestore(updatedClass);
           if (onUpdateClass && isMounted) {
             await onUpdateClass(updatedClass);
+          } else {
+            await saveClassToFirestore(updatedClass);
           }
         }
 
         for (const u of updatedUsers) {
-          didUpdate = true;
-          await saveUserToFirestore(u);
+          if (isUserTombstonedOrDeleted(u)) continue;
           if (onUpdateUser && isMounted) {
             await onUpdateUser(u);
+          } else {
+            await saveUserToFirestore(u);
           }
         }
 
@@ -249,7 +251,7 @@ export const CandidatesPage: React.FC<CandidatesPageProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [selectedClass, users, onUpdateClass, onUpdateUser]);
+  }, [selectedClass, users, onUpdateClass, onUpdateUser, deletingStudentId]);
 
   if (!selectedClass) {
     return (

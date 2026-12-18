@@ -185,7 +185,7 @@ export function isStudentAssignedToClass(cls: Classroom, stu: User): boolean {
 }
 
 export function isFacultyAssignedToClass(cls: Classroom, fac: User): boolean {
-  if (!cls || !fac) return false;
+  if (!cls || !fac || isDeletedStudentUser(fac)) return false;
   const cStaffIds = [
     ...(cls.staffIds || []),
     ...((cls as any).staff_ids || []),

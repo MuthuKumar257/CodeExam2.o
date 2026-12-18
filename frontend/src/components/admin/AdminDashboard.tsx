@@ -6,6 +6,7 @@ import {
   isStudentAssignedToClass,
   isFacultyAssignedToClass,
   isStudentUser,
+  isDeletedStudentUser,
 } from '../../utils/classUtils';
 export { isStudentAssignedToClass, isFacultyAssignedToClass };
 import { UserAvatar } from '../common/UserAvatar';
@@ -37,7 +38,7 @@ import {
   Trophy,
   Edit3,
 } from 'lucide-react';
-import { saveUserToFirestore, saveClassToFirestore, saveAssessmentToFirestore, logAuditEntry } from '../../services/firebase';
+import { saveUserToFirestore, saveClassToFirestore, saveAssessmentToFirestore, logAuditEntry, isUserTombstonedOrDeleted } from '../../services/firebase';
 import { publishAssessmentResultsApi, resetUserPasswordApi } from '../../services/api';
 import { AdminRecordingsPanel } from './AdminRecordingsPanel';
 import {
@@ -405,8 +406,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   );
 
-  const facultyMembers = deduplicateUsers(users.filter((u) => u.role === 'FACULTY'));
-  const candidateMembers = deduplicateStudentUsersById(users.filter(isStudentUser));
+  const facultyMembers = deduplicateUsers(users.filter((u) => u.role === 'FACULTY' && !isUserTombstonedOrDeleted(u) && !isDeletedStudentUser(u)));
+  const candidateMembers = deduplicateStudentUsersById(users.filter((u) => isStudentUser(u) && !isUserTombstonedOrDeleted(u) && !isDeletedStudentUser(u)));
   const activeCandidateMembers = candidateMembers.filter(isActiveStudentUser);
 
   // Compute Real Programming Language Distribution strictly from actual submissions
@@ -1039,6 +1040,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Automated background roster synchronization when candidates or classes change
   const adminAutoSyncRef = useRef<string>('');
   useEffect(() => {
+    if (deletingUserId || isBulkDeletingStudents) return;
     if (classes.length === 0 || candidateMembers.length === 0) return;
     const currentKey = `${classes.length}_${candidateMembers.length}_${classes.map((c) => c.studentIds?.length || 0).join('-')}`;
     if (adminAutoSyncRef.current === currentKey) return;
@@ -1052,6 +1054,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         });
 
         for (const stu of candidateMembers) {
+          if (isUserTombstonedOrDeleted(stu)) continue;
           const matchedClass = classes.find((cls) => isStudentAssignedToClass(cls, stu));
           if (matchedClass) {
             classAssignments[matchedClass.id].push(stu.id);
@@ -1061,8 +1064,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 classIds: [matchedClass.id],
                 updatedAt: new Date().toISOString(),
               };
-              await saveUserToFirestore(updatedStu);
-              if (onUpdateUser && isMounted) onUpdateUser(updatedStu);
+              if (onUpdateUser && isMounted) {
+                await onUpdateUser(updatedStu);
+              } else {
+                await saveUserToFirestore(updatedStu);
+              }
             }
           }
         }
@@ -1075,8 +1081,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               studentIds: newStudentIds,
               updatedAt: new Date().toISOString(),
             };
-            await saveClassToFirestore(updatedClass);
-            if (onUpdateClass && isMounted) onUpdateClass(updatedClass);
+            if (onUpdateClass && isMounted) {
+              await onUpdateClass(updatedClass);
+            } else {
+              await saveClassToFirestore(updatedClass);
+            }
           }
         }
 
@@ -1093,7 +1102,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return () => {
       isMounted = false;
     };
-  }, [classes, candidateMembers, onUpdateUser, onUpdateClass]);
+  }, [classes, candidateMembers, onUpdateUser, onUpdateClass, deletingUserId, isBulkDeletingStudents]);
 
   // Roster modal helpers
   const handleEnrollAllInClassModal = async (targetClass: Classroom) => {
@@ -2081,7 +2090,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           {classes.map((cls) => {
-            const assignedStaff = users.filter((u) => u.role === 'FACULTY' && isFacultyAssignedToClass(cls, u));
+            const assignedStaff = users.filter(
+              (u) => u.role === 'FACULTY' && !isUserTombstonedOrDeleted(u) && !isDeletedStudentUser(u) && isFacultyAssignedToClass(cls, u)
+            );
             const assignedStudents = deduplicateStudentUsersById(users.filter((u) => isStudentUser(u) && isStudentAssignedToClass(cls, u)));
 
             return (
@@ -2706,7 +2717,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3 text-xs">
           {classes.slice(0, 6).map((c) => {
             const stuCount = deduplicateStudentUsersById(users.filter((u) => isStudentUser(u) && isStudentAssignedToClass(c, u))).length;
-            const staffCount = users.filter((u) => u.role === 'FACULTY' && isFacultyAssignedToClass(c, u)).length;
+            const staffCount = users.filter(
+              (u) => u.role === 'FACULTY' && !isUserTombstonedOrDeleted(u) && !isDeletedStudentUser(u) && isFacultyAssignedToClass(c, u)
+            ).length;
             return (
               <div key={c.id} className="p-3 rounded-xl bg-slate-950 border border-slate-800 space-y-1">
                 <div className="font-bold text-white">{c.name}</div>

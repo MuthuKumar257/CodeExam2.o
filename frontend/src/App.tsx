@@ -5,6 +5,7 @@ import { createResilientSocket } from './services/socketClient';
 import {
   deduplicateStudentUsersById,
   deduplicateUsers,
+  isDeletedStudentUser,
   isFacultyAssignedToClass,
   isStudentUser,
 } from './utils/classUtils';
@@ -98,6 +99,7 @@ import {
   BulkDeleteQuestionsResult,
   saveUserToFirestore,
   deleteUserFromFirestore,
+  isUserTombstonedOrDeleted,
   updateUserPassword,
   saveClassToFirestore,
   deleteClassFromFirestore,
@@ -1015,6 +1017,10 @@ export default function App() {
 
   const handleUpdateUser = async (updatedUser: User): Promise<void> => {
     try {
+      if (isUserTombstonedOrDeleted(updatedUser)) {
+        setUsers((prev) => prev.filter((u) => u.id !== updatedUser.id && !isUserTombstonedOrDeleted(u)));
+        return;
+      }
       // Normalize user based on role: student can belong to at most 1 class
       let normalizedUser: User = updatedUser;
       if (isStudentUser(updatedUser)) {
@@ -1026,7 +1032,11 @@ export default function App() {
       }
 
       await saveUserToFirestore(normalizedUser);
-      setUsers((prev) => prev.map((u) => (u.id === normalizedUser.id ? normalizedUser : u)));
+      setUsers((prev) =>
+        prev
+          .filter((u) => !isUserTombstonedOrDeleted(u))
+          .map((u) => (u.id === normalizedUser.id ? normalizedUser : u))
+      );
       if (currentUser && currentUser.id === normalizedUser.id) {
         setCurrentUser(normalizedUser);
         setLocalStoredUser(normalizedUser);
@@ -1106,7 +1116,7 @@ export default function App() {
       await deleteUserFromFirestore(userId);
 
       // Update users, classes, and assessments immediately without racing redundant class writes
-      setUsers((prev) => prev.filter((u) => u.id !== userId));
+      setUsers((prev) => prev.filter((u) => u.id !== userId && !isUserTombstonedOrDeleted(u)));
 
       setClasses((prev) =>
         prev.map((cls) => {
@@ -1165,7 +1175,7 @@ export default function App() {
 
     if (deletedSet.size === 0) return;
 
-    setUsers((prev) => prev.filter((u) => !deletedSet.has(u.id)));
+    setUsers((prev) => prev.filter((u) => !deletedSet.has(u.id) && !isUserTombstonedOrDeleted(u)));
 
     setClasses((prev) =>
       prev.map((cls) => {

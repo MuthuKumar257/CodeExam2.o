@@ -335,4 +335,115 @@ test('Faculty Student Deletion — Authorization, Soft/Hard Delete, Cascades, Lo
     assert.ok(memoryStore.users.some((u) => u.id === studentOutsideEce.id));
     assert.ok(clsEce.studentIds.includes(studentOutsideEce.id));
   });
+
+  await t.test('5. Stale POST /api/db/save cannot resurrect deleted user or re-add deleted IDs into classroom rosters', async () => {
+    const adminToken = signUser({
+      id: `admin-${runId}`,
+      name: 'Admin',
+      email: `admin.${runId}@drngpit.ac.in`,
+      role: 'ADMIN',
+    });
+
+    // Attempt stale UPSERT resurrection on soft-deleted and hard-deleted student IDs
+    const softSaveRes = await fetch(`${baseUrl}/api/db/save`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        table: 'users',
+        id: studentWithHistory.id,
+        data: {
+          ...studentWithHistory,
+          status: 'ACTIVE',
+          isDeleted: false,
+          is_deleted: false,
+          isActive: true,
+        },
+      }),
+    });
+    const softSaveJson = await softSaveRes.json();
+    assert.equal(softSaveRes.status, 200);
+    assert.equal(softSaveJson.data.ignoredDeletedUser, true);
+
+    const hardSaveRes = await fetch(`${baseUrl}/api/db/save`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        table: 'users',
+        id: studentClean.id,
+        data: {
+          ...studentClean,
+          status: 'ACTIVE',
+          isDeleted: false,
+        },
+      }),
+    });
+    const hardSaveJson = await hardSaveRes.json();
+    assert.equal(hardSaveRes.status, 200);
+    assert.equal(hardSaveJson.data.ignoredDeletedUser, true);
+    assert.ok(!memoryStore.users.some((u) => u.id === studentClean.id));
+
+    // Attempt stale classroom UPSERT containing deleted student & faculty IDs
+    const clsSaveRes = await fetch(`${baseUrl}/api/db/save`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        table: 'classes',
+        id: clsCse.id,
+        data: {
+          ...clsCse,
+          studentIds: [studentWithHistory.id, studentClean.id],
+          staffIds: [facultyCse.id],
+          facultyIds: [facultyCse.id],
+        },
+      }),
+    });
+    const clsSaveJson = await clsSaveRes.json();
+    assert.equal(clsSaveRes.status, 200);
+    assert.deepEqual(clsSaveJson.data.saved.studentIds, []);
+
+    const dbAllAfter = await (
+      await fetch(`${baseUrl}/api/db/all`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+    ).json();
+    assert.ok(!dbAllAfter.data.users.some((u) => u.id === studentWithHistory.id || u.id === studentClean.id));
+  });
+
+  await t.test('6. Deleting faculty cascades removal from class staffIds/facultyIds and blocks /api/db/all & listUsers', async () => {
+    const adminToken = signUser({
+      id: `admin-${runId}`,
+      name: 'Admin',
+      email: `admin.${runId}@drngpit.ac.in`,
+      role: 'ADMIN',
+    });
+
+    const delFacRes = await fetch(`${baseUrl}/api/users/${facultyCse.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(delFacRes.status, 200);
+    const updatedClassRecord = memoryStore.classes.find((c) => c.id === clsCse.id);
+    assert.ok(updatedClassRecord);
+    assert.ok(!updatedClassRecord.staffIds.includes(facultyCse.id));
+    assert.ok(!updatedClassRecord.facultyIds.includes(facultyCse.id));
+
+    const facultyList = await UserService.listUsers({ role: 'FACULTY' });
+    assert.ok(!facultyList.data.some((u) => u.id === facultyCse.id));
+
+    const dbAllJson = await (
+      await fetch(`${baseUrl}/api/db/all`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+    ).json();
+    assert.ok(!dbAllJson.data.users.some((u) => u.id === facultyCse.id));
+  });
 });
