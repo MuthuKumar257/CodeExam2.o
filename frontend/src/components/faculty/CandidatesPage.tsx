@@ -72,6 +72,7 @@ export const CandidatesPage: React.FC<CandidatesPageProps> = ({
   const [resettingStudentId, setResettingStudentId] = useState<string | null>(null);
   const [selectedStudentIds, setSelectedStudentIds] = useState<string[]>([]);
   const [successMsg, setSuccessMsg] = useState('');
+  const [modalErrorMsg, setModalErrorMsg] = useState('');
   const [actionBannerMsg, setActionBannerMsg] = useState('');
   const [actionErrorMsg, setActionErrorMsg] = useState('');
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -102,9 +103,10 @@ export const CandidatesPage: React.FC<CandidatesPageProps> = ({
         department: editDept.trim(),
       };
 
-      await saveUserToFirestore(updatedUser);
       if (onUpdateUser) {
         await onUpdateUser(updatedUser);
+      } else {
+        await saveUserToFirestore(updatedUser);
       }
 
       setActionBannerMsg(`Student details for "${updatedUser.name}" updated successfully.`);
@@ -509,6 +511,8 @@ export const CandidatesPage: React.FC<CandidatesPageProps> = ({
     if (!newStudentName || !newStudentEmail) return;
     setIsSubmitting(true);
     setSuccessMsg('');
+    setModalErrorMsg('');
+    setActionErrorMsg('');
 
     try {
       await onAddStudent(selectedClass.id, {
@@ -525,7 +529,9 @@ export const CandidatesPage: React.FC<CandidatesPageProps> = ({
         setShowAddModal(false);
       }, 1500);
     } catch (err: any) {
-      console.error(err);
+      const msg = err?.message || 'Failed to enroll student. Please check the details and try again.';
+      setModalErrorMsg(msg);
+      setActionErrorMsg(msg);
     } finally {
       setIsSubmitting(false);
     }
@@ -641,6 +647,7 @@ export const CandidatesPage: React.FC<CandidatesPageProps> = ({
               setBulkStudents([]);
               setBulkText('');
               setSuccessMsg('');
+              setModalErrorMsg('');
             }}
             className="flex items-center space-x-2 px-4 py-2.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow-lg shadow-indigo-600/30 transition cursor-pointer"
           >
@@ -904,6 +911,12 @@ export const CandidatesPage: React.FC<CandidatesPageProps> = ({
                 </div>
               ) : activeTab === 'SINGLE' ? (
                 <form onSubmit={handleSingleSubmit} className="space-y-4 text-xs">
+                  {modalErrorMsg && (
+                    <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                      <span>{modalErrorMsg}</span>
+                    </div>
+                  )}
                   <div>
                     <label className="block text-slate-400 mb-1 font-medium">Student Full Name</label>
                     <input

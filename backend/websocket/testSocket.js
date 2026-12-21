@@ -47,6 +47,27 @@ export function broadcastDatabaseUpdate(data) {
       }
       return;
     }
+    if (['users', 'students', 'faculty'].includes(table)) {
+      const targetId = data?.id ? String(data.id) : '';
+      const targetEmail = typeof data?.data?.email === 'string' ? data.data.email.trim().toLowerCase() : '';
+      const safeData = data?.data && typeof data.data === 'object' && !Array.isArray(data.data)
+        ? (() => {
+            const { password: _p, rawPassword: _rp, tempPassword: _tp, ...rest } = data.data;
+            return { ...data, data: rest };
+          })()
+        : data;
+      for (const socket of globalIo.sockets.sockets.values()) {
+        const user = getSocketUser(socket);
+        const role = String(user?.role || '').toUpperCase();
+        const isSelf =
+          (targetId && user?.id && String(user.id) === targetId) ||
+          (targetEmail && user?.email && String(user.email).trim().toLowerCase() === targetEmail);
+        if (role === 'ADMIN' || role === 'FACULTY' || isSelf) {
+          socket.emit('db_sync_event', safeData);
+        }
+      }
+      return;
+    }
     if (['assessments', 'tests'].includes(table)) {
       for (const socket of globalIo.sockets.sockets.values()) {
         const user = getSocketUser(socket);

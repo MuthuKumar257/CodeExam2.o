@@ -1,5 +1,4 @@
 import { UserService } from '../services/userService.js';
-import { memoryStore, supabase, isSupabaseConfigured, savePersistentStore, persistRecordToSupabase } from '../services/supabaseService.js';
 import { sendSuccess, sendPaginated, sendError } from '../utils/response.js';
 import { broadcastDatabaseUpdate } from '../websocket/testSocket.js';
 
@@ -7,6 +6,16 @@ export class StudentController {
   static async getStudents(req, res, next) {
     try {
       const { page = 1, limit = 50, department } = req.query;
+      const viewerRole = String(req.user?.role || '').trim().toUpperCase();
+      // Students may only view their own personal record, never peer rosters.
+      if (viewerRole === 'STUDENT' || viewerRole === 'CANDIDATE') {
+        const self = req.user?.id ? await UserService.findUserById(req.user.id) : null;
+        if (!self || UserService.isDeletedStudent(self)) {
+          return sendPaginated(res, [], { page: 1, limit: Number(limit), total: 0, hasMore: false }, 'Students retrieved successfully.');
+        }
+        const { password: _, rawPassword: __, tempPassword: ___, ...safeSelf } = self;
+        return sendPaginated(res, [safeSelf], { page: 1, limit: Number(limit), total: 1, hasMore: false }, 'Students retrieved successfully.');
+      }
       const result = await UserService.listUsers({
         role: 'STUDENT',
         department,
@@ -30,11 +39,15 @@ export class StudentController {
 
   static async getStudentById(req, res, next) {
     try {
+      const viewerRole = String(req.user?.role || '').trim().toUpperCase();
+      if ((viewerRole === 'STUDENT' || viewerRole === 'CANDIDATE') && String(req.user?.id) !== String(req.params.id)) {
+        return sendError(res, 'You do not have permission to view another student record.', 403, 'FORBIDDEN', req.requestId);
+      }
       const student = await UserService.findUserById(req.params.id);
-      if (!student || String(student.role).toUpperCase() !== 'STUDENT') {
+      if (!student || !UserService.isStudentRecord(student) || UserService.isDeletedStudent(student)) {
         return sendError(res, 'Student not found.', 404, 'NOT_FOUND');
       }
-      const { password: _, ...safeStudent } = student;
+      const { password: _, rawPassword: __, tempPassword: ___, ...safeStudent } = student;
       return sendSuccess(res, safeStudent);
     } catch (err) {
       return sendError(res, 'Unable to fetch student from the database.', 500, 'DATABASE_FETCH_FAILED', req.requestId);
@@ -43,8 +56,8 @@ export class StudentController {
 
   static async createStudent(req, res, next) {
     try {
-      const { email, name, password, department, institution_id, ...extra } = req.body;
-      const rawReg = req.body.register_number ?? req.body.registerNumber ?? req.body.registerNo;
+      const { email, name, password, department, institution_id, ...extra } = req.body || {};
+      const rawReg = req.body?.register_number ?? req.body?.registerNumber ?? req.body?.registerNo;
       const reg = rawReg !== undefined && rawReg !== null ? String(rawReg).trim() : '';
 
       const created = await UserService.createUser({
@@ -56,23 +69,20 @@ export class StudentController {
         department,
         institution_id,
         extraFields: {
+          ...extra,
           registerNumber: reg,
           registerNo: reg,
-          ...extra,
         },
       });
       broadcastDatabaseUpdate({ table: 'users', id: created.id, data: created, action: 'save' });
       broadcastDatabaseUpdate({ table: 'students', id: created.id, data: created, action: 'save' });
       return sendSuccess(res, created, 'Student created successfully.', 201);
     } catch (err) {
-      if (err.errorCode === 'EMAIL_ALREADY_EXISTS') {
-        return sendError(res, err.message, 409, 'EMAIL_ALREADY_EXISTS');
-      }
-      if (err.errorCode === 'REGISTER_NUMBER_ALREADY_EXISTS') {
-        return sendError(res, err.message, 409, 'REGISTER_NUMBER_ALREADY_EXISTS');
+      if (['EMAIL_ALREADY_EXISTS', 'REGISTER_NUMBER_ALREADY_EXISTS'].includes(err.errorCode)) {
+        return sendError(res, err.message, 409, err.errorCode, req.requestId);
       }
       if (err.errorCode === 'MISSING_FIELDS' || err.errorCode === 'INVALID_EMAIL') {
-        return sendError(res, err.message, 400, err.errorCode);
+        return sendError(res, err.message, 400, err.errorCode, req.requestId);
       }
       next(err);
     }
@@ -97,61 +107,27 @@ export class StudentController {
 
   static async updateStudent(req, res, next) {
     try {
-      const index = memoryStore.users.findIndex((u) => u.id === req.params.id && ['STUDENT', 'CANDIDATE'].includes(String(u.role).toUpperCase()));
-      if (index === -1) {
-        return sendError(res, 'Student not found.', 404, 'NOT_FOUND');
-      }
-
-      // If email is being updated, verify it doesn't collide with existing user
-      if (req.body.email) {
-        const normalized = UserService.normalizeEmail(req.body.email);
-        const existing = await UserService.findUserByNormalizedEmail(normalized);
-        if (existing && existing.id !== req.params.id) {
-          return sendError(res, 'This email is already registered to another person.', 409, 'EMAIL_ALREADY_EXISTS');
+      const actorRole = String(req.user?.role || '').trim().toUpperCase();
+      if (actorRole === 'FACULTY') {
+        const target = await UserService.findUserById(req.params.id);
+        if (!target || !UserService.isStudentRecord(target) || UserService.isDeletedStudent(target)) {
+          return sendError(res, 'Student not found.', 404, 'NOT_FOUND', req.requestId);
         }
-        req.body.email = normalized;
-        req.body.email_normalized = normalized;
+        await UserService.canActorDeleteStudent({ actor: req.user, targetUser: target });
       }
-
-      let regVal = memoryStore.users[index].register_number ?? memoryStore.users[index].registerNumber ?? memoryStore.users[index].registerNo ?? '';
-      if (req.body.register_number !== undefined || req.body.registerNumber !== undefined || req.body.registerNo !== undefined) {
-        const raw = req.body.register_number ?? req.body.registerNumber ?? req.body.registerNo;
-        regVal = raw !== undefined && raw !== null ? String(raw).trim() : '';
-      }
-
-      const {
-        password: _ignorePass,
-        rawPassword: _ignoreRawPass,
-        tempPassword: _ignoreTempPass,
-        ...sanitizedBody
-      } = req.body || {};
-
-      const updated = {
-        ...memoryStore.users[index],
-        ...sanitizedBody,
-        id: req.params.id,
-        register_number: regVal,
-        registerNumber: regVal,
-        registerNo: regVal,
-        updated_at: new Date().toISOString(),
-      };
-
-      if (isSupabaseConfigured && supabase) {
-        const supabaseRow = UserService.buildUserSupabaseRow(updated);
-        await persistRecordToSupabase('users', supabaseRow, {
-          onConflict: 'id',
-          fallbackTable: 'profiles',
-        });
-      }
-
-      memoryStore.users[index] = updated;
-      savePersistentStore();
-
-      const { password: _, ...safeStudent } = updated;
+      const safeStudent = await UserService.updateUser({
+        userId: req.params.id,
+        updates: req.body || {},
+        actor: req.user,
+        requireStudentRole: true,
+      });
       broadcastDatabaseUpdate({ table: 'users', id: req.params.id, data: safeStudent, action: 'save' });
       broadcastDatabaseUpdate({ table: 'students', id: req.params.id, data: safeStudent, action: 'save' });
       return sendSuccess(res, safeStudent, 'Student updated successfully.');
     } catch (err) {
+      if (err.statusCode && err.errorCode) {
+        return sendError(res, err.message, err.statusCode, err.errorCode, req.requestId);
+      }
       next(err);
     }
   }

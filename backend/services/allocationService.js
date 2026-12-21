@@ -666,13 +666,15 @@ export function getStudentAllocatedQuestionIds(studentId, studentEmail = null) {
   const normEmail = studentEmail ? String(studentEmail).trim().toLowerCase() : '';
 
   const matchesStudent = (rec) => {
-    const recId = rec?.student_id || rec?.candidateId || rec?.studentId;
+    const rawRecId = rec?.student_id || rec?.candidateId || rec?.studentId;
+    const recId = rawRecId !== undefined && rawRecId !== null ? String(rawRecId).trim() : '';
     const recEmail = (rec?.student_email || rec?.candidateEmail || '').toLowerCase();
-    return Boolean(
-      (normId && recId && String(recId) === normId) ||
-      (normEmail && recEmail && recEmail === normEmail) ||
-      (normEmail && recId && String(recId).toLowerCase() === normEmail)
-    );
+    if (recId) {
+      if (normId && recId === normId) return true;
+      // Do not match historical records belonging to a different concrete user ID
+      if (!normEmail || recId.toLowerCase() !== normEmail) return false;
+    }
+    return Boolean(normEmail && recEmail && recEmail === normEmail);
   };
 
   for (const alloc of memoryStore.allocations || []) {

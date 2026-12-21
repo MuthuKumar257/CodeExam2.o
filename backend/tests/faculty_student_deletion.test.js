@@ -273,13 +273,13 @@ test('Faculty Student Deletion — Authorization, Soft/Hard Delete, Cascades, Lo
     const updatedCls = clsJson.data.find((c) => c.id === clsCse.id);
     assert.equal(updatedCls.student_count, 1);
 
-    // Deleted student login is blocked
+    // Deleted student login is blocked (email was archived upon deletion, so credentials no longer match)
     const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ identifier: studentWithHistory.email, password: 'Student@123' }),
     });
-    assert.equal(loginRes.status, 403);
+    assert.ok([401, 403].includes(loginRes.status));
 
     // Existing JWT token for deleted student is blocked by authMiddleware
     const meRes = await fetch(`${baseUrl}/api/auth/me`, {
@@ -294,28 +294,74 @@ test('Faculty Student Deletion — Authorization, Soft/Hard Delete, Cascades, Lo
     );
   });
 
-  await t.test('3. Bulk student import and re-creation respect soft-deleted student status and prevent duplicates', async () => {
+  await t.test('3. Bulk student import and re-creation allow re-registering a deleted student email as a fresh isolated account', async () => {
+    const originalDeletedId = studentWithHistory.id;
     const bulkRes = await UserService.bulkImportStudents([
       {
-        name: 'Duplicate History',
+        name: 'Re-registered History',
         email: studentWithHistory.email,
         registerNumber: studentWithHistory.register_number,
         department: 'CSE',
+        password: 'FreshBulkPassword@2026',
       },
     ]);
-    assert.equal(bulkRes.importedCount, 0);
-    assert.equal(bulkRes.duplicatesInDatabase, 1);
-    assert.equal(bulkRes.alreadyRegistered[0].deleted, true);
+    assert.equal(bulkRes.importedCount, 1);
+    assert.equal(bulkRes.duplicatesInDatabase, 0);
+    const reRegUser = bulkRes.imported[0];
+    assert.notEqual(reRegUser.id, originalDeletedId);
+    assert.equal(reRegUser.email, studentWithHistory.email.toLowerCase());
 
+    // Old soft-deleted record is preserved & archived (no longer holds active email/reg)
+    const archivedOld = memoryStore.users.find((u) => u.id === originalDeletedId);
+    assert.ok(archivedOld);
+    assert.equal(archivedOld.is_deleted, true);
+    assert.ok(archivedOld.email.endsWith('@archived.codeexam.local'));
+    assert.equal(archivedOld.archived_email, studentWithHistory.email.toLowerCase());
+
+    // Historical submitted session & submission stay tied to the old deleted ID only
+    assert.ok(memoryStore.sessions.some((s) => s.id === historicalSubmittedSession.id && s.student_id === originalDeletedId));
+    assert.ok(memoryStore.submissions.some((s) => s.id === historicalSubmission.id && s.student_id === originalDeletedId));
+
+    // Re-registered student logs in with fresh password, NOT old password
+    const oldPassLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: studentWithHistory.email, password: 'Student@123' }),
+    });
+    assert.equal(oldPassLogin.status, 401);
+
+    const freshPassLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ identifier: studentWithHistory.email, password: 'FreshBulkPassword@2026' }),
+    });
+    assert.equal(freshPassLogin.status, 200);
+    const freshLoginJson = await freshPassLogin.json();
+    assert.equal(freshLoginJson.data.user.id, reRegUser.id);
+
+    // Re-registered student cannot see old account's historical attempts/submissions via /api/db/all
+    const reRegDbAll = await (
+      await fetch(`${baseUrl}/api/db/all`, {
+        headers: { Authorization: `Bearer ${freshLoginJson.data.token}` },
+      })
+    ).json();
+    assert.ok(!reRegDbAll.data.attempts.some((a) => a.id === historicalSubmittedSession.id));
+    assert.ok(!reRegDbAll.data.submissions.some((s) => s.id === historicalSubmission.id));
+
+    // Active duplicate registration is still blocked with 409 EMAIL_ALREADY_EXISTS
     await assert.rejects(
       () =>
         UserService.createUser({
-          name: 'Re-create Deleted',
+          name: 'Active Duplicate',
           email: studentWithHistory.email,
           role: 'STUDENT',
         }),
-      (err) => err.errorCode === 'STUDENT_DELETED' && err.statusCode === 409
+      (err) => err.errorCode === 'EMAIL_ALREADY_EXISTS' && err.statusCode === 409
     );
+
+    // Clean up re-registered user & restore deleted tombstone for subsequent subtests
+    memoryStore.users = memoryStore.users.filter((u) => u.id !== reRegUser.id);
+    memoryStore.deletedUserIds.add(originalDeletedId);
   });
 
   await t.test('4. Faculty deletes clean student (no history) -> hard-deleted & cascaded without affecting other students', async () => {

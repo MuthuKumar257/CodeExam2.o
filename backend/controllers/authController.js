@@ -9,103 +9,69 @@ if (!JWT_SECRET) {
   throw new Error('JWT_SECRET must be configured before starting the backend.');
 }
 
-import { memoryStore, supabase, isSupabaseConfigured } from '../services/supabaseService.js';
+import { supabase, isSupabaseConfigured, persistRecordToSupabase } from '../services/supabaseService.js';
 
 export class AuthController {
   static async login(req, res, next) {
     try {
-      const { email, identifier, username, registerNumber, register_number, password } = req.body;
-      const rawIdentifier = (identifier || email || username || registerNumber || register_number || '').trim();
+      const { email, identifier, username, registerNumber, register_number, password } = req.body || {};
+      const identifierValue = identifier || email || username || registerNumber || register_number || '';
+      const rawIdentifier = typeof identifierValue === 'string' ? identifierValue.trim() : '';
 
-      if (!rawIdentifier || !password) {
+      if (!rawIdentifier || typeof password !== 'string' || !password) {
         return sendError(res, 'Email/identifier and password are required.', 400, 'MISSING_CREDENTIALS');
       }
 
       const normalizedEmail = UserService.normalizeEmail(rawIdentifier);
-
-      // 1. Query by normalized email
-      let user = normalizedEmail ? await UserService.findUserByNormalizedEmail(normalizedEmail) : null;
-
-      // 2. Query by registration number
-      if (!user) {
-        user = await UserService.findUserByRegisterNumber(rawIdentifier);
-      }
-
-      // 3. Query by unique ID
-      if (!user) {
-        user = await UserService.findUserById(rawIdentifier);
-      }
-
-      // 4. Query in-memory users by username or register number or name
-      if (!user) {
-        const lowerId = rawIdentifier.toLowerCase();
-        user = memoryStore.users.find((u) => {
-          const uEmail = (u.email || '').toLowerCase();
-          const uUser = (u.username || '').toLowerCase();
-          const uReg = (u.register_number || u.registerNumber || u.registerNo || '').toLowerCase();
-          const uName = (u.name || '').toLowerCase();
-          const uId = (u.id || '').toLowerCase();
-          return uEmail === lowerId || uUser === lowerId || uReg === lowerId || uName === lowerId || uId === lowerId;
-        });
-      }
-
-      // 5. Query Supabase database directly if not in memory, or refresh if cached copy lacks password hash
-      if ((!user || !user.password) && isSupabaseConfigured && supabase) {
-        let refreshed = null;
-        if (user?.id) {
-          refreshed = await UserService.findUserInSupabase('id', user.id);
-        }
-        if (!refreshed && (user?.email || normalizedEmail)) {
-          refreshed = await UserService.findUserInSupabase('email', user?.email || normalizedEmail, { ilike: true });
-        }
-        if (!refreshed && !user) {
-          refreshed = await UserService.findUserInSupabase('register_number', rawIdentifier, { ilike: true });
-        }
-        if (!refreshed && !user) {
-          refreshed = await UserService.findUserInSupabase('id', rawIdentifier);
-        }
-        if (refreshed) {
-          user = refreshed;
-        }
-      }
+      let user = await UserService.findUserForAuthentication(rawIdentifier);
 
       if (user && UserService.isDeletedStudent(user)) {
         return sendError(res, 'This student account has been deleted or deactivated.', 403, 'ACCOUNT_DELETED');
+      }
+      if (user && !UserService.isActiveAccount(user)) {
+        return sendError(res, 'This account is disabled. Please contact your administrator.', 403, 'ACCOUNT_DISABLED');
       }
 
       let isAuthenticated = false;
       let supabaseAuthUser = null;
 
       if (user && typeof user.password === 'string' && user.password.startsWith('$2')) {
-        isAuthenticated = await bcrypt.compare(password, user.password).catch(() => false);
+        isAuthenticated = await bcrypt.compare(password, user.password);
       }
 
-      const authEmail = user?.email || (rawIdentifier.includes('@') ? normalizedEmail : '');
+      const authEmail = UserService.normalizeEmail(user?.email || (rawIdentifier.includes('@') ? normalizedEmail : ''));
       if (!isAuthenticated && isSupabaseConfigured && supabase && authEmail) {
-        try {
-          const { data: sbData, error: sbError } = await supabase.auth.signInWithPassword({
-            email: authEmail,
-            password,
-          });
-          if (!sbError && sbData?.user) {
-            isAuthenticated = true;
-            supabaseAuthUser = sbData.user;
-            if (!user) {
-              user = await UserService.findUserByNormalizedEmail(UserService.normalizeEmail(sbData.user.email)) || {
-                id: sbData.user.id,
-                auth_user_id: sbData.user.id,
-                name: sbData.user.user_metadata?.name || sbData.user.user_metadata?.full_name || sbData.user.email,
-                email: sbData.user.email,
-                email_normalized: UserService.normalizeEmail(sbData.user.email),
-                role: (sbData.user.user_metadata?.role || sbData.user.app_metadata?.role || 'STUDENT').toUpperCase(),
-                register_number: sbData.user.user_metadata?.register_number || '',
-                department: sbData.user.user_metadata?.department || 'Computer Science & Engineering',
-                institution_id: 'inst-01',
-                created_at: sbData.user.created_at || new Date().toISOString(),
-              };
-            }
+        const { data: sbData, error: sbError } = await supabase.auth.signInWithPassword({
+          email: authEmail,
+          password,
+        });
+        if (sbError?.code === 'email_not_confirmed') {
+          return sendError(res, 'Please confirm your email address before signing in.', 403, 'EMAIL_NOT_CONFIRMED');
+        }
+        if (sbError && sbError.code !== 'invalid_credentials' && ![400, 401].includes(Number(sbError.status))) {
+          const authError = new Error('The authentication service is temporarily unavailable.');
+          authError.statusCode = 503;
+          authError.errorCode = 'AUTH_PROVIDER_UNAVAILABLE';
+          throw authError;
+        }
+        if (!sbError && sbData?.user) {
+          isAuthenticated = true;
+          supabaseAuthUser = sbData.user;
+          if (!user) {
+            user = await UserService.findUserForAuthentication(UserService.normalizeEmail(sbData.user.email)) || {
+              id: sbData.user.id,
+              auth_user_id: sbData.user.id,
+              name: sbData.user.user_metadata?.name || sbData.user.user_metadata?.full_name || sbData.user.email,
+              email: UserService.normalizeEmail(sbData.user.email),
+              email_normalized: UserService.normalizeEmail(sbData.user.email),
+              role: String(sbData.user.app_metadata?.role || 'STUDENT').toUpperCase(),
+              register_number: sbData.user.user_metadata?.register_number || '',
+              department: sbData.user.user_metadata?.department || 'Computer Science & Engineering',
+              institution_id: 'inst-01',
+              created_at: sbData.user.created_at || new Date().toISOString(),
+            };
           }
-        } catch {}
+        }
       }
 
       if (!user || !isAuthenticated) {
@@ -114,21 +80,21 @@ export class AuthController {
       if (UserService.isDeletedStudent(user)) {
         return sendError(res, 'This student account has been deleted or deactivated.', 403, 'ACCOUNT_DELETED');
       }
+      if (!UserService.isActiveAccount(user)) {
+        return sendError(res, 'This account is disabled. Please contact your administrator.', 403, 'ACCOUNT_DISABLED');
+      }
 
       if (supabaseAuthUser && !user.auth_user_id) {
         user.auth_user_id = supabaseAuthUser.id;
         if (isSupabaseConfigured && supabase && user.id) {
-          const { error: linkErr } = await supabase
-            .from('users')
-            .update({ auth_user_id: supabaseAuthUser.id, updated_at: new Date().toISOString() })
-            .eq('id', user.id);
-          if (linkErr?.code === 'PGRST205') {
-            await supabase
-              .from('profiles')
-              .update({ auth_user_id: supabaseAuthUser.id, updated_at: new Date().toISOString() })
-              .eq('id', user.id)
-              .catch(() => {});
-          }
+          try {
+            const linkRow = UserService.buildUserSupabaseRow({
+              ...user,
+              auth_user_id: supabaseAuthUser.id,
+              updated_at: new Date().toISOString(),
+            });
+            await persistRecordToSupabase('users', linkRow, { onConflict: 'id', fallbackTable: 'profiles' });
+          } catch {}
         }
       }
 
@@ -157,12 +123,20 @@ export class AuthController {
 
   static async register(req, res, next) {
     try {
-      const { name, email, password, role = 'STUDENT', register_number, department, institution_id } = req.body;
+      const { name, email, password, role = 'STUDENT', register_number, department, institution_id } = req.body || {};
+      const requestedRole = String(role).trim().toUpperCase();
+      if (!['STUDENT', 'CANDIDATE'].includes(requestedRole)) {
+        return sendError(res, 'Public registration is limited to student accounts.', 403, 'FORBIDDEN');
+      }
+      if (typeof password !== 'string' || password.length < 6) {
+        return sendError(res, 'Password must be at least 6 characters.', 400, 'WEAK_PASSWORD');
+      }
+
       const created = await UserService.createUser({
         name,
         email,
         password,
-        role,
+        role: requestedRole,
         register_number,
         department,
         institution_id,
@@ -183,11 +157,11 @@ export class AuthController {
 
       return sendSuccess(res, { user: created, token }, 'Registration successful.', 201);
     } catch (err) {
-      if (err.errorCode === 'EMAIL_ALREADY_EXISTS') {
-        return sendError(res, err.message, 409, 'EMAIL_ALREADY_EXISTS');
+      if (['EMAIL_ALREADY_EXISTS', 'REGISTER_NUMBER_ALREADY_EXISTS'].includes(err.errorCode)) {
+        return sendError(res, err.message, 409, err.errorCode, req.requestId);
       }
       if (err.errorCode === 'MISSING_FIELDS' || err.errorCode === 'INVALID_EMAIL') {
-        return sendError(res, err.message, 400, err.errorCode);
+        return sendError(res, err.message, 400, err.errorCode, req.requestId);
       }
       next(err);
     }
@@ -257,7 +231,7 @@ export class AuthController {
             auth_user_id: verifiedSupabaseUser.id,
             name: verifiedSupabaseUser.user_metadata?.name || verifiedSupabaseUser.email,
             email: verifiedSupabaseUser.email,
-            role: (verifiedSupabaseUser.user_metadata?.role || 'STUDENT').toUpperCase(),
+            role: String(verifiedSupabaseUser.app_metadata?.role || 'STUDENT').toUpperCase(),
           };
       } else {
         if (targetId) {

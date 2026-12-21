@@ -5,6 +5,7 @@ import {
   isSupabaseConfigured,
   savePersistentStore,
   persistRecordToSupabase,
+  persistRecordsToSupabase,
   unpackSupabaseRow,
 } from './supabaseService.js';
 import { logger } from '../utils/logger.js';
@@ -53,6 +54,113 @@ export class UserService {
       !inactiveStatuses.has(provisioningState);
   }
 
+  static isActiveAccount(user) {
+    return this.isActiveStudent(user);
+  }
+
+  static buildArchivedEmail(userId) {
+    const safeId = String(userId || 'unknown')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]/g, '-');
+    return `deleted+${safeId}@archived.codeexam.local`;
+  }
+
+  static isArchivedEmail(email) {
+    return typeof email === 'string' && email.trim().toLowerCase().endsWith('@archived.codeexam.local');
+  }
+
+  static async archiveDeletedUserIdentifiers(deletedUser, { requestId = 'ARCHIVE-DEL' } = {}) {
+    if (!deletedUser || !deletedUser.id) return deletedUser;
+    const trimmedId = String(deletedUser.id).trim();
+    const nowIso = new Date().toISOString();
+    const currentEmail = this.normalizeEmail(deletedUser.email || deletedUser.email_normalized);
+    const archivedEmail = this.isArchivedEmail(currentEmail)
+      ? currentEmail
+      : this.buildArchivedEmail(trimmedId);
+    const originalEmail =
+      deletedUser.archived_email ||
+      deletedUser.original_email ||
+      (!this.isArchivedEmail(currentEmail) ? currentEmail : '');
+    const currentReg = this.normalizeRegisterNumber(
+      deletedUser.register_number ?? deletedUser.registerNumber ?? deletedUser.registerNo
+    );
+    const originalReg =
+      deletedUser.archived_register_number ||
+      deletedUser.original_register_number ||
+      currentReg;
+
+    const archivedRecord = {
+      ...deletedUser,
+      id: trimmedId,
+      email: archivedEmail,
+      email_normalized: archivedEmail,
+      register_number: null,
+      registerNumber: '',
+      registerNo: '',
+      archived_email: originalEmail || undefined,
+      original_email: originalEmail || undefined,
+      archived_register_number: originalReg || undefined,
+      original_register_number: originalReg || undefined,
+      auth_user_id: null,
+      password: null,
+      is_deleted: true,
+      isDeleted: true,
+      is_active: false,
+      isActive: false,
+      status: 'DELETED',
+      class_ids: [],
+      classIds: [],
+      deleted_at: deletedUser.deleted_at || deletedUser.deletedAt || nowIso,
+      deletedAt: deletedUser.deletedAt || deletedUser.deleted_at || nowIso,
+      updated_at: nowIso,
+      updatedAt: nowIso,
+    };
+
+    if (isSupabaseConfigured && supabase) {
+      const row = this.buildUserSupabaseRow(archivedRecord);
+      await persistRecordToSupabase('users', row, { onConflict: 'id', fallbackTable: 'profiles' });
+      try {
+        const { data: existingProfile } = await supabase.from('profiles').select('id').eq('id', trimmedId).maybeSingle();
+        if (existingProfile) {
+          await persistRecordToSupabase('profiles', row, { onConflict: 'id' });
+        }
+      } catch (profErr) {
+        logger.warn(`[UserService] [${requestId}] Profile archive sync warning for ${trimmedId}: ${profErr?.message}`);
+      }
+    }
+
+    if (!memoryStore.deletedUserIds) memoryStore.deletedUserIds = new Set();
+    memoryStore.deletedUserIds.add(trimmedId);
+    const idx = memoryStore.users.findIndex((u) => String(u.id) === trimmedId);
+    if (idx !== -1) {
+      memoryStore.users[idx] = archivedRecord;
+    } else {
+      memoryStore.users.push(archivedRecord);
+    }
+    return archivedRecord;
+  }
+
+  static async cleanupStaleAuthUserForReRegistration(email, { requestId = 'REREG-AUTH' } = {}) {
+    if (!isSupabaseConfigured || !supabase?.auth?.admin?.listUsers || !supabase?.auth?.admin?.deleteUser) return;
+    const normEmail = this.normalizeEmail(email);
+    if (!normEmail) return;
+    try {
+      const { data: authList } = await supabase.auth.admin.listUsers({ page: 1, perPage: 1000 });
+      const matchingAuth = (authList?.users || []).filter(
+        (au) => this.normalizeEmail(au.email) === normEmail
+      );
+      for (const au of matchingAuth) {
+        const { error: delErr } = await supabase.auth.admin.deleteUser(au.id);
+        if (delErr) {
+          logger.warn(`[UserService] [${requestId}] Could not remove stale auth user ${au.id} for ${normEmail}: ${delErr.message}`);
+        }
+      }
+    } catch (err) {
+      logger.warn(`[UserService] [${requestId}] Stale auth cleanup notice for ${normEmail}: ${err?.message}`);
+    }
+  }
+
   static buildUserSupabaseRow(user = {}) {
     const normalizedEmail = this.normalizeEmail(user.email || user.email_normalized);
     const rawReg = user.register_number ?? user.registerNumber ?? user.registerNo ?? user.rollNumber;
@@ -79,6 +187,7 @@ export class UserService {
       class_ids: classIds,
       classIds,
     };
+    delete cleanData.data;
     delete cleanData.password;
     delete cleanData.rawPassword;
     delete cleanData.tempPassword;
@@ -89,6 +198,11 @@ export class UserService {
         : undefined;
 
     const authUid = user.auth_user_id || user.authUserId || null;
+    if (authUid) {
+      cleanData.auth_user_id = authUid;
+    } else if (cleanData.auth_user_id === undefined) {
+      delete cleanData.auth_user_id;
+    }
     const isDeleted = this.isDeletedStudent(user);
     const isActive = !isDeleted && user.is_active !== false && user.isActive !== false;
     const status = String(user.status || (isDeleted ? 'DELETED' : 'ACTIVE')).toUpperCase();
@@ -492,9 +606,31 @@ export class UserService {
 
       // 2. Soft-delete (if academic history exists) or hard-delete user profile in Supabase & memory
       if (preserveHistory) {
+        const currentEmail = this.normalizeEmail(targetUser.email || targetUser.email_normalized);
+        const archivedEmail = this.isArchivedEmail(currentEmail)
+          ? currentEmail
+          : this.buildArchivedEmail(trimmedId);
+        const originalEmail =
+          targetUser.archived_email ||
+          targetUser.original_email ||
+          (!this.isArchivedEmail(currentEmail) ? currentEmail : '');
+        const originalReg =
+          targetUser.archived_register_number ||
+          targetUser.original_register_number ||
+          targetReg;
+
         const softDeletedUser = {
           ...targetUser,
           id: trimmedId,
+          email: archivedEmail,
+          email_normalized: archivedEmail,
+          archived_email: originalEmail || undefined,
+          original_email: originalEmail || undefined,
+          register_number: null,
+          registerNumber: '',
+          registerNo: '',
+          archived_register_number: originalReg || undefined,
+          original_register_number: originalReg || undefined,
           auth_user_id: null,
           password: null,
           is_deleted: true,
@@ -515,8 +651,13 @@ export class UserService {
           const row = this.buildUserSupabaseRow(softDeletedUser);
           await persistRecordToSupabase('users', row, { onConflict: 'id', fallbackTable: 'profiles' });
           try {
-            await persistRecordToSupabase('profiles', row, { onConflict: 'id' });
-          } catch {}
+            const { data: existingProfile } = await supabase.from('profiles').select('id').eq('id', trimmedId).maybeSingle();
+            if (existingProfile) {
+              await persistRecordToSupabase('profiles', row, { onConflict: 'id' });
+            }
+          } catch (profErr) {
+            logger.warn(`[UserService] [${requestId}] Profile soft-delete sync warning for ${trimmedId}: ${profErr?.message}`);
+          }
         }
         if (index !== -1) {
           memoryStore.users[index] = softDeletedUser;
@@ -698,30 +839,135 @@ export class UserService {
     return merged;
   }
 
-  static async findUserInSupabase(column, value, { ilike = false } = {}) {
-    if (!isSupabaseConfigured || !supabase || !value) return null;
+  static async findMatchingUsersInSupabase(column, value, { ilike = false, client = supabase } = {}) {
+    if ((!isSupabaseConfigured && client === supabase) || !client || !value) {
+      return { active: null, deleted: [] };
+    }
+    const deletedMatches = [];
+    const seenDeletedIds = new Set();
     for (const tableName of ['users', 'profiles']) {
-      try {
-        let query = supabase.from(tableName).select('*');
-        query = ilike ? query.ilike(column, value) : query.eq(column, value);
-        const { data, error } = await query.limit(1).maybeSingle();
-        if (error) {
-          if (error.code === 'PGRST205') continue;
-          return null;
+      let query = client.from(tableName).select('*');
+      query = ilike ? query.ilike(column, value) : query.eq(column, value);
+      const result = typeof query.maybeSingle === 'function' && typeof query.limit === 'function' && !ilike
+        ? await query.limit(10)
+        : await query.limit(10);
+      const { data, error } = result;
+      if (error) {
+        if (error.code === 'PGRST205') continue;
+        const dbError = new Error(`Unable to look up an account in Supabase (${error.code || 'DATABASE_ERROR'}).`);
+        dbError.code = error.code || 'DATABASE_LOOKUP_FAILED';
+        dbError.statusCode = 503;
+        throw dbError;
+      }
+      const rows = Array.isArray(data) ? data : (data ? [data] : []);
+      if (rows.length === 0) continue;
+
+      for (const raw of rows) {
+        const unpacked = unpackSupabaseRow(raw);
+        const normEmail = this.normalizeEmail(unpacked.email || unpacked.email_normalized);
+        if (normEmail) {
+          unpacked.email = normEmail;
+          unpacked.email_normalized = normEmail;
         }
-        if (data) {
-          const unpacked = unpackSupabaseRow(data);
-          const normEmail = this.normalizeEmail(unpacked.email || unpacked.email_normalized);
-          if (normEmail) {
-            unpacked.email = normEmail;
-            unpacked.email_normalized = normEmail;
+        if (this.isDeletedStudent(unpacked)) {
+          if (!seenDeletedIds.has(String(unpacked.id))) {
+            seenDeletedIds.add(String(unpacked.id));
+            deletedMatches.push(unpacked);
           }
-          return this.mergeUserIntoMemory(unpacked);
+        } else {
+          return { active: unpacked, deleted: deletedMatches };
         }
-        return null;
-      } catch {}
+      }
+    }
+    return { active: null, deleted: deletedMatches };
+  }
+
+  static async findUserInSupabase(column, value, { ilike = false, fresh = false, client = supabase } = {}) {
+    if ((!isSupabaseConfigured && client === supabase) || !client || !value) return null;
+    for (const tableName of ['users', 'profiles']) {
+      let query = client.from(tableName).select('*');
+      query = ilike ? query.ilike(column, value) : query.eq(column, value);
+      const { data, error } = await query.limit(1).maybeSingle();
+      if (error) {
+        if (error.code === 'PGRST205') continue;
+        const dbError = new Error(`Unable to look up an account in Supabase (${error.code || 'DATABASE_ERROR'}).`);
+        dbError.code = error.code || 'DATABASE_LOOKUP_FAILED';
+        dbError.statusCode = 503;
+        throw dbError;
+      }
+      if (!data) continue;
+
+      const unpacked = unpackSupabaseRow(data);
+      const normEmail = this.normalizeEmail(unpacked.email || unpacked.email_normalized);
+      if (normEmail) {
+        unpacked.email = normEmail;
+        unpacked.email_normalized = normEmail;
+      }
+      const merged = this.mergeUserIntoMemory(unpacked);
+      return fresh ? unpacked : merged;
     }
     return null;
+  }
+
+  static async findUserForAuthentication(identifier) {
+    const rawIdentifier = typeof identifier === 'string' ? identifier.trim() : '';
+    if (!rawIdentifier) return null;
+
+    const normalizedEmail = this.normalizeEmail(rawIdentifier);
+    const looksLikeEmail = normalizedEmail.includes('@');
+
+    if (isSupabaseConfigured && supabase) {
+      if (looksLikeEmail) {
+        const matches = await this.findMatchingUsersInSupabase('email', normalizedEmail, { ilike: true });
+        return matches.active || matches.deleted[0] || null;
+      }
+
+      const cachedActive = memoryStore.users.find((candidate) => {
+        if (this.isDeletedStudent(candidate)) return false;
+        const candidateId = String(candidate.id || '').trim().toLowerCase();
+        const candidateRegister = this.normalizeRegisterNumber(
+          candidate.register_number ?? candidate.registerNumber ?? candidate.registerNo ?? candidate.rollNumber
+        ).toLowerCase();
+        const candidateUsername = String(candidate.username || '').trim().toLowerCase();
+        const target = rawIdentifier.toLowerCase();
+        return candidateId === target || candidateRegister === target || candidateUsername === target;
+      });
+
+      if (cachedActive?.id) {
+        const currentRecord = await this.findUserInSupabase('id', cachedActive.id, { fresh: true });
+        if (currentRecord && !this.isDeletedStudent(currentRecord)) return currentRecord;
+      }
+
+      const byRegMatches = await this.findMatchingUsersInSupabase('register_number', rawIdentifier, {
+        ilike: true,
+      });
+      if (byRegMatches.active) return byRegMatches.active;
+
+      const byId = await this.findUserInSupabase('id', rawIdentifier, { fresh: true });
+      if (byId) return byId;
+
+      if (byRegMatches.deleted.length > 0) return byRegMatches.deleted[0];
+      if (process.env.NODE_ENV === 'production') return null;
+    }
+
+    const target = rawIdentifier.toLowerCase();
+    const matchesTarget = (candidate) => {
+      const candidateEmail = this.normalizeEmail(candidate.email || candidate.email_normalized);
+      const candidateUsername = String(candidate.username || '').trim().toLowerCase();
+      const candidateRegister = this.normalizeRegisterNumber(
+        candidate.register_number ?? candidate.registerNumber ?? candidate.registerNo ?? candidate.rollNumber
+      ).toLowerCase();
+      const candidateName = String(candidate.name || '').trim().toLowerCase();
+      const candidateId = String(candidate.id || '').trim().toLowerCase();
+      return candidateEmail === normalizedEmail ||
+        candidateUsername === target ||
+        candidateRegister === target ||
+        candidateName === target ||
+        candidateId === target;
+    };
+    const activeMatch = memoryStore.users.find((c) => !this.isDeletedStudent(c) && matchesTarget(c));
+    if (activeMatch) return activeMatch;
+    return memoryStore.users.find(matchesTarget) || null;
   }
 
   /**
@@ -755,10 +1001,11 @@ export class UserService {
     logger.info('[UserService] Auditing users for duplicate emails...');
     const emailGroups = new Map();
 
-    // 1. Group in-memory users by normalized email
+    // 1. Group ACTIVE in-memory users by normalized email (never merge deleted/archived rows into active ones)
     for (const user of memoryStore.users) {
+      if (this.isDeletedStudent(user)) continue;
       const normalized = this.normalizeEmail(user.email || user.email_normalized);
-      if (!normalized) continue;
+      if (!normalized || this.isArchivedEmail(normalized)) continue;
       user.email_normalized = normalized;
       user.email = normalized;
 
@@ -878,7 +1125,7 @@ export class UserService {
     extraFields = {},
   }) {
     const normalizedEmail = this.normalizeEmail(email);
-    if (!normalizedEmail) {
+    if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
       const error = new Error('Valid email address is required.');
       error.statusCode = 400;
       error.errorCode = 'INVALID_EMAIL';
@@ -891,6 +1138,9 @@ export class UserService {
       throw error;
     }
 
+    const normalizedRole = String(role || 'STUDENT').trim().toUpperCase();
+    const isStudent = normalizedRole === 'STUDENT' || normalizedRole === 'CANDIDATE';
+
     // Race-condition guard: check in-flight creations
     if (inFlightRegistrations.has(normalizedEmail)) {
       const error = new Error('A registration with this email is currently being processed.');
@@ -902,16 +1152,39 @@ export class UserService {
     inFlightRegistrations.add(normalizedEmail);
 
     try {
-      // Check existing user in database / cache
-      const existing = await this.findUserByNormalizedEmail(normalizedEmail);
-      if (existing) {
-        if (this.isDeletedStudent(existing)) {
-          const error = new Error('This student account was deleted and cannot be re-registered with the same email.');
+      // Check active account uniqueness across ALL roles (case-insensitive).
+      // Deleted student accounts are archived to release their email/register number
+      // while preserving historical attempts, submissions, and audit logs under their old ID.
+      const reRegisteredFromDeletedIds = new Set();
+      let deletedEmailMatches = [];
+      if (isSupabaseConfigured && supabase) {
+        const emailMatches = await this.findMatchingUsersInSupabase('email', normalizedEmail, { ilike: true });
+        if (emailMatches.active) {
+          const error = new Error('This email is already registered to another person.');
           error.statusCode = 409;
-          error.errorCode = 'STUDENT_DELETED';
+          error.errorCode = 'EMAIL_ALREADY_EXISTS';
           throw error;
         }
-        const error = new Error('This email is already registered to another person.');
+        deletedEmailMatches = emailMatches.deleted;
+      } else {
+        const activeMemEmail = memoryStore.users.find(
+          (u) => !this.isDeletedStudent(u) && (u.email_normalized || this.normalizeEmail(u.email)) === normalizedEmail
+        );
+        if (activeMemEmail) {
+          const error = new Error('This email is already registered to another person.');
+          error.statusCode = 409;
+          error.errorCode = 'EMAIL_ALREADY_EXISTS';
+          throw error;
+        }
+        deletedEmailMatches = memoryStore.users.filter(
+          (u) => this.isDeletedStudent(u) && (u.email_normalized || this.normalizeEmail(u.email)) === normalizedEmail
+        );
+      }
+
+      // Disallow silently reusing a deleted privileged account email; allow deleted students.
+      const deletedNonStudent = deletedEmailMatches.find((u) => !this.isStudentRecord(u));
+      if (deletedNonStudent) {
+        const error = new Error('This email is already associated with a deactivated staff/admin account.');
         error.statusCode = 409;
         error.errorCode = 'EMAIL_ALREADY_EXISTS';
         throw error;
@@ -926,71 +1199,113 @@ export class UserService {
                 : (extraFields?.registerNumber !== undefined ? extraFields.registerNumber : extraFields?.registerNo)));
       const regStr = rawReg !== undefined && rawReg !== null ? String(rawReg).trim() : '';
 
+      let deletedRegMatches = [];
       if (regStr) {
-        const existingReg = await this.findUserByRegisterNumber(regStr);
-        if (existingReg) {
-          const error = new Error(`Register number ${regStr} is already assigned to ${existingReg.name || existingReg.email}.`);
-          error.statusCode = 409;
-          error.errorCode = 'REGISTER_NUMBER_ALREADY_EXISTS';
-          throw error;
+        if (isSupabaseConfigured && supabase) {
+          const regMatches = await this.findMatchingUsersInSupabase('register_number', regStr, { ilike: true });
+          if (regMatches.active) {
+            const error = new Error(`Register number ${regStr} is already assigned to ${regMatches.active.name || regMatches.active.email}.`);
+            error.statusCode = 409;
+            error.errorCode = 'REGISTER_NUMBER_ALREADY_EXISTS';
+            throw error;
+          }
+          deletedRegMatches = regMatches.deleted;
+        } else {
+          const activeMemReg = memoryStore.users.find((u) => {
+            if (this.isDeletedStudent(u)) return false;
+            const raw = u.register_number ?? u.registerNumber ?? u.registerNo ?? u.rollNumber;
+            return this.normalizeRegisterNumber(raw).toUpperCase() === regStr.toUpperCase();
+          });
+          if (activeMemReg) {
+            const error = new Error(`Register number ${regStr} is already assigned to ${activeMemReg.name || activeMemReg.email}.`);
+            error.statusCode = 409;
+            error.errorCode = 'REGISTER_NUMBER_ALREADY_EXISTS';
+            throw error;
+          }
+          deletedRegMatches = memoryStore.users.filter((u) => {
+            if (!this.isDeletedStudent(u)) return false;
+            const raw = u.register_number ?? u.registerNumber ?? u.registerNo ?? u.rollNumber;
+            return this.normalizeRegisterNumber(raw).toUpperCase() === regStr.toUpperCase();
+          });
         }
       }
 
-      const defaultPass = role === 'FACULTY' ? 'Faculty@123' : role === 'ADMIN' ? 'Admin@123' : 'Student@123';
-      const plainInput = password || defaultPass;
-      const hashedPassword = await bcrypt.hash(plainInput, 10);
-      const userId = `usr-${role.toLowerCase()}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-
-      let authUserId = null;
-      if (isSupabaseConfigured && supabase?.auth?.admin?.createUser) {
-        try {
-          const { data: sbCreated } = await supabase.auth.admin.createUser({
-            email: normalizedEmail,
-            password: plainInput,
-            email_confirm: true,
-            user_metadata: {
-              name: name.trim(),
-              role: role.toUpperCase(),
-              register_number: regStr,
-              department: department || 'Computer Science & Engineering',
-            },
-          });
-          if (sbCreated?.user?.id) {
-            authUserId = sbCreated.user.id;
-          }
-        } catch {}
+      // Archive any matching deleted student rows so UNIQUE(email) / register_number are freed
+      // without deleting historical records or reusing old IDs/credentials.
+      const toArchive = [...deletedEmailMatches, ...deletedRegMatches];
+      const archivedSeen = new Set();
+      for (const delUser of toArchive) {
+        if (!delUser?.id || archivedSeen.has(String(delUser.id))) continue;
+        archivedSeen.add(String(delUser.id));
+        if (this.isStudentRecord(delUser)) {
+          await this.archiveDeletedUserIdentifiers(delUser, { requestId: `REREG-${Date.now().toString(36)}` });
+          reRegisteredFromDeletedIds.add(String(delUser.id));
+        }
       }
+
+      if (reRegisteredFromDeletedIds.size > 0) {
+        await this.cleanupStaleAuthUserForReRegistration(normalizedEmail, {
+          requestId: `REREG-${Date.now().toString(36)}`,
+        });
+      }
+
+      const defaultPass = normalizedRole === 'FACULTY' ? 'Faculty@123' : normalizedRole === 'ADMIN' ? 'Admin@123' : 'Student@123';
+      const plainInput = (typeof password === 'string' && password.length > 0) ? password : defaultPass;
+      const hashedPassword = await bcrypt.hash(plainInput, 10);
+      const userId = `usr-${normalizedRole.toLowerCase()}-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
 
       const {
         password: _ignorePass,
         rawPassword: _ignoreRawPass,
         tempPassword: _ignoreTempPass,
+        data: _ignoreNestedData,
         ...sanitizedExtra
       } = extraFields || {};
+
+      const rawClassIds = Array.isArray(sanitizedExtra.class_ids || sanitizedExtra.classIds)
+        ? Array.from(new Set((sanitizedExtra.class_ids || sanitizedExtra.classIds).map((c) => String(c).trim()).filter(Boolean)))
+        : [];
+      const classIds = isStudent && rawClassIds.length > 1 ? [rawClassIds[0]] : rawClassIds;
+      const nowIso = new Date().toISOString();
 
       const newUser = {
         ...sanitizedExtra,
         id: userId,
-        ...(authUserId ? { auth_user_id: authUserId } : {}),
         name: name.trim(),
         email: normalizedEmail,
         email_normalized: normalizedEmail,
         password: hashedPassword,
-        role: role.toUpperCase(),
+        role: normalizedRole,
         register_number: regStr,
         registerNumber: regStr,
         registerNo: regStr,
-        department: department || 'Computer Science & Engineering',
-        institution_id,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
+        department: (department || sanitizedExtra.department || 'Computer Science & Engineering').trim(),
+        institution_id: institution_id || sanitizedExtra.institutionId || 'inst-01',
+        institutionId: institution_id || sanitizedExtra.institutionId || 'inst-01',
+        class_ids: classIds,
+        classIds,
+        is_deleted: false,
+        isDeleted: false,
+        is_active: true,
+        isActive: true,
+        status: 'ACTIVE',
+        ...(reRegisteredFromDeletedIds.size > 0
+          ? { reRegisteredFromDeletedIds: Array.from(reRegisteredFromDeletedIds) }
+          : {}),
+        created_at: nowIso,
+        createdAt: nowIso,
+        updated_at: nowIso,
+        updatedAt: nowIso,
       };
 
+      // 1. Atomically INSERT into Supabase PostgreSQL first so duplicate/DB errors
+      // never leave behind orphaned Supabase Auth users or partial in-memory records.
       if (isSupabaseConfigured && supabase) {
         const supabaseUserRow = this.buildUserSupabaseRow(newUser);
         try {
           await persistRecordToSupabase('users', supabaseUserRow, {
-            onConflict: 'email',
+            mode: 'insert',
+            onConflict: 'id',
             fallbackTable: 'profiles',
           });
         } catch (dbError) {
@@ -1003,16 +1318,276 @@ export class UserService {
           logger.error('[UserService] Supabase user insert failed:', dbError.message);
           throw dbError;
         }
+
+        // 2. Provision matching Supabase Auth user and link auth_user_id after DB insert succeeds.
+        // If Auth creation fails (e.g. provider rate limit), log loudly; the student can still
+        // authenticate immediately via the durable bcrypt password hash in public.users.
+        if (supabase.auth?.admin?.createUser) {
+          try {
+            const { data: sbCreated, error: sbCreateErr } = await supabase.auth.admin.createUser({
+              email: normalizedEmail,
+              password: plainInput,
+              email_confirm: true,
+              user_metadata: {
+                name: newUser.name,
+                role: normalizedRole,
+                register_number: regStr,
+                department: newUser.department,
+                app_user_id: userId,
+              },
+              app_metadata: {
+                role: normalizedRole,
+              },
+            });
+            if (sbCreateErr) {
+              logger.warn(`[UserService] Supabase Auth provisioning warning for ${normalizedEmail}: ${sbCreateErr.message}`);
+            } else if (sbCreated?.user?.id) {
+              newUser.auth_user_id = sbCreated.user.id;
+              try {
+                const linkRow = this.buildUserSupabaseRow(newUser);
+                await persistRecordToSupabase('users', linkRow, { onConflict: 'id', fallbackTable: 'profiles' });
+              } catch (linkErr) {
+                logger.warn(`[UserService] Could not persist auth_user_id link for ${normalizedEmail}: ${linkErr?.message}`);
+              }
+            }
+          } catch (authErr) {
+            logger.warn(`[UserService] Supabase Auth createUser exception for ${normalizedEmail}: ${authErr?.message}`);
+          }
+        }
+
+        // 3. Synchronize class membership row in Supabase if assigned at creation time
+        if (isStudent && classIds.length > 0) {
+          await this.syncStudentClassMembership(userId, classIds[0], { requestId: `CREATE-${userId}` });
+        }
+      } else if (isStudent && classIds.length > 0) {
+        await this.syncStudentClassMembership(userId, classIds[0], { requestId: `CREATE-${userId}` });
       }
 
-      memoryStore.users.push(newUser);
+      memoryStore.deletedUserIds?.delete(userId);
+      this.mergeUserIntoMemory(newUser);
       savePersistentStore();
 
-      const { password: _, ...safeUser } = newUser;
+      const { password: _, rawPassword: __, tempPassword: ___, ...safeUser } = newUser;
       return safeUser;
     } finally {
       inFlightRegistrations.delete(normalizedEmail);
     }
+  }
+
+  static async syncStudentClassMembership(studentId, targetClassId = null, { requestId = 'CLASS-SYNC' } = {}) {
+    if (!studentId) return;
+    const classesList = Array.isArray(memoryStore.classes) ? memoryStore.classes : [];
+    const targetNorm = targetClassId ? String(targetClassId).trim() : '';
+
+    for (const cls of classesList) {
+      if (!cls || !cls.id) continue;
+      const isTarget = Boolean(targetNorm && String(cls.id) === targetNorm);
+      const existingIds = Array.isArray(cls.studentIds)
+        ? cls.studentIds.map(String)
+        : Array.isArray(cls.student_ids)
+        ? cls.student_ids.map(String)
+        : [];
+      const hasStudent = existingIds.includes(String(studentId));
+      let nextIds = null;
+
+      if (isTarget && !hasStudent) {
+        nextIds = Array.from(new Set([...existingIds, String(studentId)]));
+      } else if (!isTarget && hasStudent) {
+        nextIds = existingIds.filter((id) => id !== String(studentId));
+      }
+
+      if (nextIds) {
+        const updatedCls = {
+          ...cls,
+          studentIds: nextIds,
+          student_ids: nextIds,
+          studentCount: nextIds.length,
+          student_count: nextIds.length,
+          updated_at: new Date().toISOString(),
+        };
+        if (isSupabaseConfigured && supabase) {
+          try {
+            await persistRecordToSupabase('classes', this.buildClassPersistenceRow(updatedCls), { onConflict: 'id' });
+          } catch (clsErr) {
+            logger.warn(`[UserService] [${requestId}] Class sync warning (${cls.id}): ${clsErr?.message}`);
+          }
+        }
+        const clsIdx = memoryStore.classes.findIndex((c) => String(c.id) === String(cls.id));
+        if (clsIdx !== -1) memoryStore.classes[clsIdx] = updatedCls;
+      }
+    }
+  }
+
+  static async updateUser({ userId, updates = {}, actor = null, requireStudentRole = false }) {
+    if (!userId || typeof userId !== 'string' || !userId.trim()) {
+      const err = new Error('User ID is required.');
+      err.statusCode = 400;
+      err.errorCode = 'MISSING_ID';
+      throw err;
+    }
+
+    const trimmedId = userId.trim();
+    let existing = isSupabaseConfigured && supabase
+      ? await this.findUserInSupabase('id', trimmedId, { fresh: true })
+      : null;
+    if (!existing) {
+      existing = (memoryStore.users || []).find((u) => String(u.id) === trimmedId) || null;
+    }
+
+    if (!existing || this.isDeletedStudent(existing)) {
+      const err = new Error(requireStudentRole ? 'Student not found.' : 'User not found.');
+      err.statusCode = 404;
+      err.errorCode = 'NOT_FOUND';
+      throw err;
+    }
+
+    if (requireStudentRole && !this.isStudentRecord(existing)) {
+      const err = new Error('Student not found.');
+      err.statusCode = 404;
+      err.errorCode = 'NOT_FOUND';
+      throw err;
+    }
+
+    const {
+      password: _ignorePass,
+      rawPassword: _ignoreRawPass,
+      tempPassword: _ignoreTempPass,
+      id: _ignoreId,
+      data: _ignoreNestedData,
+      ...sanitizedUpdates
+    } = updates || {};
+
+    let nextEmail = this.normalizeEmail(existing.email || existing.email_normalized);
+    if (sanitizedUpdates.email !== undefined) {
+      const normalized = this.normalizeEmail(sanitizedUpdates.email);
+      if (!normalized || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
+        const err = new Error('Valid email address is required.');
+        err.statusCode = 400;
+        err.errorCode = 'INVALID_EMAIL';
+        throw err;
+      }
+      if (normalized !== nextEmail) {
+        let activeCollision = null;
+        if (isSupabaseConfigured && supabase) {
+          const emailMatches = await this.findMatchingUsersInSupabase('email', normalized, { ilike: true });
+          activeCollision = emailMatches.active;
+          if (!activeCollision) {
+            for (const delUser of emailMatches.deleted) {
+              if (this.isStudentRecord(delUser)) {
+                await this.archiveDeletedUserIdentifiers(delUser, { requestId: `UPD-ARCHIVE-${trimmedId}` });
+              }
+            }
+          }
+        } else {
+          activeCollision = memoryStore.users.find(
+            (u) => !this.isDeletedStudent(u) && (u.email_normalized || this.normalizeEmail(u.email)) === normalized
+          ) || null;
+        }
+        if (activeCollision && String(activeCollision.id) !== trimmedId) {
+          const err = new Error('This email is already registered to another person.');
+          err.statusCode = 409;
+          err.errorCode = 'EMAIL_ALREADY_EXISTS';
+          throw err;
+        }
+      }
+      nextEmail = normalized;
+    }
+
+    let regVal = this.normalizeRegisterNumber(
+      existing.register_number ?? existing.registerNumber ?? existing.registerNo
+    );
+    if (
+      sanitizedUpdates.register_number !== undefined ||
+      sanitizedUpdates.registerNumber !== undefined ||
+      sanitizedUpdates.registerNo !== undefined
+    ) {
+      regVal = this.normalizeRegisterNumber(
+        sanitizedUpdates.register_number ?? sanitizedUpdates.registerNumber ?? sanitizedUpdates.registerNo
+      );
+      if (regVal && regVal.toUpperCase() !== this.normalizeRegisterNumber(existing.register_number ?? existing.registerNumber ?? existing.registerNo).toUpperCase()) {
+        let regCollision = null;
+        if (isSupabaseConfigured && supabase) {
+          const regMatches = await this.findMatchingUsersInSupabase('register_number', regVal, { ilike: true });
+          regCollision = regMatches.active;
+          if (!regCollision) {
+            for (const delUser of regMatches.deleted) {
+              if (this.isStudentRecord(delUser)) {
+                await this.archiveDeletedUserIdentifiers(delUser, { requestId: `UPD-REG-ARCHIVE-${trimmedId}` });
+              }
+            }
+          }
+        } else {
+          regCollision = memoryStore.users.find((u) => {
+            if (this.isDeletedStudent(u)) return false;
+            const raw = u.register_number ?? u.registerNumber ?? u.registerNo ?? u.rollNumber;
+            return this.normalizeRegisterNumber(raw).toUpperCase() === regVal.toUpperCase();
+          }) || null;
+        }
+        if (regCollision && String(regCollision.id) !== trimmedId) {
+          const err = new Error(`Register number ${regVal} is already assigned to ${regCollision.name || regCollision.email}.`);
+          err.statusCode = 409;
+          err.errorCode = 'REGISTER_NUMBER_ALREADY_EXISTS';
+          throw err;
+        }
+      }
+    }
+
+    const isStudent = this.isStudentRecord(existing);
+    const hasClassUpdate = sanitizedUpdates.classIds !== undefined || sanitizedUpdates.class_ids !== undefined;
+    let nextClassIds = Array.isArray(existing.class_ids || existing.classIds)
+      ? Array.from(new Set((existing.class_ids || existing.classIds).map((c) => String(c).trim()).filter(Boolean)))
+      : [];
+    if (hasClassUpdate) {
+      const incomingClasses = sanitizedUpdates.classIds ?? sanitizedUpdates.class_ids ?? [];
+      const normalizedClasses = Array.isArray(incomingClasses)
+        ? Array.from(new Set(incomingClasses.map((c) => String(c).trim()).filter(Boolean)))
+        : [];
+      nextClassIds = isStudent && normalizedClasses.length > 1 ? [normalizedClasses[0]] : normalizedClasses;
+    }
+
+    const nowIso = new Date().toISOString();
+    const updated = {
+      ...existing,
+      ...sanitizedUpdates,
+      id: trimmedId,
+      email: nextEmail,
+      email_normalized: nextEmail,
+      register_number: regVal,
+      registerNumber: regVal,
+      registerNo: regVal,
+      class_ids: nextClassIds,
+      classIds: nextClassIds,
+      password: existing.password,
+      auth_user_id: existing.auth_user_id,
+      updated_at: nowIso,
+      updatedAt: nowIso,
+    };
+
+    if (isSupabaseConfigured && supabase) {
+      const supabaseRow = this.buildUserSupabaseRow(updated);
+      await persistRecordToSupabase('users', supabaseRow, {
+        onConflict: 'id',
+        fallbackTable: 'profiles',
+      });
+      try {
+        const { data: existingProfile } = await supabase.from('profiles').select('id').eq('id', trimmedId).maybeSingle();
+        if (existingProfile) {
+          await persistRecordToSupabase('profiles', supabaseRow, { onConflict: 'id' });
+        }
+      } catch (profErr) {
+        logger.warn(`[UserService] Profile update sync warning for ${trimmedId}: ${profErr?.message}`);
+      }
+    }
+
+    if (isStudent && hasClassUpdate) {
+      await this.syncStudentClassMembership(trimmedId, nextClassIds[0] || null, { requestId: `UPDATE-${trimmedId}` });
+    }
+
+    this.mergeUserIntoMemory(updated);
+    savePersistentStore();
+
+    const { password: _, rawPassword: __, tempPassword: ___, ...safeUser } = updated;
+    return safeUser;
   }
 
   /**
@@ -1095,16 +1670,30 @@ export class UserService {
     const candidateEmails = validCandidates.map((c) => c.email);
     const candidateRegs = validCandidates.map((c) => c.registerNumber).filter(Boolean);
 
-    // Build fast in-memory lookup maps from memoryStore
+    // Build fast in-memory lookup maps separating ACTIVE accounts from DELETED student accounts.
+    // Only ACTIVE accounts block re-registration; deleted student rows are archived to free email/reg.
     const existingEmailMap = new Map();
     const existingRegMap = new Map();
+    const deletedEmailMap = new Map();
+    const deletedRegMap = new Map();
 
-    for (const u of memoryStore.users) {
+    const indexUserForImport = (u) => {
       const normEmail = this.normalizeEmail(u.email);
-      if (normEmail) existingEmailMap.set(normEmail, u);
       const rawReg = u.register_number || u.registerNumber || u.registerNo;
       const normReg = this.normalizeRegisterNumber(rawReg);
+      if (this.isDeletedStudent(u)) {
+        if (this.isStudentRecord(u)) {
+          if (normEmail) deletedEmailMap.set(normEmail, [...(deletedEmailMap.get(normEmail) || []), u]);
+          if (normReg) deletedRegMap.set(normReg.toUpperCase(), [...(deletedRegMap.get(normReg.toUpperCase()) || []), u]);
+        }
+        return;
+      }
+      if (normEmail) existingEmailMap.set(normEmail, u);
       if (normReg) existingRegMap.set(normReg.toUpperCase(), u);
+    };
+
+    for (const u of memoryStore.users) {
+      indexUserForImport(u);
     }
 
     // Single batch query to Supabase for any uncached emails
@@ -1121,11 +1710,8 @@ export class UserService {
           if (Array.isArray(data)) {
             for (const u of data) {
               const unpacked = unpackSupabaseRow(u);
-              const normEmail = this.normalizeEmail(unpacked.email);
-              if (normEmail) {
-                existingEmailMap.set(normEmail, unpacked);
-                if (!memoryStore.users.some((x) => x.id === unpacked.id)) memoryStore.users.push(unpacked);
-              }
+              indexUserForImport(unpacked);
+              if (!memoryStore.users.some((x) => x.id === unpacked.id)) memoryStore.users.push(unpacked);
             }
           }
         } catch (e) {
@@ -1146,12 +1732,8 @@ export class UserService {
           if (Array.isArray(data)) {
             for (const u of data) {
               const unpacked = unpackSupabaseRow(u);
-              const rawReg = unpacked.register_number || unpacked.registerNumber || unpacked.registerNo;
-              const normReg = this.normalizeRegisterNumber(rawReg);
-              if (normReg) {
-                existingRegMap.set(normReg.toUpperCase(), unpacked);
-                if (!memoryStore.users.some((x) => x.id === unpacked.id)) memoryStore.users.push(unpacked);
-              }
+              indexUserForImport(unpacked);
+              if (!memoryStore.users.some((x) => x.id === unpacked.id)) memoryStore.users.push(unpacked);
             }
           }
         } catch (e) {
@@ -1161,19 +1743,17 @@ export class UserService {
     }
 
     const candidatesToInsert = [];
+    const deletedUsersToArchive = new Map();
     for (const candidate of validCandidates) {
       const existingEmail = existingEmailMap.get(candidate.email);
       if (existingEmail) {
-        const isDeleted = this.isDeletedStudent(existingEmail);
         alreadyRegistered.push({
           email: candidate.email,
           name: candidate.name,
           registerNumber: candidate.registerNumber,
           existingId: existingEmail.id,
-          deleted: isDeleted,
-          reason: isDeleted
-            ? 'Student account was previously deleted'
-            : 'Email already registered in database',
+          deleted: false,
+          reason: 'Email already registered in database',
         });
         continue;
       }
@@ -1181,22 +1761,34 @@ export class UserService {
       if (candidate.registerNumber) {
         const existingReg = existingRegMap.get(candidate.registerNumber.toUpperCase());
         if (existingReg) {
-          const isDeleted = this.isDeletedStudent(existingReg);
           alreadyRegistered.push({
             email: candidate.email,
             name: candidate.name,
             registerNumber: candidate.registerNumber,
             existingId: existingReg.id,
-            deleted: isDeleted,
-            reason: isDeleted
-              ? `Register number ${candidate.registerNumber} belongs to a deleted student account`
-              : `Register number ${candidate.registerNumber} already registered in database`,
+            deleted: false,
+            reason: `Register number ${candidate.registerNumber} already registered in database`,
           });
           continue;
         }
       }
 
+      const deletedByEmail = deletedEmailMap.get(candidate.email) || [];
+      const deletedByReg = candidate.registerNumber ? (deletedRegMap.get(candidate.registerNumber.toUpperCase()) || []) : [];
+      const matchedDeleted = [...deletedByEmail, ...deletedByReg];
+      for (const delUser of matchedDeleted) {
+        if (delUser?.id) deletedUsersToArchive.set(String(delUser.id), delUser);
+      }
+      if (matchedDeleted.length > 0) {
+        candidate.reRegisteredFromDeletedIds = Array.from(new Set(matchedDeleted.map((u) => String(u.id))));
+      }
+
       candidatesToInsert.push(candidate);
+    }
+
+    // Archive deleted student identifiers before inserting the new batch so UNIQUE(email) is released
+    for (const delUser of deletedUsersToArchive.values()) {
+      await this.archiveDeletedUserIdentifiers(delUser, { requestId: `BULK-REREG-${Date.now().toString(36)}` });
     }
 
     // 3. Batch process valid candidates in safe chunks of 50
@@ -1241,21 +1833,18 @@ export class UserService {
         preparedBatch.push(studentRecord);
       }
 
-      // Persist batch to Supabase PostgreSQL safely
+      // Persist batch to Supabase PostgreSQL safely (handles missing additive columns without falling back to wrong table)
       if (isSupabaseConfigured && supabase && preparedBatch.length > 0) {
         const preparedRows = preparedBatch.map((studentRecord) => this.buildUserSupabaseRow(studentRecord));
-        let { error: upsertErr } = await supabase
-          .from('users')
-          .upsert(preparedRows, { onConflict: 'email' });
-        if (upsertErr && ['PGRST205', 'PGRST204', '42703'].includes(upsertErr.code)) {
-          const profileResult = await supabase
-            .from('profiles')
-            .upsert(preparedRows, { onConflict: 'email' });
-          upsertErr = profileResult.error;
-        }
-        if (upsertErr) {
-          logger.error('[UserService] Supabase bulk upsert failed:', upsertErr.message);
-          throw upsertErr;
+        try {
+          await persistRecordsToSupabase('users', preparedRows, {
+            mode: 'insert',
+            onConflict: 'id',
+            fallbackTable: 'profiles',
+          });
+        } catch (insertErr) {
+          logger.error('[UserService] Supabase bulk insert failed:', insertErr.message);
+          throw insertErr;
         }
       }
 

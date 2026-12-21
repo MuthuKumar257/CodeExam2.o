@@ -1,4 +1,4 @@
-import { memoryStore, supabase, isSupabaseConfigured } from '../services/supabaseService.js';
+import { memoryStore, supabase, isSupabaseConfigured, persistRecordToSupabase } from '../services/supabaseService.js';
 import { UserService } from '../services/userService.js';
 import { sendSuccess, sendPaginated, sendError } from '../utils/response.js';
 import { broadcastDatabaseUpdate } from '../websocket/testSocket.js';
@@ -198,10 +198,7 @@ export class AcademicController {
         updated_at: newClass.updated_at,
       };
       if (isSupabaseConfigured && supabase) {
-        try {
-          const { error } = await supabase.from('classes').upsert(sbRow);
-          if (error) throw error;
-        } catch {}
+        await persistRecordToSupabase('classes', sbRow, { onConflict: 'id' });
       }
       broadcastDatabaseUpdate({ table: 'classes', id: newClass.id, data: newClass, action: 'save' });
       return sendSuccess(res, newClass, 'Class created.', 201);
@@ -225,26 +222,11 @@ export class AcademicController {
         id: classId,
         updated_at: new Date().toISOString(),
       };
-      memoryStore.classes[idx] = updated;
       if (isSupabaseConfigured && supabase) {
-        try {
-          const sbRow = {
-            id: classId,
-            name: updated.name || '',
-            code: updated.code || '',
-            department: updated.department || '',
-            semester: Number(updated.semester || 1),
-            academic_year: updated.academic_year || updated.academicYear || '2025-2026',
-            staff_ids: Array.isArray(updated.staff_ids || updated.staffIds) ? (updated.staff_ids || updated.staffIds) : [],
-            faculty_ids: Array.isArray(updated.faculty_ids || updated.facultyIds) ? (updated.faculty_ids || updated.facultyIds) : [],
-            student_ids: Array.isArray(updated.student_ids || updated.studentIds) ? (updated.student_ids || updated.studentIds) : [],
-            data: updated,
-            updated_at: new Date().toISOString(),
-          };
-          const { error } = await supabase.from('classes').update(sbRow).eq('id', classId);
-          if (error) throw error;
-        } catch {}
+        const sbRow = UserService.buildClassPersistenceRow(updated);
+        await persistRecordToSupabase('classes', sbRow, { onConflict: 'id' });
       }
+      memoryStore.classes[idx] = updated;
       broadcastDatabaseUpdate({ table: 'classes', id: classId, data: updated, action: 'save' });
       const allStudents = await UserService.getStudentRecords();
       return sendSuccess(res, normalizeClassRow(updated, allStudents), 'Class updated successfully.');
@@ -280,7 +262,10 @@ export class AcademicController {
             u.classIds = u.classIds.filter((cid) => cid !== classId);
             if (isSupabaseConfigured && supabase) {
               try {
-                await supabase.from('users').update(u).eq('id', u.id);
+                await persistRecordToSupabase('users', UserService.buildUserSupabaseRow(u), {
+                  onConflict: 'id',
+                  fallbackTable: 'profiles',
+                });
               } catch {}
             }
           }

@@ -47,6 +47,174 @@ test('Auth & User Persistence — Schema Packing, Unpacking, Login, Password Res
     role: 'ADMIN',
   });
 
+  await t.test('authentication lookup checks profiles when users has no matching row', async () => {
+    const profileEmail = `profile.${runId}@drngpit.ac.in`;
+    const queriedTables = [];
+    const fakeClient = {
+      from(table) {
+        queriedTables.push(table);
+        return {
+          select() { return this; },
+          ilike() { return this; },
+          limit() { return this; },
+          async maybeSingle() {
+            if (table === 'users') return { data: null, error: null };
+            return {
+              data: {
+                id: `usr-profile-${runId}`,
+                email: profileEmail.toUpperCase(),
+                role: 'STUDENT',
+                password: '$2a$10$profile-hash',
+              },
+              error: null,
+            };
+          },
+        };
+      },
+    };
+
+    const found = await UserService.findUserInSupabase('email', profileEmail, {
+      ilike: true,
+      fresh: true,
+      client: fakeClient,
+    });
+    assert.deepEqual(queriedTables, ['users', 'profiles']);
+    assert.equal(found.email, profileEmail);
+    assert.equal(found.role, 'STUDENT');
+  });
+
+  const registeredStudentEmail = `new-student.${runId}@drngpit.ac.in`;
+  let registeredStudentId = null;
+  await t.test('new student can log in with normalized email and concurrent sessions', async () => {
+    const registerRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Registered Student',
+        email: registeredStudentEmail,
+        password: 'StudentPass@2026',
+        role: 'STUDENT',
+      }),
+    });
+    const registerJson = await registerRes.json();
+    assert.equal(registerRes.status, 201);
+    assert.equal(registerJson.data.user.email, registeredStudentEmail.toLowerCase());
+    registeredStudentId = registerJson.data.user.id;
+
+    const login = () => fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        identifier: `  ${registeredStudentEmail.toUpperCase()}  `,
+        password: 'StudentPass@2026',
+      }),
+    });
+    const [firstRes, secondRes] = await Promise.all([login(), login()]);
+    const firstJson = await firstRes.json();
+    const secondJson = await secondRes.json();
+    assert.equal(firstRes.status, 200);
+    assert.equal(secondRes.status, 200);
+    assert.equal(firstJson.data.user.id, registeredStudentId);
+    assert.ok(jwt.verify(firstJson.data.token, process.env.JWT_SECRET));
+
+    const meRes = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${firstJson.data.token}` },
+    });
+    const meJson = await meRes.json();
+    assert.equal(meRes.status, 200);
+    assert.equal(meJson.data.id, registeredStudentId);
+
+    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${firstJson.data.token}` },
+    });
+    assert.equal(logoutRes.status, 200);
+    const reloginRes = await login();
+    assert.equal(reloginRes.status, 200);
+
+    const invalidRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: registeredStudentEmail, password: 'WrongPassword!' }),
+    });
+    const invalidJson = await invalidRes.json();
+    assert.equal(invalidRes.status, 401);
+    assert.equal(invalidJson.errorCode, 'INVALID_CREDENTIALS');
+
+    const duplicateRes = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Duplicate Student',
+        email: registeredStudentEmail.toUpperCase(),
+        password: 'AnotherPass@2026',
+        role: 'STUDENT',
+      }),
+    });
+    assert.equal(duplicateRes.status, 409);
+  });
+
+  await t.test('disabled student account is rejected without changing its credentials', async () => {
+    const student = memoryStore.users.find((candidate) => candidate.id === registeredStudentId);
+    assert.ok(student);
+    student.status = 'SUSPENDED';
+
+    const disabledRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: registeredStudentEmail, password: 'StudentPass@2026' }),
+    });
+    const disabledJson = await disabledRes.json();
+    assert.equal(disabledRes.status, 403);
+    assert.equal(disabledJson.errorCode, 'ACCOUNT_DISABLED');
+
+    student.status = 'ACTIVE';
+  });
+
+  await t.test('public registration cannot grant privileged roles and provisioned admin can log in', async () => {
+    const missingPassword = await fetch(`${baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Student Without Password',
+        email: `no-password.${runId}@drngpit.ac.in`,
+        role: 'STUDENT',
+      }),
+    });
+    assert.equal(missingPassword.status, 400);
+
+    for (const role of ['ADMIN', 'FACULTY']) {
+      const response = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Unauthorized Privileged User',
+          email: `unauthorized-${role.toLowerCase()}.${runId}@drngpit.ac.in`,
+          password: 'PrivilegedPass@2026',
+          role,
+        }),
+      });
+      assert.equal(response.status, 403);
+    }
+
+    const adminEmail = `authorized-admin.${runId}@drngpit.ac.in`;
+    const admin = await UserService.createUser({
+      name: 'Authorized Admin',
+      email: adminEmail,
+      password: 'AdminPass@2026',
+      role: 'ADMIN',
+    });
+    const adminLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: adminEmail, password: 'AdminPass@2026' }),
+    });
+    const adminJson = await adminLogin.json();
+    assert.equal(adminLogin.status, 200);
+    assert.equal(adminJson.data.user.id, admin.id);
+    assert.equal(adminJson.data.user.role, 'ADMIN');
+  });
+
   await t.test('buildUserSupabaseRow maps only relational schema columns and never leaks passwords into data JSONB', async () => {
     const hash = await bcrypt.hash('Faculty@123', 10);
     const row = UserService.buildUserSupabaseRow({

@@ -330,33 +330,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         isActive: editStuIsActive,
       };
 
-      await saveUserToFirestore(updatedUser);
       if (onUpdateUser) {
         await onUpdateUser(updatedUser);
-      }
+      } else {
+        await saveUserToFirestore(updatedUser);
+        // Sync classroom student assignments across all classes when parent callback isn't provided
+        for (const cls of classes) {
+          const isSelected = chosenClassId === cls.id;
+          const currentStudents = cls.studentIds || [];
+          const isPresent = currentStudents.includes(editingStudentUser.id);
 
-      // Sync classroom student assignments across all classes
-      for (const cls of classes) {
-        const isSelected = chosenClassId === cls.id;
-        const currentStudents = cls.studentIds || [];
-        const isPresent = currentStudents.includes(editingStudentUser.id);
-
-        if (isSelected && !isPresent) {
-          const updatedCls = {
-            ...cls,
-            studentIds: Array.from(new Set([...currentStudents, editingStudentUser.id])),
-            updatedAt: new Date().toISOString(),
-          };
-          await saveClassToFirestore(updatedCls).catch(console.error);
-          if (onUpdateClass) onUpdateClass(updatedCls);
-        } else if (!isSelected && isPresent) {
-          const updatedCls = {
-            ...cls,
-            studentIds: currentStudents.filter((id) => id !== editingStudentUser.id),
-            updatedAt: new Date().toISOString(),
-          };
-          await saveClassToFirestore(updatedCls).catch(console.error);
-          if (onUpdateClass) onUpdateClass(updatedCls);
+          if (isSelected && !isPresent) {
+            const updatedCls = {
+              ...cls,
+              studentIds: Array.from(new Set([...currentStudents, editingStudentUser.id])),
+              updatedAt: new Date().toISOString(),
+            };
+            await saveClassToFirestore(updatedCls).catch(console.error);
+            if (onUpdateClass) onUpdateClass(updatedCls);
+          } else if (!isSelected && isPresent) {
+            const updatedCls = {
+              ...cls,
+              studentIds: currentStudents.filter((id) => id !== editingStudentUser.id),
+              updatedAt: new Date().toISOString(),
+            };
+            await saveClassToFirestore(updatedCls).catch(console.error);
+            if (onUpdateClass) onUpdateClass(updatedCls);
+          }
         }
       }
 
@@ -645,8 +645,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const regVal = newStuRegNo.trim();
       await onAddUser({
         name: newStuName.trim(),
-        email: newStuEmail.trim(),
-        role: 'CANDIDATE',
+        email: newStuEmail.trim().toLowerCase(),
+        role: 'STUDENT',
         registerNumber: regVal || undefined,
         registerNo: regVal || undefined,
         ...(regVal ? { register_number: regVal } : {}),
@@ -1827,6 +1827,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               className="bg-slate-900 border border-slate-800 p-6 rounded-2xl max-w-md w-full space-y-4 shadow-2xl"
             >
               <h3 className="text-base font-bold text-white">Enroll New Student</h3>
+              {userErrorMsg && (
+                <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <span>{userErrorMsg}</span>
+                </div>
+              )}
               <div className="space-y-3 text-xs">
                 <div>
                   <label className="block text-slate-400 mb-1 font-medium">Student Name</label>

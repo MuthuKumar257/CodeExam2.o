@@ -435,14 +435,7 @@ router.get('/all', optionalAuthenticate, async (req, res, next) => {
       ? unpackedAttempts
       : req.user
       ? unpackedAttempts
-          .filter((a) => {
-            const ownerId = a.student_id || a.candidateId || a.studentId;
-            const ownerEmail = (a.student_email || a.candidateEmail || '').toLowerCase();
-            return (
-              (ownerId && String(ownerId) === String(req.user.id)) ||
-              (req.user.email && ownerEmail === String(req.user.email).toLowerCase())
-            );
-          })
+          .filter((a) => matchesStudentIdentity(a, req.user))
           .map((a) => redactUnpublishedSessionForStudent(a, assessmentMap.get(String(a.test_id || a.assessmentId))))
       : [];
 
@@ -451,14 +444,7 @@ router.get('/all', optionalAuthenticate, async (req, res, next) => {
       ? unpackedSubmissions
       : req.user
       ? unpackedSubmissions
-          .filter((s) => {
-            const ownerId = s.student_id || s.candidateId || s.studentId;
-            const ownerEmail = (s.student_email || s.candidateEmail || '').toLowerCase();
-            return (
-              (ownerId && String(ownerId) === String(req.user.id)) ||
-              (req.user.email && ownerEmail === String(req.user.email).toLowerCase())
-            );
-          })
+          .filter((s) => matchesStudentIdentity(s, req.user))
           .map((s) => redactUnpublishedSubmissionForStudent(s, assessmentMap.get(String(s.test_id || s.assessmentId))))
       : [];
 
@@ -676,9 +662,14 @@ router.post('/save', authenticate, async (req, res, next) => {
     // existing questions, assignments, schedules, passwords, or allocations.
     if (['users', 'students', 'faculty'].includes(table)) {
       const trimmedId = String(id).trim();
-      const existingUserRec = (memoryStore.users || []).find(
+      let existingUserRec = (memoryStore.users || []).find(
         (rec) => String(rec.id) === String(id) || String(rec.id || '').trim() === trimmedId
       );
+      if (!existingUserRec && isSupabaseConfigured && supabase) {
+        try {
+          existingUserRec = await UserService.findUserInSupabase('id', trimmedId, { fresh: true });
+        } catch {}
+      }
       if (
         memoryStore.deletedUserIds?.has(String(id)) ||
         memoryStore.deletedUserIds?.has(trimmedId) ||
@@ -692,6 +683,27 @@ router.post('/save', authenticate, async (req, res, next) => {
           deleted: true,
           resolvedTable: config.supabaseTable,
         });
+      }
+      // Prevent /api/db/save from creating passwordless/unvalidated user records outside UserService.createUser
+      if (!existingUserRec && isSupabaseConfigured && supabase) {
+        return sendError(
+          res,
+          'New user accounts must be created through /api/students or /api/users.',
+          400,
+          'USE_USER_CREATE_ENDPOINT'
+        );
+      }
+      // Normalize & guard active email uniqueness on user updates through /api/db/save
+      if (data.email && existingUserRec) {
+        const normalizedEmail = UserService.normalizeEmail(data.email);
+        const collision = isSupabaseConfigured && supabase
+          ? (await UserService.findMatchingUsersInSupabase('email', normalizedEmail, { ilike: true })).active
+          : memoryStore.users.find((u) => !UserService.isDeletedStudent(u) && (u.email_normalized || UserService.normalizeEmail(u.email)) === normalizedEmail);
+        if (collision && String(collision.id) !== trimmedId) {
+          return sendError(res, 'This email is already registered to another person.', 409, 'EMAIL_ALREADY_EXISTS');
+        }
+        data.email = normalizedEmail;
+        data.email_normalized = normalizedEmail;
       }
     }
 
@@ -764,6 +776,7 @@ router.post('/save', authenticate, async (req, res, next) => {
         await persistRecordToSupabase(config.supabaseTable, rowToUpsert, {
           onConflict: 'id',
           fallbackTable,
+          allowEmailUpdateOnConflict: false,
         });
         if (table === 'assessments') {
           try {
@@ -812,8 +825,8 @@ router.post('/save', authenticate, async (req, res, next) => {
     const saved = saveInMemory(table, id, payloadToSave, config);
     savePersistentStore(true);
 
-    broadcastDatabaseUpdate({ table, id: String(id), data: saved, action: 'save' });
     const safeSaved = sanitizeSavedRecord(table, saved);
+    broadcastDatabaseUpdate({ table, id: String(id), data: safeSaved, action: 'save' });
     const visibleSaved = isStudent && (table === 'attempts' || table === 'sessions')
       ? redactUnpublishedSessionForStudent(safeSaved)
       : safeSaved;

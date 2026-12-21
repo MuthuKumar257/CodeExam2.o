@@ -135,7 +135,7 @@ import {
   fetchModularSubmissions,
   setAssessmentActiveState,
 } from './services/firebase';
-import { resetUserPasswordApi, bulkImportStudentsApi, createStudentApi, createUserApi } from './services/api';
+import { resetUserPasswordApi, bulkImportStudentsApi, createStudentApi, createUserApi, updateStudentApi, updateUserApi } from './services/api';
 import { RestartTestOptions } from './components/common/RestartTestModal';
 
 export default function App() {
@@ -533,13 +533,12 @@ export default function App() {
                 id: session.user.id,
                 name: (session.user.user_metadata as any)?.name || session.user.email?.split('@')[0] || 'User',
                 email: session.user.email || '',
-                role: ((session.user.user_metadata as any)?.role as UserRole) || 'CANDIDATE',
+                role: ((session.user.app_metadata as any)?.role as UserRole) || 'CANDIDATE',
                 department: 'Computer Science & Engineering',
                 institutionId: 'inst-1',
                 createdAt: session.user.created_at || new Date().toISOString(),
                 status: 'ACTIVE',
               };
-              saveUserToFirestore(resolvedUser).catch(() => {});
             }
             setCurrentUser(resolvedUser);
             setLocalStoredUser(resolvedUser);
@@ -567,11 +566,15 @@ export default function App() {
     };
   }, []);
 
-  // Keep a ref to assessments to prevent socket reconnect loops
+  // Keep refs to avoid socket reconnect loops when active assessment changes
   const assessmentsRef = useRef(assessments);
   useEffect(() => {
     assessmentsRef.current = assessments;
   }, [assessments]);
+  const activeCandidateAssessmentIdRef = useRef(activeCandidateAssessmentId);
+  useEffect(() => {
+    activeCandidateAssessmentIdRef.current = activeCandidateAssessmentId;
+  }, [activeCandidateAssessmentId]);
 
   // WebRTC/Socket.IO connection for live candidate events & monitoring
   useEffect(() => {
@@ -579,8 +582,8 @@ export default function App() {
     let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 
     socket.on('connect', () => {
-      if (activeCandidateAssessmentId) {
-        socket.emit('join_assessment', activeCandidateAssessmentId);
+      if (activeCandidateAssessmentIdRef.current) {
+        socket.emit('join_assessment', activeCandidateAssessmentIdRef.current);
       }
       assessmentsRef.current.forEach((a) => {
         socket.emit('join_assessment', a.id);
@@ -591,7 +594,7 @@ export default function App() {
     });
 
     socket.on('db_sync_event', (event: { table?: string }) => {
-      if (!['users', 'students', 'classes', 'departments'].includes(String(event?.table || '').toLowerCase())) return;
+      if (!['users', 'students', 'faculty', 'classes', 'departments'].includes(String(event?.table || '').toLowerCase())) return;
       if (refreshTimer) clearTimeout(refreshTimer);
       refreshTimer = setTimeout(() => {
         fetchAndSyncAllData(true).catch((err) => {
@@ -727,7 +730,7 @@ export default function App() {
       if (refreshTimer) clearTimeout(refreshTimer);
       socket.disconnect();
     };
-  }, [activeCandidateAssessmentId]);
+  }, []);
 
   // Periodic check for expired assessments: auto-closes and auto-submits attended tests
   useEffect(() => {
@@ -843,115 +846,101 @@ export default function App() {
     role: any;
     institutionId?: string;
     registerNumber?: string;
+    registerNo?: string;
+    register_number?: string;
     employeeId?: string;
     department?: string;
     section?: string;
+    year?: string;
     classIds?: string[];
     password?: string;
   }) => {
-    try {
-      let uid = `user-${Date.now()}`;
-      const upperRole = String(userData.role || 'CANDIDATE').toUpperCase();
-      const defaultPass = upperRole === 'FACULTY' ? 'Faculty@123' : (upperRole === 'CANDIDATE' || upperRole === 'STUDENT') ? 'Student@123' : 'Admin@123';
-      
-      // Enforce One Student One Class rule
-      const candidateClassIds = (upperRole === 'CANDIDATE' || upperRole === 'STUDENT') && userData.classIds && userData.classIds.length > 0
-        ? [userData.classIds[0]]
-        : (upperRole === 'CANDIDATE' || upperRole === 'STUDENT')
-        ? []
-        : userData.classIds || [];
+    const upperRole = String(userData.role || 'STUDENT').toUpperCase();
+    const isStudent = upperRole === 'CANDIDATE' || upperRole === 'STUDENT';
+    const defaultPass = upperRole === 'FACULTY' ? 'Faculty@123' : isStudent ? 'Student@123' : 'Admin@123';
 
-      let serverCreatedUser: any = null;
-      const createPayload = {
-        name: userData.name,
-        email: userData.email,
-        registerNumber: userData.registerNumber,
-        employeeId: userData.employeeId,
-        department: userData.department,
-        section: userData.section,
-        classIds: candidateClassIds,
-        institution_id: userData.institutionId || currentUser?.institutionId || 'inst-1',
-        password: userData.password || defaultPass,
-      };
+    // Enforce One Student One Class rule
+    const candidateClassIds = isStudent && userData.classIds && userData.classIds.length > 0
+      ? [userData.classIds[0]]
+      : isStudent
+      ? []
+      : userData.classIds || [];
 
-      try {
-        const apiRes = (upperRole === 'CANDIDATE' || upperRole === 'STUDENT')
-          ? await createStudentApi({ ...createPayload, role: 'STUDENT' })
-          : await createUserApi({ ...createPayload, role: upperRole });
-        serverCreatedUser = apiRes?.data || null;
-        if (serverCreatedUser?.id) {
-          uid = serverCreatedUser.id;
-        }
-      } catch (apiErr: any) {
-        if (apiErr?.status && apiErr.status >= 400 && apiErr.status < 500) {
-          throw apiErr;
-        }
-        console.warn('[handleAddUser] API create fallback:', apiErr);
-      }
+    const regVal = (userData.registerNumber ?? userData.registerNo ?? userData.register_number ?? '').trim();
+    const normalizedEmail = (userData.email || '').trim().toLowerCase();
 
-      const newUser: User = {
-        ...(serverCreatedUser || {}),
-        id: uid,
-        name: userData.name,
-        email: userData.email,
-        role: userData.role,
-        institutionId: userData.institutionId || currentUser?.institutionId || 'inst-1',
-        registerNumber: userData.registerNumber,
-        employeeId: userData.employeeId,
-        department: userData.department,
-        section: userData.section,
-        createdAt: serverCreatedUser?.created_at || new Date().toISOString(),
-        status: 'ACTIVE',
-        classIds: candidateClassIds,
-      };
+    const createPayload = {
+      name: (userData.name || '').trim(),
+      email: normalizedEmail,
+      registerNumber: regVal || undefined,
+      register_number: regVal || undefined,
+      employeeId: userData.employeeId,
+      department: userData.department || 'Computer Science & Engineering',
+      section: userData.section,
+      year: userData.year,
+      classIds: candidateClassIds,
+      class_ids: candidateClassIds,
+      institution_id: userData.institutionId || currentUser?.institutionId || 'inst-01',
+      password: userData.password || defaultPass,
+    };
 
-      // Optimistic state update
-      setUsers((prev) => [...prev.filter((u) => u.id !== newUser.id && u.email !== newUser.email), newUser]);
+    // Always create authoritatively via backend API (no fake client-side IDs or silent fallbacks)
+    const apiRes = isStudent
+      ? await createStudentApi({ ...createPayload, role: 'STUDENT' })
+      : await createUserApi({ ...createPayload, role: upperRole });
 
-      // Save user to Firestore / cache
-      await saveUserToFirestore(newUser);
+    const serverCreatedUser = apiRes?.data;
+    if (!apiRes?.success || !serverCreatedUser?.id) {
+      throw new Error(apiRes?.message || 'The server did not confirm user creation.');
+    }
 
-      if (userData.role === 'CANDIDATE' || userData.role === 'STUDENT') {
-        const assignedClassId = candidateClassIds[0] || null;
-        setClasses((prev) =>
-          prev.map((cls) => {
-            const currentStudents = cls.studentIds || [];
-            if (assignedClassId && cls.id === assignedClassId) {
-              if (!currentStudents.includes(uid)) {
-                const updatedCls = { ...cls, studentIds: [...currentStudents, uid] };
-                saveClassToFirestore(updatedCls).catch(console.error);
-                return updatedCls;
-              }
-            } else {
-              if (currentStudents.includes(uid)) {
-                const updatedCls = { ...cls, studentIds: currentStudents.filter((id) => id !== uid) };
-                saveClassToFirestore(updatedCls).catch(console.error);
-                return updatedCls;
-              }
-            }
-            return cls;
-          })
-        );
-      } else if (userData.role === 'FACULTY' && userData.classIds && userData.classIds.length > 0) {
-        for (const cid of userData.classIds) {
-          const targetClass = classes.find((c) => c.id === cid);
-          if (targetClass) {
-            const currentStaff = targetClass.staffIds || [];
-            const currentFaculty = targetClass.facultyIds || [];
-            if (!currentStaff.includes(uid) || !currentFaculty.includes(uid)) {
-              const newStaff = Array.from(new Set([...currentStaff, uid]));
-              const newFaculty = Array.from(new Set([...currentFaculty, uid]));
-              const updatedClass = { ...targetClass, staffIds: newStaff, facultyIds: newFaculty };
-              setClasses((prev) => prev.map((c) => (c.id === cid ? updatedClass : c)));
-              await saveClassToFirestore(updatedClass);
-            }
+    const uid = String(serverCreatedUser.id);
+    const { password: _p, rawPassword: _rp, tempPassword: _tp, ...cleanServerUser } = serverCreatedUser;
+    const newUser: User = {
+      ...cleanServerUser,
+      id: uid,
+      name: cleanServerUser.name || createPayload.name,
+      email: (cleanServerUser.email || normalizedEmail).toLowerCase(),
+      role: cleanServerUser.role || (isStudent ? 'STUDENT' : upperRole),
+      institutionId: cleanServerUser.institutionId || cleanServerUser.institution_id || createPayload.institution_id,
+      registerNumber: cleanServerUser.registerNumber || cleanServerUser.register_number || regVal,
+      registerNo: cleanServerUser.registerNo || cleanServerUser.register_number || regVal,
+      department: cleanServerUser.department || createPayload.department,
+      section: cleanServerUser.section || createPayload.section,
+      createdAt: cleanServerUser.createdAt || cleanServerUser.created_at || new Date().toISOString(),
+      status: cleanServerUser.status || 'ACTIVE',
+      classIds: Array.isArray(cleanServerUser.classIds || cleanServerUser.class_ids)
+        ? (cleanServerUser.classIds || cleanServerUser.class_ids)
+        : candidateClassIds,
+    };
+
+    // Update UI only after Supabase persistence succeeded
+    setUsers((prev) => [
+      ...prev.filter((u) => u.id !== newUser.id && (u.email || '').toLowerCase() !== newUser.email),
+      newUser,
+    ]);
+
+    if (upperRole === 'FACULTY' && candidateClassIds.length > 0) {
+      for (const cid of candidateClassIds) {
+        const targetClass = classes.find((c) => c.id === cid);
+        if (targetClass) {
+          const currentStaff = targetClass.staffIds || [];
+          const currentFaculty = targetClass.facultyIds || [];
+          if (!currentStaff.includes(uid) || !currentFaculty.includes(uid)) {
+            const updatedClass = {
+              ...targetClass,
+              staffIds: Array.from(new Set([...currentStaff, uid])),
+              facultyIds: Array.from(new Set([...currentFaculty, uid])),
+            };
+            await saveClassToFirestore(updatedClass);
+            setClasses((prev) => prev.map((c) => (c.id === cid ? updatedClass : c)));
           }
         }
       }
-    } catch (e) {
-      console.error('Failed to create user in Firestore:', e);
-      throw e;
     }
+
+    // Refresh authoritative records from Supabase so class counts and dashboards stay exact
+    fetchAndSyncAllData(true).catch(() => {});
   };
 
   const handleResetUserPassword = async (userId: string, targetRole: UserRole): Promise<string> => {
@@ -1016,98 +1005,69 @@ export default function App() {
   };
 
   const handleUpdateUser = async (updatedUser: User): Promise<void> => {
-    try {
-      if (isUserTombstonedOrDeleted(updatedUser)) {
-        setUsers((prev) => prev.filter((u) => u.id !== updatedUser.id && !isUserTombstonedOrDeleted(u)));
-        return;
-      }
-      // Normalize user based on role: student can belong to at most 1 class
-      let normalizedUser: User = updatedUser;
-      if (isStudentUser(updatedUser)) {
-        const assignedClassId = updatedUser.classIds && updatedUser.classIds.length > 0 ? updatedUser.classIds[0] : null;
-        normalizedUser = {
-          ...updatedUser,
-          classIds: assignedClassId ? [assignedClassId] : [],
-        };
-      }
-
-      await saveUserToFirestore(normalizedUser);
-      setUsers((prev) =>
-        prev
-          .filter((u) => !isUserTombstonedOrDeleted(u))
-          .map((u) => (u.id === normalizedUser.id ? normalizedUser : u))
-      );
-      if (currentUser && currentUser.id === normalizedUser.id) {
-        setCurrentUser(normalizedUser);
-        setLocalStoredUser(normalizedUser);
-      }
-
-      // Sync normalizedUser's classIds with classes
-      if (normalizedUser.classIds !== undefined) {
-        setClasses((prev) =>
-          prev.map((cls) => {
-            if (normalizedUser.role === 'FACULTY') {
-              const shouldBeInClass = normalizedUser.classIds?.includes(cls.id);
-              const currentStaff = cls.staffIds || [];
-              const currentFaculty = cls.facultyIds || [];
-              const isInClass = currentStaff.includes(normalizedUser.id) || currentFaculty.includes(normalizedUser.id);
-
-              if (shouldBeInClass && !isInClass) {
-                const newStaff = Array.from(new Set([...currentStaff, normalizedUser.id]));
-                const newFaculty = Array.from(new Set([...currentFaculty, normalizedUser.id]));
-                const updatedCls = { ...cls, staffIds: newStaff, facultyIds: newFaculty };
-                saveClassToFirestore(updatedCls).catch(console.error);
-                return updatedCls;
-              } else if (!shouldBeInClass && isInClass) {
-                const newStaff = currentStaff.filter((id) => id !== normalizedUser.id);
-                const newFaculty = currentFaculty.filter((id) => id !== normalizedUser.id);
-                const updatedCls = { ...cls, staffIds: newStaff, facultyIds: newFaculty };
-                saveClassToFirestore(updatedCls).catch(console.error);
-                return updatedCls;
-              }
-            } else if (isStudentUser(normalizedUser)) {
-              const assignedClassId = normalizedUser.classIds && normalizedUser.classIds.length > 0 ? normalizedUser.classIds[0] : null;
-              const currentStudents = cls.studentIds || [];
-              const isThisAssignedClass = assignedClassId && (cls.id === assignedClassId || cls.name === assignedClassId);
-              const isPresentInClass =
-                currentStudents.includes(normalizedUser.id) ||
-                (normalizedUser.uid && currentStudents.includes(normalizedUser.uid)) ||
-                (normalizedUser.registerNumber && currentStudents.includes(normalizedUser.registerNumber)) ||
-                (normalizedUser.registerNo && currentStudents.includes(normalizedUser.registerNo)) ||
-                (normalizedUser.email && currentStudents.includes(normalizedUser.email));
-
-              if (isThisAssignedClass) {
-                if (!currentStudents.includes(normalizedUser.id)) {
-                  const updatedCls = { ...cls, studentIds: [...currentStudents, normalizedUser.id] };
-                  saveClassToFirestore(updatedCls).catch(console.error);
-                  return updatedCls;
-                }
-              } else {
-                if (isPresentInClass) {
-                  const updatedCls = {
-                    ...cls,
-                    studentIds: currentStudents.filter(
-                      (id) =>
-                        id !== normalizedUser.id &&
-                        id !== normalizedUser.uid &&
-                        id !== normalizedUser.registerNumber &&
-                        id !== normalizedUser.registerNo &&
-                        id !== normalizedUser.email
-                    ),
-                  };
-                  saveClassToFirestore(updatedCls).catch(console.error);
-                  return updatedCls;
-                }
-              }
-            }
-            return cls;
-          })
-        );
-      }
-    } catch (e) {
-      console.error('Failed to update user in Firestore:', e);
-      throw e;
+    if (isUserTombstonedOrDeleted(updatedUser)) {
+      setUsers((prev) => prev.filter((u) => u.id !== updatedUser.id && !isUserTombstonedOrDeleted(u)));
+      return;
     }
+    const isStudent = isStudentUser(updatedUser);
+    const assignedClassId = isStudent && updatedUser.classIds && updatedUser.classIds.length > 0
+      ? updatedUser.classIds[0]
+      : null;
+    const normalizedPayload: Record<string, any> = {
+      ...updatedUser,
+      email: (updatedUser.email || '').trim().toLowerCase(),
+      ...(isStudent ? { classIds: assignedClassId ? [assignedClassId] : [], class_ids: assignedClassId ? [assignedClassId] : [] } : {}),
+    };
+    delete normalizedPayload.password;
+    delete normalizedPayload.rawPassword;
+    delete normalizedPayload.tempPassword;
+
+    const apiRes = isStudent
+      ? await updateStudentApi(updatedUser.id, normalizedPayload)
+      : await updateUserApi(updatedUser.id, normalizedPayload);
+    const savedUser = (apiRes?.data || normalizedPayload) as User;
+
+    setUsers((prev) =>
+      prev
+        .filter((u) => !isUserTombstonedOrDeleted(u))
+        .map((u) => (u.id === savedUser.id ? { ...u, ...savedUser } : u))
+    );
+    if (currentUser && currentUser.id === savedUser.id) {
+      setCurrentUser(savedUser);
+      setLocalStoredUser(savedUser);
+    }
+
+    if (updatedUser.role === 'FACULTY' && updatedUser.classIds !== undefined) {
+      setClasses((prev) =>
+        prev.map((cls) => {
+          const shouldBeInClass = updatedUser.classIds?.includes(cls.id);
+          const currentStaff = cls.staffIds || [];
+          const currentFaculty = cls.facultyIds || [];
+          const isInClass = currentStaff.includes(updatedUser.id) || currentFaculty.includes(updatedUser.id);
+          if (shouldBeInClass && !isInClass) {
+            const updatedCls = {
+              ...cls,
+              staffIds: Array.from(new Set([...currentStaff, updatedUser.id])),
+              facultyIds: Array.from(new Set([...currentFaculty, updatedUser.id])),
+            };
+            saveClassToFirestore(updatedCls).catch(console.error);
+            return updatedCls;
+          } else if (!shouldBeInClass && isInClass) {
+            const updatedCls = {
+              ...cls,
+              staffIds: currentStaff.filter((id) => id !== updatedUser.id),
+              facultyIds: currentFaculty.filter((id) => id !== updatedUser.id),
+            };
+            saveClassToFirestore(updatedCls).catch(console.error);
+            return updatedCls;
+          }
+          return cls;
+        })
+      );
+    }
+
+    // Refresh authoritative classes/students from Supabase
+    fetchAndSyncAllData(true).catch(() => {});
   };
 
   const handleDeleteUser = async (userId: string) => {
@@ -1447,215 +1407,145 @@ export default function App() {
   };
 
   const handleAddStudentToClass = async (classId: string, studentData: { name: string; email: string; registerNo?: string }) => {
-    try {
-      const emailLower = (studentData.email || '').toLowerCase().trim();
-      const regUpper = studentData.registerNo ? String(studentData.registerNo).toUpperCase().trim() : undefined;
+    const emailLower = (studentData.email || '').toLowerCase().trim();
+    const regTrimmed = studentData.registerNo ? String(studentData.registerNo).trim() : '';
+    const regUpper = regTrimmed ? regTrimmed.toUpperCase() : '';
+    const targetClass = classes.find((c) => c.id === classId);
 
-      const existingUser = users.find(
-        (u) =>
-          (u.email ? String(u.email).toLowerCase().trim() === emailLower : false) ||
+    const existingUser = users.find(
+      (u) =>
+        !isUserTombstonedOrDeleted(u) &&
+        ((u.email ? String(u.email).toLowerCase().trim() === emailLower : false) ||
           (regUpper && u.registerNumber && String(u.registerNumber).toUpperCase().trim() === regUpper) ||
-          (regUpper && u.registerNo && String(u.registerNo).toUpperCase().trim() === regUpper)
-      );
+          (regUpper && u.registerNo && String(u.registerNo).toUpperCase().trim() === regUpper))
+    );
 
-      let studentUser: User;
+    let studentUser: User;
 
-      if (!existingUser) {
-        let createdStudent: any = null;
-        try {
-          const apiRes = await createStudentApi({
-            name: studentData.name,
-            email: studentData.email,
-            registerNumber: regUpper || undefined,
-            role: 'STUDENT',
-            institution_id: currentUser?.institutionId || 'inst-1',
-          });
-          createdStudent = apiRes?.data || apiRes;
-        } catch (apiErr) {
-          console.warn('[handleAddStudentToClass] createStudentApi fallback:', apiErr);
-        }
-
-        const studentId = createdStudent?.id || `stu-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-        studentUser = {
-          ...createdStudent,
-          id: studentId,
-          name: studentData.name,
-          email: studentData.email,
-          role: 'CANDIDATE',
-          registerNumber: regUpper || createdStudent?.registerNumber || `REG${Date.now().toString().slice(-4)}`,
-          registerNo: regUpper || createdStudent?.registerNo || `REG${Date.now().toString().slice(-4)}`,
-          ...((regUpper ? { register_number: regUpper } : { register_number: `REG${Date.now().toString().slice(-4)}` }) as any),
-          institutionId: currentUser?.institutionId || 'inst-1',
-          createdAt: new Date().toISOString(),
-          status: 'ACTIVE',
-          classIds: [classId],
-        };
-        setUsers((prev) => deduplicateUsers([...prev.filter((u) => u.id !== studentUser.id && (u.email?.toLowerCase() !== studentUser.email?.toLowerCase())), studentUser]));
-        await saveUserToFirestore(studentUser);
-      } else {
-        const resolvedReg = regUpper || existingUser.registerNumber || existingUser.registerNo || (existingUser as any).register_number;
-        studentUser = {
-          ...existingUser,
-          name: studentData.name || existingUser.name,
-          registerNumber: resolvedReg,
-          registerNo: resolvedReg,
-          ...((resolvedReg ? { register_number: resolvedReg } : {}) as any),
-          classIds: [classId], // strictly 1 class
-          updatedAt: new Date().toISOString(),
-        };
-        setUsers((prev) => prev.map((u) => (u.id === existingUser.id ? studentUser : u)));
-        await saveUserToFirestore(studentUser);
+    if (!existingUser) {
+      // Create strictly via backend API so 409 conflicts (duplicate/deleted) and DB failures surface loudly
+      const apiRes = await createStudentApi({
+        name: studentData.name.trim(),
+        email: emailLower,
+        registerNumber: regUpper || undefined,
+        register_number: regUpper || undefined,
+        department: targetClass?.department || currentUser?.department || 'Computer Science & Engineering',
+        role: 'STUDENT',
+        classIds: [classId],
+        class_ids: [classId],
+        institution_id: currentUser?.institutionId || 'inst-01',
+        password: 'Student@123',
+      });
+      const createdStudent = apiRes?.data;
+      if (!apiRes?.success || !createdStudent?.id) {
+        throw new Error(apiRes?.message || 'Failed to create student in the database.');
       }
-
-      // Update classes: remove this student from all other classes, add to target class
-      setClasses((prev) =>
-        prev.map((cls) => {
-          const currentStudents = cls.studentIds || [];
-          const isTarget = cls.id === classId;
-          const isPresent =
-            currentStudents.includes(studentUser.id) ||
-            (studentUser.uid && currentStudents.includes(studentUser.uid)) ||
-            (studentUser.registerNumber && currentStudents.includes(studentUser.registerNumber)) ||
-            (studentUser.registerNo && currentStudents.includes(studentUser.registerNo)) ||
-            (studentUser.email && currentStudents.includes(studentUser.email));
-
-          if (isTarget) {
-            if (!currentStudents.includes(studentUser.id)) {
-              const updatedCls = { ...cls, studentIds: [...currentStudents, studentUser.id] };
-              saveClassToFirestore(updatedCls).catch(console.error);
-              return updatedCls;
-            }
-          } else {
-            if (isPresent) {
-              const updatedCls = {
-                ...cls,
-                studentIds: currentStudents.filter(
-                  (id) =>
-                    id !== studentUser.id &&
-                    id !== studentUser.uid &&
-                    id !== studentUser.registerNumber &&
-                    id !== studentUser.registerNo &&
-                    id !== studentUser.email
-                ),
-              };
-              saveClassToFirestore(updatedCls).catch(console.error);
-              return updatedCls;
-            }
-          }
-          return cls;
-        })
-      );
-    } catch (e) {
-      console.error('Failed to add student to class:', e);
-      throw e;
+      studentUser = {
+        ...createdStudent,
+        id: String(createdStudent.id),
+        email: (createdStudent.email || emailLower).toLowerCase(),
+        registerNumber: createdStudent.registerNumber || createdStudent.register_number || regUpper,
+        registerNo: createdStudent.registerNo || createdStudent.register_number || regUpper,
+        classIds: [classId],
+        status: createdStudent.status || 'ACTIVE',
+      };
+    } else {
+      const resolvedReg = regUpper || existingUser.registerNumber || existingUser.registerNo || (existingUser as any).register_number;
+      const apiRes = await updateStudentApi(existingUser.id, {
+        name: studentData.name.trim() || existingUser.name,
+        email: emailLower || existingUser.email,
+        registerNumber: resolvedReg,
+        register_number: resolvedReg,
+        classIds: [classId],
+        class_ids: [classId],
+      });
+      const updated = apiRes?.data;
+      if (!apiRes?.success || !updated?.id) {
+        throw new Error(apiRes?.message || 'Failed to enroll existing student in the classroom.');
+      }
+      studentUser = {
+        ...existingUser,
+        ...updated,
+        classIds: [classId],
+      };
     }
+
+    setUsers((prev) =>
+      deduplicateUsers([
+        ...prev.filter((u) => u.id !== studentUser.id && (u.email?.toLowerCase() !== studentUser.email?.toLowerCase())),
+        studentUser,
+      ])
+    );
+
+    // Refresh authoritative students & classes from Supabase so rosters and counts stay exact
+    await fetchAndSyncAllData(true).catch(() => {});
   };
 
   const handleAddStudentsToClass = async (
     classId: string,
     studentsData: Array<{ name: string; email: string; registerNo?: string }>
   ): Promise<number> => {
-    try {
-      if (!studentsData || studentsData.length === 0) return 0;
+    if (!studentsData || studentsData.length === 0) return 0;
 
-      const payload = studentsData.map((s) => ({
-        name: s.name.trim(),
-        email: s.email.trim().toLowerCase(),
-        registerNumber: s.registerNo ? s.registerNo.trim() : undefined,
-      }));
+    const targetClass = classes.find((c) => c.id === classId);
+    const defaultDept = targetClass?.department || currentUser?.department || 'Computer Science & Engineering';
 
-      // 1. Authoritatively persist students to Supabase & backend
-      let result: any = null;
-      let count = 0;
-      let importedStudents: any[] = [];
-      try {
-        result = await bulkImportStudentsApi(payload);
-        const resData = result?.data || (result as any);
-        count = resData?.importedCount ?? (resData?.imported?.length || 0);
-        importedStudents = resData?.imported || resData?.importedStudents || [];
-      } catch (apiErr) {
-        console.warn('[handleAddStudentsToClass] bulkImportStudentsApi fallback activated:', apiErr);
-      }
+    const payload = studentsData.map((s) => ({
+      name: s.name.trim(),
+      email: s.email.trim().toLowerCase(),
+      registerNumber: s.registerNo ? s.registerNo.trim() : undefined,
+      department: defaultDept,
+      classIds: [classId],
+    }));
 
-      // 2. Refresh students from database or fall back to local state
-      let currentUsersList = users;
-      try {
-        const refreshed = await refreshStudentsFromDatabase();
-        if (Array.isArray(refreshed) && refreshed.length > 0) {
-          currentUsersList = refreshed;
-        }
-      } catch (refErr) {
-        console.warn('[handleAddStudentsToClass] refreshStudentsFromDatabase warning:', refErr);
-      }
-
-      // 3. Find or provision IDs of students in this batch and enroll them in class
-      const targetStudentIds: string[] = [];
-      const usersToSaveLocally: User[] = [];
-
-      for (const item of studentsData) {
-        const emailLower = (item.email || '').toLowerCase().trim();
-        const regUpper = item.registerNo ? String(item.registerNo).toUpperCase().trim() : '';
-
-        let found = currentUsersList.find(
-          (u) =>
-            (u.email && u.email.toLowerCase().trim() === emailLower) ||
-            (regUpper && u.registerNumber && String(u.registerNumber).toUpperCase().trim() === regUpper) ||
-            (regUpper && u.registerNo && String(u.registerNo).toUpperCase().trim() === regUpper)
-        );
-
-        if (!found && Array.isArray(importedStudents)) {
-          found = importedStudents.find(
-            (u: any) =>
-              (u.email && String(u.email).toLowerCase().trim() === emailLower) ||
-              (regUpper && u.registerNumber && String(u.registerNumber).toUpperCase().trim() === regUpper) ||
-              (regUpper && u.register_number && String(u.register_number).toUpperCase().trim() === regUpper)
-          );
-        }
-
-        if (found) {
-          targetStudentIds.push(found.id);
-        } else {
-          // Provision student locally and in Firestore so faculty is never blocked
-          const studentId = `stu-${Date.now()}-${Math.floor(Math.random() * 10000)}-${targetStudentIds.length}`;
-          const newStudentUser: User = {
-            id: studentId,
-            name: item.name.trim(),
-            email: emailLower,
-            role: 'CANDIDATE',
-            registerNumber: regUpper || `REG${Date.now().toString().slice(-4)}`,
-            registerNo: regUpper || `REG${Date.now().toString().slice(-4)}`,
-            department: 'Computer Science & Engineering',
-            institutionId: currentUser?.institutionId || 'inst-1',
-            createdAt: new Date().toISOString(),
-            status: 'ACTIVE',
-            classIds: [classId],
-          };
-          usersToSaveLocally.push(newStudentUser);
-          targetStudentIds.push(studentId);
-          saveUserToFirestore(newStudentUser).catch(console.warn);
-        }
-      }
-
-      if (usersToSaveLocally.length > 0) {
-        setUsers((prev) => deduplicateUsers([...prev, ...usersToSaveLocally]));
-      }
-
-      // 4. Update class roster
-      if (targetStudentIds.length > 0) {
-        const cls = classes.find((c) => c.id === classId);
-        if (cls) {
-          const merged = Array.from(new Set([...(cls.studentIds || []), ...targetStudentIds]));
-          const updatedCls = { ...cls, studentIds: merged };
-          await saveClassToFirestore(updatedCls);
-          setClasses((prev) => prev.map((c) => (c.id === classId ? updatedCls : c)));
-        }
-      }
-
-      return count > 0 ? count : targetStudentIds.length;
-    } catch (e) {
-      console.error('Failed to bulk add students to class:', e);
-      throw e;
+    // 1. Authoritatively persist students via backend bulk-import API (never fabricate fake client records on failure)
+    const result = await bulkImportStudentsApi(payload);
+    const resData = result?.data || (result as any);
+    if (!result?.success || !resData) {
+      throw new Error(result?.message || 'Bulk student import failed.');
     }
+    const importedStudents: any[] = resData.imported || resData.importedStudents || [];
+    const alreadyRegistered: any[] = resData.alreadyRegistered || [];
+    const failures: any[] = resData.failures || [];
+    const count = Number(resData.importedCount ?? importedStudents.length);
+
+    // 2. Refresh authoritative students from Supabase
+    const currentUsersList = await refreshStudentsFromDatabase();
+
+    // 3. Collect IDs of newly imported & existing ACTIVE (non-deleted) students in this batch
+    const targetStudentIds: string[] = [];
+    for (const item of importedStudents) {
+      if (item?.id) targetStudentIds.push(String(item.id));
+    }
+    for (const existingItem of alreadyRegistered) {
+      if (!existingItem?.deleted && existingItem?.existingId) {
+        targetStudentIds.push(String(existingItem.existingId));
+      }
+    }
+    for (const item of studentsData) {
+      const emailLower = (item.email || '').toLowerCase().trim();
+      const found = currentUsersList.find(
+        (u) => !isUserTombstonedOrDeleted(u) && u.email && u.email.toLowerCase().trim() === emailLower
+      );
+      if (found?.id) targetStudentIds.push(String(found.id));
+    }
+
+    const uniqueIds = Array.from(new Set(targetStudentIds));
+    if (uniqueIds.length === 0 && failures.length > 0) {
+      const reasons = failures.map((f) => `${f.email || f.name}: ${f.reason}`);
+      throw new Error(reasons[0] || 'No valid students could be imported.');
+    }
+
+    // 4. Enroll students in the target classroom in Supabase
+    if (uniqueIds.length > 0 && targetClass) {
+      const merged = Array.from(new Set([...(targetClass.studentIds || []), ...uniqueIds]));
+      const updatedCls = { ...targetClass, studentIds: merged };
+      await saveClassToFirestore(updatedCls);
+      setClasses((prev) => prev.map((c) => (c.id === classId ? updatedCls : c)));
+    }
+
+    await fetchAndSyncAllData(true).catch(() => {});
+    return count > 0 ? count : uniqueIds.length;
   };
 
   const handleRemoveStudentsFromClass = async (classId: string, studentIds: string[]) => {

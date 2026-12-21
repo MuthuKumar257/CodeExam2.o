@@ -342,15 +342,22 @@ Dr. John von Neumann, neumann@university.edu, EMP-103, Electronics & Communicati
           registerNumber: rec.identifier.trim(),
           department: rec.department || 'Computer Science & Engineering',
           password: defaultPassword,
+          ...(selectedClassIds.length > 0 ? { classIds: [selectedClassIds[0]] } : {}),
         }));
 
         const response = await bulkImportStudentsApi(payload);
         const resultData = response.data || (response as any);
-        const count = resultData.importedCount ?? (resultData.imported?.length || 0);
+        if (!response?.success || !resultData) {
+          throw new Error(response?.message || 'Bulk student import failed on the server.');
+        }
+        const importedList = Array.isArray(resultData.imported) ? resultData.imported : [];
+        const count = Number(resultData.importedCount ?? importedList.length);
+        const skippedExisting = Array.isArray(resultData.alreadyRegistered) ? resultData.alreadyRegistered : [];
+        const failures = Array.isArray(resultData.failures) ? resultData.failures : [];
 
         // If classes were selected, enroll newly imported students
-        if (selectedClassIds.length > 0 && Array.isArray(resultData.imported) && resultData.imported.length > 0) {
-          const newStudentIds = resultData.imported.map((s: any) => s.id);
+        if (selectedClassIds.length > 0 && importedList.length > 0) {
+          const newStudentIds = importedList.map((s: any) => String(s.id)).filter(Boolean);
           for (const classId of selectedClassIds) {
             const cls = classes.find((c) => c.id === classId);
             if (cls) {
@@ -363,6 +370,16 @@ Dr. John von Neumann, neumann@university.edu, EMP-103, Electronics & Communicati
         // Authoritatively refresh student list from database so UI reflects real DB state
         await refreshStudentsFromDatabase();
 
+        if (count === 0 && (skippedExisting.length > 0 || failures.length > 0)) {
+          const reasonList = [
+            ...skippedExisting.map((r: any) => `${r.email}: ${r.reason}`),
+            ...failures.map((f: any) => `${f.email || f.name}: ${f.reason}`),
+          ].slice(0, 3);
+          setErrorMsg(`No students imported. ${reasonList.join('; ')}`);
+          setIsImporting(false);
+          return;
+        }
+
         setIsImporting(false);
         setPastedText('');
         setParsedRecords([]);
@@ -374,57 +391,8 @@ Dr. John von Neumann, neumann@university.edu, EMP-103, Electronics & Communicati
         onClose();
         return;
       } catch (err: any) {
-        console.warn('Bulk import API warning, running fallback provisioning:', err);
-        let fallbackCount = 0;
-        const newStudentIds: string[] = [];
-        for (const rec of validRecords) {
-          try {
-            const studentId = `usr-student-${Date.now()}-${Math.floor(Math.random() * 10000)}-${fallbackCount}`;
-            const studentUser: Partial<User> = {
-              id: studentId,
-              name: rec.name.trim(),
-              email: rec.email.trim().toLowerCase(),
-              role: 'CANDIDATE',
-              registerNumber: rec.identifier.trim(),
-              registerNo: rec.identifier.trim(),
-              department: rec.department || 'Computer Science & Engineering',
-              password: defaultPassword,
-              classIds: selectedClassIds,
-              status: 'ACTIVE',
-              createdAt: new Date().toISOString(),
-            };
-            await onAddUser(studentUser);
-            newStudentIds.push(studentId);
-            fallbackCount++;
-          } catch (itemErr) {
-            console.error('Failed to provision student record:', itemErr);
-          }
-        }
-
-        if (selectedClassIds.length > 0 && newStudentIds.length > 0) {
-          for (const classId of selectedClassIds) {
-            const cls = classes.find((c) => c.id === classId);
-            if (cls) {
-              const updatedStudentIds = Array.from(new Set([...(cls.studentIds || []), ...newStudentIds]));
-              await saveClassToFirestore({ ...cls, studentIds: updatedStudentIds });
-            }
-          }
-        }
-
-        if (fallbackCount > 0) {
-          setIsImporting(false);
-          setPastedText('');
-          setParsedRecords([]);
-          setSelectedClassIds([]);
-          setFileName(null);
-          setErrorMsg(null);
-          setImportProgress({ current: 0, total: 0 });
-          onSuccess(fallbackCount);
-          onClose();
-          return;
-        }
-
-        setErrorMsg(err.message || 'Failed to complete student import in database.');
+        // Never fabricate fake client-side accounts when the backend bulk import fails.
+        setErrorMsg(err?.message || 'Failed to complete student import in the database.');
         setIsImporting(false);
         return;
       }

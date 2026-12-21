@@ -40,10 +40,14 @@ export class SessionController {
         sessions = sessions.filter((s) => String(s.test_id || s.assessmentId) === String(targetTest));
       }
       if (targetStudent) {
-        sessions = sessions.filter((s) =>
-          String(s.student_id || s.candidateId) === String(targetStudent) ||
-          (req.user?.email && String(s.student_email || s.candidateEmail || '').toLowerCase() === String(req.user.email).toLowerCase())
-        );
+        sessions = sessions.filter((s) => {
+          const ownerId = String(s.student_id || s.candidateId || '').trim();
+          if (ownerId) return ownerId === String(targetStudent);
+          return Boolean(
+            req.user?.email &&
+            String(s.student_email || s.candidateEmail || '').toLowerCase() === String(req.user.email).toLowerCase()
+          );
+        });
       }
       if (status) {
         const upperFilter = status.toUpperCase();

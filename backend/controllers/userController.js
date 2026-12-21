@@ -80,17 +80,21 @@ export class UserController {
         department,
         institution_id,
         extraFields: {
+          ...extra,
           registerNumber: reg,
           registerNo: reg,
-          ...extra,
         },
       });
 
-      broadcastDatabaseUpdate({ table: 'users', id: created.id, data: sanitizeUser(created), action: 'save' });
-      return sendSuccess(res, sanitizeUser(created), 'User created successfully.', 201);
+      const safeCreated = sanitizeUser(created);
+      broadcastDatabaseUpdate({ table: 'users', id: created.id, data: safeCreated, action: 'save' });
+      if (UserService.isStudentRecord(safeCreated)) {
+        broadcastDatabaseUpdate({ table: 'students', id: created.id, data: safeCreated, action: 'save' });
+      }
+      return sendSuccess(res, safeCreated, 'User created successfully.', 201);
     } catch (err) {
-      if (err.errorCode === 'EMAIL_ALREADY_EXISTS') {
-        return sendError(res, err.message, 409, 'EMAIL_ALREADY_EXISTS', req.requestId);
+      if (['EMAIL_ALREADY_EXISTS', 'REGISTER_NUMBER_ALREADY_EXISTS'].includes(err.errorCode)) {
+        return sendError(res, err.message, 409, err.errorCode, req.requestId);
       }
       if (err.errorCode === 'MISSING_FIELDS' || err.errorCode === 'INVALID_EMAIL') {
         return sendError(res, err.message, 400, err.errorCode, req.requestId);
@@ -105,67 +109,24 @@ export class UserController {
   static async updateUser(req, res, next) {
     try {
       const userId = req.params.id;
-      const index = memoryStore.users.findIndex((u) => u.id === userId);
-      if (index === -1) {
-        return sendError(res, 'User not found.', 404, 'NOT_FOUND', req.requestId);
-      }
-
-      const existing = memoryStore.users[index];
-
-      // Check email collision
-      if (req.body.email) {
-        const normalized = UserService.normalizeEmail(req.body.email);
-        const collision = await UserService.findUserByNormalizedEmail(normalized);
-        if (collision && collision.id !== userId) {
-          return sendError(res, 'This email is already registered to another person.', 409, 'EMAIL_ALREADY_EXISTS', req.requestId);
-        }
-        req.body.email = normalized;
-        req.body.email_normalized = normalized;
-      }
-
-      // Registration number preservation
-      let regVal = existing.register_number ?? existing.registerNumber ?? existing.registerNo ?? '';
-      if (
-        req.body.register_number !== undefined ||
-        req.body.registerNumber !== undefined ||
-        req.body.registerNo !== undefined
-      ) {
-        regVal = normalizeRegisterNumber(
-          req.body.register_number ?? req.body.registerNumber ?? req.body.registerNo
-        );
-      }
-
-      const {
-        password: _ignorePass,
-        rawPassword: _ignoreRawPass,
-        tempPassword: _ignoreTempPass,
-        ...sanitizedBody
-      } = req.body || {};
-
-      const updated = {
-        ...existing,
-        ...sanitizedBody,
-        id: userId,
-        register_number: regVal,
-        registerNumber: regVal,
-        registerNo: regVal,
-        updated_at: new Date().toISOString(),
-      };
-
-      if (isSupabaseConfigured && supabase) {
-        const supabaseRow = UserService.buildUserSupabaseRow(updated);
-        await persistRecordToSupabase('users', supabaseRow, {
-          onConflict: 'id',
-          fallbackTable: 'profiles',
-        });
-      }
-
-      memoryStore.users[index] = updated;
-      savePersistentStore();
+      const updated = await UserService.updateUser({
+        userId,
+        updates: req.body || {},
+        actor: req.user,
+        requireStudentRole: false,
+      });
       const safeUser = sanitizeUser(updated);
       broadcastDatabaseUpdate({ table: 'users', id: userId, data: safeUser, action: 'save' });
+      if (UserService.isStudentRecord(safeUser)) {
+        broadcastDatabaseUpdate({ table: 'students', id: userId, data: safeUser, action: 'save' });
+      } else if (String(safeUser?.role || '').toUpperCase() === 'FACULTY') {
+        broadcastDatabaseUpdate({ table: 'faculty', id: userId, data: safeUser, action: 'save' });
+      }
       return sendSuccess(res, safeUser, 'User updated successfully.');
     } catch (err) {
+      if (err.statusCode && err.errorCode) {
+        return sendError(res, err.message, err.statusCode, err.errorCode, req.requestId);
+      }
       next(err);
     }
   }
@@ -228,11 +189,15 @@ export class UserController {
       memoryStore.users[index].updated_at = updatedAt;
 
       if (isSupabaseConfigured && supabase) {
+        let nextAuthUid = user.auth_user_id || null;
         try {
-          if (user.auth_user_id && supabase.auth?.admin?.updateUserById) {
-            await supabase.auth.admin.updateUserById(user.auth_user_id, { password: newPassword });
-          } else if (!user.auth_user_id && user.email && supabase.auth?.admin?.createUser) {
-            const { data: sbCreated } = await supabase.auth.admin.createUser({
+          if (nextAuthUid && supabase.auth?.admin?.updateUserById) {
+            const { error: authUpdErr } = await supabase.auth.admin.updateUserById(nextAuthUid, { password: newPassword });
+            if (authUpdErr) {
+              logger.warn(`[UserController] Auth password reset warning for ${userId}: ${authUpdErr.message}`);
+            }
+          } else if (!nextAuthUid && user.email && supabase.auth?.admin?.createUser) {
+            const { data: sbCreated, error: authCreateErr } = await supabase.auth.admin.createUser({
               email: UserService.normalizeEmail(user.email),
               password: newPassword,
               email_confirm: true,
@@ -240,20 +205,31 @@ export class UserController {
                 name: user.name || '',
                 role: upperRole,
               },
+              app_metadata: { role: upperRole },
             });
-            if (sbCreated?.user?.id) {
-              memoryStore.users[index].auth_user_id = sbCreated.user.id;
+            if (authCreateErr) {
+              logger.warn(`[UserController] Auth account creation warning on password reset for ${userId}: ${authCreateErr.message}`);
+            } else if (sbCreated?.user?.id) {
+              nextAuthUid = sbCreated.user.id;
             }
           }
-        } catch {}
-        const updatePayload = {
+        } catch (authErr) {
+          logger.warn(`[UserController] Auth password reset exception for ${userId}: ${authErr?.message}`);
+        }
+
+        const updatedUserForDb = {
+          ...user,
           password: hashedPassword,
-          ...(memoryStore.users[index].auth_user_id ? { auth_user_id: memoryStore.users[index].auth_user_id } : {}),
+          ...(nextAuthUid ? { auth_user_id: nextAuthUid } : {}),
           updated_at: updatedAt,
+          updatedAt,
         };
-        const { error: uErr } = await supabase.from('users').update(updatePayload).eq('id', userId);
-        if (uErr?.code === 'PGRST205') {
-          await supabase.from('profiles').update(updatePayload).eq('id', userId);
+        delete updatedUserForDb.rawPassword;
+        delete updatedUserForDb.tempPassword;
+        const dbRow = UserService.buildUserSupabaseRow(updatedUserForDb);
+        await persistRecordToSupabase('users', dbRow, { onConflict: 'id', fallbackTable: 'profiles' });
+        if (nextAuthUid) {
+          memoryStore.users[index].auth_user_id = nextAuthUid;
         }
       }
 
@@ -305,19 +281,16 @@ export class UserController {
         try {
           const authUid = memoryStore.users[index].auth_user_id;
           if (authUid && supabase.auth?.admin?.updateUserById) {
-            await supabase.auth.admin.updateUserById(authUid, { password: newPassword });
+            const { error: authErr } = await supabase.auth.admin.updateUserById(authUid, { password: newPassword });
+            if (authErr) {
+              logger.warn(`[UserController] Auth password update warning for ${userId}: ${authErr.message}`);
+            }
           }
-        } catch {}
-        const { error: uErr } = await supabase
-          .from('users')
-          .update({ password: hashedPassword, updated_at: updatedAt })
-          .eq('id', userId);
-        if (uErr?.code === 'PGRST205') {
-          await supabase
-            .from('profiles')
-            .update({ password: hashedPassword, updated_at: updatedAt })
-            .eq('id', userId);
+        } catch (authErr) {
+          logger.warn(`[UserController] Auth password update exception for ${userId}: ${authErr?.message}`);
         }
+        const dbRow = UserService.buildUserSupabaseRow(memoryStore.users[index]);
+        await persistRecordToSupabase('users', dbRow, { onConflict: 'id', fallbackTable: 'profiles' });
       }
 
       savePersistentStore();

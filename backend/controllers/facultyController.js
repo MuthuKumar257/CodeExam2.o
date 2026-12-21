@@ -1,6 +1,7 @@
 import { UserService } from '../services/userService.js';
 import { memoryStore, supabase, isSupabaseConfigured, persistRecordToSupabase, savePersistentStore } from '../services/supabaseService.js';
 import { sendSuccess, sendPaginated, sendError } from '../utils/response.js';
+import { broadcastDatabaseUpdate } from '../websocket/testSocket.js';
 
 export class FacultyController {
   static async getFaculty(req, res, next) {
@@ -42,13 +43,15 @@ export class FacultyController {
         department,
         institution_id,
       });
+      broadcastDatabaseUpdate({ table: 'users', id: created.id, data: created, action: 'save' });
+      broadcastDatabaseUpdate({ table: 'faculty', id: created.id, data: created, action: 'save' });
       return sendSuccess(res, created, 'Faculty member created.', 201);
     } catch (err) {
-      if (err.errorCode === 'EMAIL_ALREADY_EXISTS') {
-        return sendError(res, err.message, 409, 'EMAIL_ALREADY_EXISTS');
+      if (['EMAIL_ALREADY_EXISTS', 'REGISTER_NUMBER_ALREADY_EXISTS'].includes(err.errorCode)) {
+        return sendError(res, err.message, 409, err.errorCode, req.requestId);
       }
       if (err.errorCode === 'MISSING_FIELDS' || err.errorCode === 'INVALID_EMAIL') {
-        return sendError(res, err.message, 400, err.errorCode);
+        return sendError(res, err.message, 400, err.errorCode, req.requestId);
       }
       next(err);
     }
@@ -56,51 +59,19 @@ export class FacultyController {
 
   static async updateFaculty(req, res, next) {
     try {
-      const index = memoryStore.users.findIndex((u) => u.id === req.params.id && u.role === 'FACULTY');
-      if (index === -1) {
-        return sendError(res, 'Faculty member not found.', 404, 'NOT_FOUND');
-      }
-
-      // If email is being updated, verify it doesn't collide with existing user
-      if (req.body.email) {
-        const normalized = UserService.normalizeEmail(req.body.email);
-        const existing = await UserService.findUserByNormalizedEmail(normalized);
-        if (existing && existing.id !== req.params.id) {
-          return sendError(res, 'This email is already registered to another person.', 409, 'EMAIL_ALREADY_EXISTS');
-        }
-        req.body.email = normalized;
-        req.body.email_normalized = normalized;
-      }
-
-      const {
-        password: _ignorePass,
-        rawPassword: _ignoreRawPass,
-        tempPassword: _ignoreTempPass,
-        ...sanitizedBody
-      } = req.body || {};
-
-      const updated = {
-        ...memoryStore.users[index],
-        ...sanitizedBody,
-        id: req.params.id,
-        role: 'FACULTY',
-        updated_at: new Date().toISOString(),
-      };
-
-      if (isSupabaseConfigured && supabase) {
-        const supabaseRow = UserService.buildUserSupabaseRow(updated);
-        await persistRecordToSupabase('users', supabaseRow, {
-          onConflict: 'id',
-          fallbackTable: 'profiles',
-        });
-      }
-
-      memoryStore.users[index] = updated;
-      savePersistentStore();
-
-      const { password: _, ...safeFaculty } = updated;
+      const safeFaculty = await UserService.updateUser({
+        userId: req.params.id,
+        updates: { ...(req.body || {}), role: 'FACULTY' },
+        actor: req.user,
+        requireStudentRole: false,
+      });
+      broadcastDatabaseUpdate({ table: 'users', id: req.params.id, data: safeFaculty, action: 'save' });
+      broadcastDatabaseUpdate({ table: 'faculty', id: req.params.id, data: safeFaculty, action: 'save' });
       return sendSuccess(res, safeFaculty, 'Faculty updated.');
     } catch (err) {
+      if (err.statusCode && err.errorCode) {
+        return sendError(res, err.message, err.statusCode, err.errorCode, req.requestId);
+      }
       next(err);
     }
   }

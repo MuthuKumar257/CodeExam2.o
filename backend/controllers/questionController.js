@@ -41,20 +41,25 @@ export class QuestionController {
 
       const studentId = req.user?.id;
       const studentEmail = (req.user?.email || '').toLowerCase();
+      const matchesOwner = (recId, recEmail) => {
+        const cleanId = recId !== undefined && recId !== null ? String(recId).trim() : '';
+        if (cleanId) {
+          if (studentId && cleanId === String(studentId)) return true;
+          if (!studentEmail || cleanId.toLowerCase() !== studentEmail) return false;
+        }
+        return Boolean(studentEmail && recEmail && String(recEmail).toLowerCase() === studentEmail);
+      };
+
       const matchingSession = [...memoryStore.sessions]
         .filter((s) =>
           String(s.test_id || s.assessmentId) === String(testId) &&
-          (
-            (studentId && (s.student_id === studentId || s.candidateId === studentId)) ||
-            (studentEmail && (s.student_email?.toLowerCase() === studentEmail || s.candidateEmail?.toLowerCase() === studentEmail))
-          )
+          matchesOwner(s.student_id || s.candidateId, s.student_email || s.candidateEmail)
         )
         .sort((a, b) => new Date(b.updated_at || b.started_at || 0).getTime() - new Date(a.updated_at || a.started_at || 0).getTime())[0];
 
       const matchingAllocation = (memoryStore.allocations || []).find((a) =>
         String(a.assessment_id) === String(testId) &&
-        ((studentId && String(a.student_id) === String(studentId)) ||
-         (studentEmail && a.student_email?.toLowerCase() === studentEmail))
+        matchesOwner(a.student_id, a.student_email)
       );
 
       const allocatedIds =

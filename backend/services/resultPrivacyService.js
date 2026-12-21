@@ -213,13 +213,22 @@ export function matchesStudentIdentity(record, user) {
   const userEmail = String(user.email || '').trim().toLowerCase();
   const userReg = String(user.register_number || user.registerNumber || user.registerNo || '').trim().toLowerCase();
 
-  const recId = record.student_id || record.candidateId || record.studentId;
+  const rawRecId = record.student_id || record.candidateId || record.studentId;
+  const recId = rawRecId !== undefined && rawRecId !== null ? String(rawRecId).trim() : '';
   const recEmail = String(record.student_email || record.candidateEmail || '').trim().toLowerCase();
   const recReg = String(record.candidateRegisterNo || record.register_number || record.registerNumber || '').trim().toLowerCase();
 
-  if (recId && userIds.has(String(recId))) return true;
+  if (recId) {
+    if (userIds.has(recId)) return true;
+    // If the record is explicitly tied to a different concrete user ID (e.g. a deleted
+    // account whose email was later re-registered under a new ID), never bleed history
+    // onto the new account via email or register number matching.
+    const recIdLower = recId.toLowerCase();
+    const recIdIsEmailOrReg = (userEmail && recIdLower === userEmail) || (userReg && recIdLower === userReg);
+    if (!recIdIsEmailOrReg) return false;
+  }
+
   if (userEmail && recEmail && recEmail === userEmail) return true;
-  if (userEmail && recId && String(recId).toLowerCase() === userEmail) return true;
   if (userReg && recReg && recReg === userReg) return true;
   return false;
 }

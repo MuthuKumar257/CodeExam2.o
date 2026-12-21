@@ -267,7 +267,9 @@ export async function syncFromSupabaseOnStartup() {
       if (production) throw userLoad.error;
     } else {
       memoryStore.users = userLoad.rows.map(unpackSupabaseRow);
-      if (!memoryStore.deletedUserIds) memoryStore.deletedUserIds = new Set();
+      // Rebuild deleted tombstones strictly from the authoritative Supabase rows
+      // so stale local db_store.json tombstones never shadow active database records.
+      memoryStore.deletedUserIds = new Set();
       for (const u of memoryStore.users) {
         if (
           u.is_deleted === true ||
@@ -436,15 +438,21 @@ export async function persistRecordToSupabase(table, row, options = {}, client =
     return { skipped: true };
   }
 
-  const { onConflict = 'id', fallbackTable = null } = options;
+  const {
+    onConflict = 'id',
+    fallbackTable = null,
+    mode = 'upsert',
+    allowEmailUpdateOnConflict = false,
+  } = options;
   let currentTable = table;
   let currentRow = { ...row };
   let stripAttempts = 0;
 
   while (true) {
-    const { data, error } = await client
-      .from(currentTable)
-      .upsert(currentRow, { onConflict });
+    const query = mode === 'insert'
+      ? client.from(currentTable).insert(currentRow)
+      : client.from(currentTable).upsert(currentRow, { onConflict });
+    const { data, error } = await query;
 
     if (!error) {
       return { data, table: currentTable };
@@ -471,7 +479,7 @@ export async function persistRecordToSupabase(table, row, options = {}, client =
       continue;
     }
 
-    if (currentTable === 'users' && error.code === '23505' && currentRow.email) {
+    if (allowEmailUpdateOnConflict && currentTable === 'users' && error.code === '23505' && currentRow.email) {
       const { id: _id, ...updatePayload } = currentRow;
       const emailRetry = await client.from('users').update(updatePayload).eq('email', currentRow.email);
       if (!emailRetry.error) {
@@ -482,7 +490,57 @@ export async function persistRecordToSupabase(table, row, options = {}, client =
       throw errObj;
     }
 
-    const dbErr = new Error(`Supabase upsert on "${currentTable}" failed (${error.code || 'DB_ERROR'}): ${error.message}`);
+    const dbErr = new Error(`Supabase ${mode} on "${currentTable}" failed (${error.code || 'DB_ERROR'}): ${error.message}`);
+    dbErr.code = error.code || 'SUPABASE_UPSERT_FAILED';
+    dbErr.statusCode = error.code === '23505' ? 409 : 500;
+    throw dbErr;
+  }
+}
+
+export async function persistRecordsToSupabase(table, rows, options = {}, client = supabase) {
+  if (!client || (!isSupabaseConfigured && client === supabase) || !Array.isArray(rows) || rows.length === 0) {
+    return { skipped: true };
+  }
+
+  const { onConflict = 'id', fallbackTable = null, mode = 'upsert' } = options;
+  let currentTable = table;
+  let currentRows = rows.map((r) => ({ ...r }));
+  let stripAttempts = 0;
+
+  while (true) {
+    const query = mode === 'insert'
+      ? client.from(currentTable).insert(currentRows)
+      : client.from(currentTable).upsert(currentRows, { onConflict });
+    const { data, error } = await query;
+
+    if (!error) {
+      return { data, table: currentTable };
+    }
+
+    if (['PGRST204', '42703'].includes(error.code) && stripAttempts < 10) {
+      stripAttempts += 1;
+      const msg = String(error.message || '');
+      const colMatch =
+        msg.match(/Could not find the '([^']+)' column/i) ||
+        msg.match(/column "([^"]+)" of relation/i);
+      const missingCol = colMatch?.[1];
+      if (missingCol && !['id', 'data'].includes(missingCol) && currentRows.some((r) => missingCol in r)) {
+        currentRows = currentRows.map((r) => {
+          const next = { ...r };
+          delete next[missingCol];
+          return next;
+        });
+        continue;
+      }
+    }
+
+    if (error.code === 'PGRST205' && fallbackTable && currentTable !== fallbackTable) {
+      currentTable = fallbackTable;
+      stripAttempts = 0;
+      continue;
+    }
+
+    const dbErr = new Error(`Supabase batch ${mode} on "${currentTable}" failed (${error.code || 'DB_ERROR'}): ${error.message}`);
     dbErr.code = error.code || 'SUPABASE_UPSERT_FAILED';
     dbErr.statusCode = error.code === '23505' ? 409 : 500;
     throw dbErr;

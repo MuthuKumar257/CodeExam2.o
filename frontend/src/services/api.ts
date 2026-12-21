@@ -1047,3 +1047,23 @@ export async function createUserApi(user: {
   });
 }
 
+export async function updateStudentApi(
+  id: string,
+  updates: Record<string, any>
+): Promise<any> {
+  return request(`/api/students/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(updates),
+  });
+}
+
+export async function updateUserApi(
+  id: string,
+  updates: Record<string, any>
+): Promise<any> {
+  return request(`/api/users/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(updates),
+  });
+}
+
