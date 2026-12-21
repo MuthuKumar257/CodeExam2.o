@@ -257,7 +257,8 @@ function buildSupabaseRow(table, id, data) {
     };
   }
   if (table === 'attempts' || table === 'sessions') {
-    return SessionService.buildSessionPersistenceRow({ ...data, id }, table === 'attempts' ? 'attempts' : 'sessions');
+    const targetCfg = TABLE_CONFIG[table] || TABLE_CONFIG.attempts;
+    return SessionService.buildSessionPersistenceRow({ ...data, id }, targetCfg.supabaseTable || 'attempts');
   }
   return { ...data, id, data, updated_at: new Date().toISOString() };
 }

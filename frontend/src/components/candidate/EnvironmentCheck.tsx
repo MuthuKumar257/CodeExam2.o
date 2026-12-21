@@ -102,9 +102,11 @@ export const EnvironmentCheck: React.FC<EnvironmentCheckProps> = ({
   const requestCameraAndMicPermissions = async () => {
     setPermissionError(null);
     try {
-      // Synchronously request fullscreen on user click gesture if allowed
+      // Request fullscreen only when permitted by assessment settings and an active user gesture
       try {
-        if (document.documentElement.requestFullscreen) {
+        const wantsFullscreen = (safeAssessment.securitySettings as any)?.requireFullscreen !== false;
+        const hasGesture = typeof navigator === 'undefined' || !(navigator as any).userActivation || (navigator as any).userActivation.isActive;
+        if (wantsFullscreen && hasGesture && document.documentElement.requestFullscreen && !document.fullscreenElement) {
           document.documentElement.requestFullscreen().catch(() => {});
         }
       } catch {}

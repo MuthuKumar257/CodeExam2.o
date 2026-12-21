@@ -328,6 +328,46 @@ test('Critical Assessment Submission, Session Identity, Proctoring & Sync Fix', 
     assert.deepEqual(droppedCols, ['hidden_passed_count']);
     assert.equal(pgrstResult.table, 'submissions');
     assert.equal(pgrstResult.data[0].hidden_passed_count, undefined);
+
+    // Stripping >10 PGRST204 columns (including candidate_register_no) succeeds without hitting strip limit
+    const manyMissingCols = [
+      'col1', 'col2', 'col3', 'col4', 'col5', 'col6',
+      'col7', 'col8', 'col9', 'col10', 'col11', 'candidate_register_no',
+    ];
+    let multiCalls = 0;
+    const multiFakeSupabase = {
+      from() {
+        return {
+          async upsert(payload) {
+            multiCalls += 1;
+            const nextMissing = manyMissingCols.find((c) => Object.prototype.hasOwnProperty.call(payload, c));
+            if (nextMissing) {
+              return {
+                data: null,
+                error: { code: 'PGRST204', message: `Could not find the '${nextMissing}' column of 'attempts' in the schema cache` },
+              };
+            }
+            return { data: [payload], error: null };
+          },
+        };
+      },
+    };
+    const multiRow = { id: 'att-pgrst-12', ...Object.fromEntries(manyMissingCols.map((c) => [c, 'val'])) };
+    const multiRes = await persistRecordToSupabase('attempts', multiRow, {}, multiFakeSupabase);
+    assert.equal(multiCalls, 13);
+    assert.equal(multiRes.data[0].candidate_register_no, undefined);
+
+    // Legacy table='sessions' saves succeed via attempts table config
+    const legacySessionsSave = await apiReq(baseUrl, '/api/db/save', {
+      method: 'POST',
+      token: stu1Token,
+      body: {
+        table: 'sessions',
+        id: activeSessionId,
+        data: { assessmentId: 'asm-sync-1', studentId: student1.id, candidateRegisterNo: '710722104101' },
+      },
+    });
+    assert.equal(legacySessionsSave.status, 200);
   });
 
   await t.test('4. Temporary vs explicit session end & idempotent finalization remove live status and block late submits', async () => {

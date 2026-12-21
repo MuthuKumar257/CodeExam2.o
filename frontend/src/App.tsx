@@ -3830,7 +3830,9 @@ export default function App() {
                   onCheckComplete={async (stream, screenStream) => {
                     setCandidateMediaStream(stream || null);
                     setCandidateScreenStream(screenStream || null);
-                    if (document.documentElement.requestFullscreen) {
+                    const wantsFullscreen = activeAssessmentObj?.securitySettings?.requireFullscreen !== false;
+                    const hasGesture = typeof navigator === 'undefined' || !(navigator as any).userActivation || (navigator as any).userActivation.isActive;
+                    if (wantsFullscreen && hasGesture && document.documentElement.requestFullscreen && !document.fullscreenElement) {
                       document.documentElement.requestFullscreen().catch(() => {});
                     }
 
@@ -3934,7 +3936,6 @@ export default function App() {
                         };
                         setSessions((prev) => [...prev.filter((s) => s.id !== newAttempt.id), newAttempt]);
                         await saveAttemptToFirestore(newAttempt).catch(() => {});
-                        await saveSessionToFirestore(newAttempt).catch(() => {});
                       }
                     }
 

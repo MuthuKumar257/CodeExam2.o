@@ -462,7 +462,8 @@ export async function persistRecordToSupabase(table, row, options = {}, client =
       return { data, table: currentTable };
     }
 
-    if (['PGRST204', '42703'].includes(error.code) && stripAttempts < 10) {
+    const maxStripAttempts = Math.max(30, Object.keys(currentRow || {}).length);
+    if (['PGRST204', '42703'].includes(error.code) && stripAttempts < maxStripAttempts) {
       stripAttempts += 1;
       const msg = String(error.message || '');
       const colMatch =
@@ -521,7 +522,8 @@ export async function persistRecordsToSupabase(table, rows, options = {}, client
       return { data, table: currentTable };
     }
 
-    if (['PGRST204', '42703'].includes(error.code) && stripAttempts < 10) {
+    const maxStripAttempts = Math.max(30, Object.keys(currentRow || {}).length);
+    if (['PGRST204', '42703'].includes(error.code) && stripAttempts < maxStripAttempts) {
       stripAttempts += 1;
       const msg = String(error.message || '');
       const colMatch =

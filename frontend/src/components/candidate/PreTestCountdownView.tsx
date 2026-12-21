@@ -43,14 +43,8 @@ export const PreTestCountdownView: React.FC<PreTestCountdownViewProps> = ({
     }
   }, [mediaStream]);
 
-  // Request fullscreen if not already in fullscreen mode
-  useEffect(() => {
-    try {
-      if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
-        document.documentElement.requestFullscreen().catch(() => {});
-      }
-    } catch {}
-  }, []);
+  // Do not auto-invoke requestFullscreen() inside mount useEffect without a user gesture;
+  // fullscreen is initiated synchronously by user click handlers (Start/Resume/Re-enter).
 
   // 30-Second Countdown timer
   useEffect(() => {
