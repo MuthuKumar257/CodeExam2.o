@@ -11,7 +11,14 @@
 
 import { supabase, safeGetSession } from './supabase';
 
-const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+const rawApiBase = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+const API_BASE =
+  typeof window !== 'undefined' &&
+  window.location.protocol === 'https:' &&
+  rawApiBase.startsWith('http://') &&
+  !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(rawApiBase)
+    ? rawApiBase.replace(/^http:\/\//i, 'https://')
+    : rawApiBase;
 
 export type SyncAction = 'UPSERT' | 'DELETE' | 'SYNC_ALL' | 'TEST_PROBE' | 'AUTH_SYNC';
 
@@ -70,6 +77,8 @@ export interface SyncExecutionResult {
     hint?: string | null;
   } | null;
   failureStage?: FailureStage;
+  errorCode?: string;
+  retryAfterMs?: number;
   errorMessage?: string;
   retryAttempt: number;
 }
@@ -580,6 +589,14 @@ class SupabaseSyncLogger {
           clearTimeout(timeoutId);
           logEntry.execution.httpStatus = response.status;
           logEntry.execution.httpStatusText = response.statusText;
+          const retryAfterHdr = response.headers.get('Retry-After');
+          if (retryAfterHdr) {
+            const sec = Number(retryAfterHdr);
+            const targetTs = Number.isFinite(sec) ? sec * 1000 : Date.parse(retryAfterHdr) - Date.now();
+            if (Number.isFinite(targetTs) && targetTs > 0) {
+              logEntry.execution.retryAfterMs = Math.min(targetTs, 60000);
+            }
+          }
 
           const contentType = response.headers.get('content-type') || '';
           const responseStatus = response.status;
@@ -595,6 +612,7 @@ class SupabaseSyncLogger {
               // Check if Supabase returned a PostgREST error
               if (resJson?.supabaseError && !isDelete) {
                 logEntry.execution.failureStage = 'SUPABASE_POSTGREST';
+                logEntry.execution.errorCode = resJson.supabaseError.code || 'SUPABASE_POSTGREST_ERROR';
                 logEntry.execution.errorMessage = `Supabase PostgREST Error [${resJson.supabaseError.code || 'UNKNOWN'}]: ${resJson.supabaseError.message}`;
                 finalError = logEntry.execution.errorMessage;
               } else {
@@ -605,7 +623,10 @@ class SupabaseSyncLogger {
             }
           } else {
             const resJson = contentType.includes('application/json') ? await response.json().catch(() => null) : null;
-            const errMsg = resJson?.message || resJson?.error || response.statusText;
+            const errMsg = resJson?.message || resJson?.error?.message || resJson?.error || response.statusText;
+            const errCode = resJson?.errorCode || resJson?.error?.code;
+            if (errCode) logEntry.execution.errorCode = String(errCode);
+            logEntry.execution.failureStage = 'BACKEND_PROXY';
             logEntry.execution.errorMessage = `Backend responded with HTTP ${response.status}: ${errMsg}`;
             finalError = logEntry.execution.errorMessage;
           }
@@ -613,72 +634,9 @@ class SupabaseSyncLogger {
           // Backend fetch failed (e.g. offline, network disconnected)
         }
 
-        // Direct Supabase PostgREST fallback (ONLY when backend was unreachable due to network disconnect,
-        // not on HTTP responses, and never for admin/RLS-protected tables)
-        const rlsBackendOnlyTables = new Set([
-          'users',
-          'students',
-          'faculty',
-          'classes',
-          'departments',
-          'institutions',
-          'questions',
-          'testcases',
-          'assessments',
-          'tests',
-        ]);
-        const isTransportOffline = !logEntry.execution.httpStatus || logEntry.execution.httpStatus >= 502;
-        if (!backendSuccess && isTransportOffline && supabase && !rlsBackendOnlyTables.has(table)) {
-          let resolvedTable = table;
-          if (table === 'sessions' || table === 'candidate_sessions') {
-            resolvedTable = 'attempts';
-          } else if (table === 'results') {
-            resolvedTable = 'attempts';
-          } else if (table === 'auditLogs') {
-            resolvedTable = 'audit_logs';
-          } else if (table === 'systemSettings' || table === 'facultySettings' || table === 'studentSettings') {
-            resolvedTable = 'institutions';
-          }
-
-          if (action === 'DELETE') {
-            const { error: sbDelErr } = await supabase.from(resolvedTable).delete().eq('id', recordId);
-            if (!sbDelErr || sbDelErr.code === 'PGRST116' || sbDelErr.code === 'PGRST205') {
-              finalSuccess = true;
-              logEntry.execution.status = 'SUCCESS';
-              logEntry.resolvedTable = `${resolvedTable} (direct)`;
-            } else {
-              finalError = sbDelErr.message;
-            }
-          } else {
-            let rowToUpsert: any = {
-              id: recordId,
-              data,
-              updated_at: new Date().toISOString(),
-            };
-            if (table === 'results') {
-              rowToUpsert = {
-                id: `res-${recordId}`,
-                data: { ...data, isResultRecord: true },
-                updated_at: new Date().toISOString(),
-              };
-            } else if (table.includes('Settings') || table.includes('settings')) {
-              rowToUpsert = {
-                id: `setting-${table}`,
-                data: { settingKey: table, data, updatedAt: new Date().toISOString() },
-                updated_at: new Date().toISOString(),
-              };
-            }
-
-            const { error: sbUpErr } = await supabase.from(resolvedTable).upsert(rowToUpsert, { onConflict: 'id' });
-            if (!sbUpErr) {
-              finalSuccess = true;
-              logEntry.execution.status = 'SUCCESS';
-              logEntry.resolvedTable = `${resolvedTable} (direct)`;
-            } else {
-              finalError = sbUpErr.message;
-            }
-          }
-        } else if (backendSuccess) {
+        // Direct Supabase PostgREST fallback is disabled for backend-controlled and RLS-protected tables
+        // (including results, proctoring_events, attempts, sessions, submissions, users, classes).
+        if (backendSuccess) {
           finalSuccess = true;
           logEntry.execution.status = 'SUCCESS';
         }
@@ -691,6 +649,15 @@ class SupabaseSyncLogger {
           logEntry.execution.errorMessage = err.message || 'Network fetch dispatch failed.';
         }
         finalError = logEntry.execution.errorMessage;
+      }
+
+      const httpStatus = Number(logEntry.execution.httpStatus || 0);
+      const pgCode = String(logEntry.execution.supabaseError?.code || logEntry.execution.errorCode || '');
+      const isPermanentFailure =
+        [400, 401, 403, 404, 409, 413, 422].includes(httpStatus) ||
+        /^(PGRST204|PGRST205|22P02|23502|23503|23505|42501|INVALID_SESSION_ID|RESULTS_READ_ONLY|FORBIDDEN)$/i.test(pgCode);
+      if (isPermanentFailure) {
+        break;
       }
 
       if (!finalSuccess && attempt <= maxRetries) {

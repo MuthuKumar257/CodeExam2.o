@@ -478,7 +478,9 @@ let localQuestions: Question[] = loadStorage(STORAGE_KEYS.QUESTIONS, localFallba
   .filter((q) => !LEGACY_DEMO_QUESTION_IDS.has(q.id));
 saveStorage(STORAGE_KEYS.QUESTIONS, localQuestions);
 
-let localSessions: CandidateSession[] = loadStorage(STORAGE_KEYS.SESSIONS, localFallback(INITIAL_SESSIONS)).map(normalizeSessionFields);
+let localSessions: CandidateSession[] = loadStorage(STORAGE_KEYS.SESSIONS, localFallback(INITIAL_SESSIONS))
+  .map(normalizeSessionFields)
+  .filter(isValidFrontendSession);
 let localSubmissions: Submission[] = loadStorage(STORAGE_KEYS.SUBMISSIONS, localFallback(INITIAL_SUBMISSIONS));
 let localResults: Result[] = loadStorage(STORAGE_KEYS.RESULTS, []);
 let localAuditLogs: AuditLog[] = loadStorage(STORAGE_KEYS.AUDIT_LOGS, INITIAL_AUDIT_LOGS);
@@ -648,8 +650,10 @@ try {
         if (action === 'delete') localSessions = localSessions.filter((s) => s.id !== id);
         else if (action === 'clear_all' || action === 'clear') localSessions = [];
         else if (data) {
-          const normalized = (Array.isArray(data) ? data : [data]).map(normalizeSessionFields);
-          localSessions = mergeArraySmart(localSessions, normalized);
+          const normalized = (Array.isArray(data) ? data : [data])
+            .map(normalizeSessionFields)
+            .filter(isValidFrontendSession);
+          localSessions = mergeArraySmart(localSessions.filter(isValidFrontendSession), normalized);
         }
         saveStorage(STORAGE_KEYS.SESSIONS, localSessions);
         notify(listeners.sessions, localSessions);
@@ -748,7 +752,31 @@ export function isAssessmentActive(): boolean {
   return false;
 }
 
-export const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+function resolveFrontendApiBase(): string {
+  const raw = (import.meta.env.VITE_API_URL || '').trim().replace(/\/$/, '');
+  if (!raw || typeof window === 'undefined') return raw;
+  if (
+    window.location.protocol === 'https:' &&
+    raw.startsWith('http://') &&
+    !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(raw)
+  ) {
+    return raw.replace(/^http:\/\//i, 'https://');
+  }
+  return raw;
+}
+
+export const API_BASE = resolveFrontendApiBase();
+
+export function isValidFrontendSession(raw: any): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  const id = String(raw.id || '').trim();
+  if (!id) return false;
+  if (/^(evt-|res-|log-|setting-)/i.test(id)) return false;
+  if (raw.isProctoringEvent || raw.isResultRecord || raw.isAuditLog || raw.isSystemSetting || raw.type === 'PROCTORING_EVENT') {
+    return false;
+  }
+  return true;
+}
 
 export function normalizeSessionFields(raw: any): CandidateSession {
   if (!raw || typeof raw !== 'object') return raw;
@@ -1196,7 +1224,9 @@ export async function fetchModularSessions(): Promise<void> {
     if (!res.ok) return;
     const json = await res.json();
     if (json.success && Array.isArray(json.data)) {
-      const normalizedData = json.data.map(normalizeSessionFields);
+      const normalizedData = json.data
+        .map(normalizeSessionFields)
+        .filter(isValidFrontendSession);
       if (isStudent && cur?.id) {
         const curEmail = (cur.email || '').trim().toLowerCase();
         const studentOnly = normalizedData.filter(
@@ -1336,8 +1366,10 @@ export async function reconcileAllData(): Promise<{ success: boolean; message: s
         if (d.questions) { localQuestions = mergeArraySmart(localQuestions, d.questions); saveStorage(STORAGE_KEYS.QUESTIONS, localQuestions); notify(listeners.questions, localQuestions); }
         if (d.attempts || d.sessions) {
           const rawSess = d.attempts || d.sessions;
-          const normalizedSess = (Array.isArray(rawSess) ? rawSess : [rawSess]).map(normalizeSessionFields);
-          localSessions = mergeArraySmart(localSessions, normalizedSess);
+          const normalizedSess = (Array.isArray(rawSess) ? rawSess : [rawSess])
+            .map(normalizeSessionFields)
+            .filter(isValidFrontendSession);
+          localSessions = mergeArraySmart(localSessions.filter(isValidFrontendSession), normalizedSess);
           saveStorage(STORAGE_KEYS.SESSIONS, localSessions);
           notify(listeners.sessions, localSessions);
           notify(listeners.attempts, localSessions as any);
@@ -2172,8 +2204,30 @@ export async function getAttemptFromFirestore(attemptId: string): Promise<TestAt
   return (found as unknown as TestAttempt) || null;
 }
 
+export function syncLocalSessionCache(sess: CandidateSession): CandidateSession {
+  const cleaned = normalizeSessionFields(cleanObject(sess)) as CandidateSession;
+  if (!isValidFrontendSession(cleaned)) return cleaned;
+  localSessions = deduplicateById([cleaned, ...localSessions.filter((s) => s.id !== cleaned.id)]);
+  saveStorage(STORAGE_KEYS.SESSIONS, localSessions);
+  notify(listeners.sessions, localSessions);
+  notify(listeners.attempts, localSessions as unknown as TestAttempt[]);
+  return cleaned;
+}
+
+export function syncLocalSubmissionCache(sub: Submission): Submission {
+  const cleaned = cleanObject(sub);
+  localSubmissions = deduplicateById([cleaned, ...localSubmissions.filter((s) => s.id !== cleaned.id)]);
+  saveStorage(STORAGE_KEYS.SUBMISSIONS, localSubmissions);
+  notify(listeners.submissions, localSubmissions);
+  return cleaned;
+}
+
 export async function saveAttemptToFirestore(attempt: TestAttempt | CandidateSession): Promise<void> {
   const cleaned = normalizeSessionFields(cleanObject(attempt)) as CandidateSession;
+  if (!isValidFrontendSession(cleaned)) {
+    console.warn('[saveAttemptToFirestore] Blocked non-session record write:', attempt?.id);
+    return;
+  }
   const existing = localSessions.find((s) => s.id === attempt.id);
   const isReset = (attempt as any).isReset || (attempt as any).warningType === 'FALSE_ALARM_CLEARED';
 
@@ -2215,10 +2269,7 @@ export async function saveAttemptToFirestore(attempt: TestAttempt | CandidateSes
   notify(listeners.attempts, localSessions as unknown as TestAttempt[]);
 
   const requirePersistence = isCandidateSessionCompleted(cleaned);
-  await Promise.all([
-    persistToBackend('attempts', attempt.id, cleaned, requirePersistence),
-    persistToBackend('sessions', attempt.id, cleaned, requirePersistence),
-  ]);
+  await persistToBackend('attempts', attempt.id, cleaned, requirePersistence);
 }
 
 export async function saveSessionToFirestore(sess: CandidateSession): Promise<void> {
@@ -2274,12 +2325,12 @@ export function getResultsFromFirestore(): Result[] {
 }
 
 export async function saveResultToFirestore(res: Result): Promise<void> {
+  // Authoritative assessment results are computed and persisted strictly on the backend.
+  // Never enqueue direct frontend writes to /api/db/save for the results table.
   const cleaned = cleanObject(res);
   localResults = deduplicateById([cleaned, ...localResults.filter((r) => r.id !== res.id)]);
   saveStorage(STORAGE_KEYS.RESULTS, localResults);
   notify(listeners.results, localResults);
-
-  persistToBackend('results', res.id, cleaned);
 }
 
 // PROCTORING EVENTS

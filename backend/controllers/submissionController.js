@@ -505,7 +505,19 @@ export class SubmissionController {
         return sendError(res, 'Student ID is required.', 400, 'MISSING_STUDENT_ID');
       }
       if (targetSessionId) {
+        if (!SessionService.isValidSessionId(targetSessionId)) {
+          return sendError(
+            res,
+            'Invalid assessment session identifier. Proctoring event IDs cannot be used as session IDs.',
+            400,
+            'INVALID_SESSION_ID',
+            req.requestId
+          );
+        }
         const session = await SessionService.getSessionById(targetSessionId);
+        if (!session && isStudent) {
+          return sendError(res, 'Assessment session not found.', 404, 'SESSION_NOT_FOUND', req.requestId);
+        }
         if (session) {
           const sessStudentId = session.student_id || session.candidateId || session.studentId;
           const sessTestId = session.test_id || session.assessmentId || session.testId;

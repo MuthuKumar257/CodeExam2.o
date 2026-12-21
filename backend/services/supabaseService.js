@@ -5,6 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { logger } from '../utils/logger.js';
 import { isProduction, assertProductionDatabaseIdentity, logDatabaseStartup } from './databaseSafety.js';
+import { isNonSessionRecord } from '../scripts/audit-corrupted-sessions.js';
 
 dotenv.config();
 
@@ -124,8 +125,9 @@ export const memoryStore = {
   classes: Array.isArray(loadedStore?.classes) ? loadedStore.classes : [],
   departments: Array.isArray(loadedStore?.departments) ? loadedStore.departments : [],
   institutions: Array.isArray(loadedStore?.institutions) ? loadedStore.institutions : [],
-  sessions: Array.isArray(loadedStore?.sessions) ? loadedStore.sessions : [],
+  sessions: Array.isArray(loadedStore?.sessions) ? loadedStore.sessions.filter((s) => !isNonSessionRecord(s).invalid) : [],
   submissions: Array.isArray(loadedStore?.submissions) ? loadedStore.submissions : [],
+  proctoring_events: Array.isArray(loadedStore?.proctoring_events) ? loadedStore.proctoring_events : [],
   allocations: Array.isArray(loadedStore?.allocations) ? loadedStore.allocations : [],
   recordings: Array.isArray(loadedStore?.recordings) ? loadedStore.recordings : [],
   deletedUserIds: new Set(loadedStore?.deletedUserIds || []),
@@ -161,6 +163,7 @@ export function savePersistentStore(immediate = false) {
         institutions: memoryStore.institutions,
         sessions: memoryStore.sessions,
         submissions: memoryStore.submissions,
+        proctoring_events: memoryStore.proctoring_events,
         allocations: memoryStore.allocations,
         recordings: memoryStore.recordings,
         deletedUserIds: Array.from(memoryStore.deletedUserIds || []),
@@ -291,10 +294,10 @@ export async function syncFromSupabaseOnStartup() {
       const mergedSessions = mergeById(
         (attRes.rows || []).map(unpackSupabaseRow),
         (sessRes.rows || []).map(unpackSupabaseRow)
-      );
+      ).filter((row) => !isNonSessionRecord(row).invalid);
       if (mergedSessions.length > 0 || !sessRes.error) {
         memoryStore.sessions = mergedSessions;
-        logger.info(`[StartupSync] Restored ${mergedSessions.length} sessions/attempts from Supabase.`);
+        logger.info(`[StartupSync] Restored ${mergedSessions.length} valid sessions/attempts from Supabase.`);
       }
     }
 
@@ -341,6 +344,7 @@ export async function syncFromSupabaseOnStartup() {
     await Promise.all([
       ...[
         ['student_question_allocations', 'allocations'],
+        ['proctoring_events', 'proctoring_events'],
         ['classes', 'classes'],
         ['departments', 'departments'],
         ['institutions', 'institutions'],

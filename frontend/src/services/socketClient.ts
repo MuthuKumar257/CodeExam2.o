@@ -1,6 +1,19 @@
 import { io, Socket } from 'socket.io-client';
 
-const SOCKET_URL = (import.meta.env.VITE_SOCKET_URL || import.meta.env.VITE_API_URL || '').trim().replace(/\/$/, '');
+function resolveSocketUrl(): string {
+  const raw = (import.meta.env.VITE_SOCKET_URL || import.meta.env.VITE_API_URL || '').trim().replace(/\/$/, '');
+  if (!raw || typeof window === 'undefined') return raw;
+  if (
+    window.location.protocol === 'https:' &&
+    raw.startsWith('http://') &&
+    !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(raw)
+  ) {
+    return raw.replace(/^http:\/\//i, 'https://');
+  }
+  return raw;
+}
+
+const SOCKET_URL = resolveSocketUrl();
 
 // Session-specific socket pool to ensure exactly ONE resilient WebSocket connection per active test session
 const sessionSockets = new Map<string, Socket>();

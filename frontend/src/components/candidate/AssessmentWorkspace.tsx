@@ -47,7 +47,7 @@ import { ProctorCamera } from './ProctorCamera';
 import { storeSessionVideo } from '../../services/videoStorage';
 import { saveAttemptToFirestore } from '../../services/firebase';
 import { getCandidateAssignedQuestions, getQuestionMaxMarks, getAssessmentTotalMaxMarks } from '../../utils/submissionUtils';
-import { setAssessmentActiveState, ensureAuthToken } from '../../services/supabaseDatabase';
+import { API_BASE, setAssessmentActiveState, ensureAuthToken, syncLocalSessionCache } from '../../services/supabaseDatabase';
 import {
   uploadRecordingApi,
   startScreenRecordingApi,
@@ -73,7 +73,7 @@ interface AssessmentWorkspaceProps {
     finalCodeMap?: Record<string, string>,
     finalLanguage?: string,
     finalLanguageMap?: Record<string, string>
-  ) => void | Promise<void>;
+  ) => void | boolean | Promise<void | boolean>;
 }
 
 export interface QuestionStatusItem {
@@ -398,15 +398,13 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     setShowScreenSharePromptModal(false);
     setScreenShareError(null);
 
-    // Official test timer begins now that all access & screen sharing permissions are acquired
-    session.startedAt = new Date().toISOString();
-    session.startTime = new Date().toISOString();
-    setTimeLeftSec((safeAssessment.durationMinutes || 60) * 60);
-    if (!session.startedAt) {
-      session.startedAt = new Date().toISOString();
-      session.startTime = new Date().toISOString();
+    // Initialize start time ONLY if not already set by authoritative session record (do not reset on screen share attach or resume)
+    if (!session.startedAt && !session.startTime) {
+      const nowIso = new Date().toISOString();
+      session.startedAt = nowIso;
+      session.startTime = nowIso;
     }
-    if (session.timeLeftSec === undefined && session.timer === undefined) {
+    if (session.timeLeftSec === undefined && session.timer === undefined && !session.testEndTime && !session.test_end_time) {
       setTimeLeftSec((safeAssessment.durationMinutes || 60) * 60);
     }
 
@@ -689,10 +687,16 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     setMicActive(false);
   };
 
-  // Notifies the monitoring server and updates Firestore.
+  // Notifies the monitoring server and updates cache.
   // CRITICAL: Temporary window hiding, tab switching, re-render or network disconnect must NEVER mark an active test as ENDED!
   const notifySessionDisconnection = (reason: string = 'PAGE_CLOSED') => {
     const nowIso = new Date().toISOString();
+    const syncAuthToken =
+      typeof window !== 'undefined' ? window.localStorage.getItem('codeguard_auth_token') : null;
+    const authHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(syncAuthToken ? { Authorization: `Bearer ${syncAuthToken}` } : {}),
+    };
 
     if (!assessmentEndedRef.current) {
       console.log(`[AssessmentWorkspace] Temporary disconnection notification (${reason}). Test session remains ACTIVE.`);
@@ -704,19 +708,18 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
           state: 'ACTIVE',
           status: 'ACTIVE',
         });
-        if (navigator.sendBeacon) {
-          navigator.sendBeacon(
-            `/api/monitoring/${encodeURIComponent(session.id)}/status`,
-            new Blob([statusPayload], { type: 'application/json' })
-          );
-        } else {
-          fetch(`/api/monitoring/${encodeURIComponent(session.id)}/status`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: statusPayload,
-            keepalive: true,
-          }).catch(() => {});
-        }
+        fetch(`${API_BASE}/api/monitoring/${encodeURIComponent(session.id)}/status`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: statusPayload,
+          keepalive: true,
+        }).catch(() => {});
+        fetch(`${API_BASE}/api/sessions/${encodeURIComponent(session.id)}/end`, {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ reason, explicit: false, endedAt: nowIso }),
+          keepalive: true,
+        }).catch(() => {});
       } catch (e) {}
       return;
     }
@@ -728,19 +731,12 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
         explicit: true,
       });
 
-      if (navigator.sendBeacon) {
-        navigator.sendBeacon(
-          `/api/sessions/${encodeURIComponent(session.id)}/end`,
-          new Blob([endPayload], { type: 'application/json' })
-        );
-      } else {
-        fetch(`/api/sessions/${encodeURIComponent(session.id)}/end`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: endPayload,
-          keepalive: true,
-        }).catch(() => {});
-      }
+      fetch(`${API_BASE}/api/sessions/${encodeURIComponent(session.id)}/end`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: endPayload,
+        keepalive: true,
+      }).catch(() => {});
 
       const statusPayload = JSON.stringify({
         status: 'ENDED',
@@ -759,19 +755,12 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
         },
       });
 
-      if (navigator.sendBeacon) {
-        navigator.sendBeacon(
-          `/api/monitoring/${encodeURIComponent(session.id)}/status`,
-          new Blob([statusPayload], { type: 'application/json' })
-        );
-      } else {
-        fetch(`/api/monitoring/${encodeURIComponent(session.id)}/status`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: statusPayload,
-          keepalive: true,
-        }).catch(() => {});
-      }
+      fetch(`${API_BASE}/api/monitoring/${encodeURIComponent(session.id)}/status`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: statusPayload,
+        keepalive: true,
+      }).catch(() => {});
 
       if (socketRef.current) {
         socketRef.current.emit('candidate_session_ended', {
@@ -789,22 +778,28 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
       }
     } catch (e) {}
 
-    saveAttemptToFirestore({
-      ...session,
-      id: session.id,
-      attemptId: session.id,
-      state: 'ENDED',
-      status: 'ENDED',
-      isActive: false,
-      isLive: false,
-      endedAt: nowIso,
-      cameraActive: false,
-      screenActive: false,
-      connectionStatus: 'DISCONNECTED',
-      timer: timeLeftSec,
-      timeLeftSec: timeLeftSec,
-      updatedAt: nowIso,
-    }).catch(() => {});
+    const currentUpperState = String(session.state || session.status || '').toUpperCase();
+    const alreadyTerminal = ['SUBMITTED', 'AUTO_SUBMITTED', 'TERMINATED_MALPRACTICE', 'DISQUALIFIED', 'EXPIRED'].includes(
+      currentUpperState
+    );
+    if (!alreadyTerminal) {
+      saveAttemptToFirestore({
+        ...session,
+        id: session.id,
+        attemptId: session.id,
+        state: 'ENDED',
+        status: 'ENDED',
+        isActive: false,
+        isLive: false,
+        endedAt: nowIso,
+        cameraActive: false,
+        screenActive: false,
+        connectionStatus: 'DISCONNECTED',
+        timer: timeLeftSec,
+        timeLeftSec: timeLeftSec,
+        updatedAt: nowIso,
+      }).catch(() => {});
+    }
   };
 
   // Idempotent end assessment function
@@ -1335,10 +1330,15 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
 
     const nowIso = new Date().toISOString();
     try {
-      fetch(`/api/sessions/${encodeURIComponent(session.id)}/end`, {
+      const pauseToken = await ensureAuthToken().catch(() => null);
+      const pauseHeaders: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(pauseToken ? { Authorization: `Bearer ${pauseToken}` } : {}),
+      };
+      fetch(`${API_BASE}/api/sessions/${encodeURIComponent(session.id)}/end`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reason: 'TEST_PAUSED', endedAt: nowIso }),
+        headers: pauseHeaders,
+        body: JSON.stringify({ reason: 'TEST_PAUSED', endedAt: nowIso, explicit: false }),
       }).catch(() => {});
 
       const payload = JSON.stringify({
@@ -1358,9 +1358,9 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
         },
       });
 
-      fetch(`/api/monitoring/${encodeURIComponent(session.id)}/status`, {
+      fetch(`${API_BASE}/api/monitoring/${encodeURIComponent(session.id)}/status`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: pauseHeaders,
         body: payload,
       }).catch(() => {});
 
@@ -1457,9 +1457,13 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
         },
       });
 
-      fetch(`/api/monitoring/${encodeURIComponent(session.id)}/status`, {
+      const resumeToken = await ensureAuthToken().catch(() => null);
+      fetch(`${API_BASE}/api/monitoring/${encodeURIComponent(session.id)}/status`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(resumeToken ? { Authorization: `Bearer ${resumeToken}` } : {}),
+        },
         body: payload,
       }).catch(() => {});
 
@@ -1516,6 +1520,7 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
   const [fullscreenGraceSec, setFullscreenGraceSec] = useState<number | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<'CONNECTED' | 'RECONNECTING' | 'DISCONNECTED'>('CONNECTED');
   const serverTimeOffsetRef = useRef<number>(0);
+  const hasAuthoritativeServerTimeRef = useRef<boolean>(false);
   const testEndTimeStr =
     session.testEndTime ||
     session.test_end_time ||
@@ -1528,20 +1533,39 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     timeLeftSecRef.current = timeLeftSec;
   }, [timeLeftSec]);
 
-  // Synchronize server time offset on mount
-  useEffect(() => {
-    fetch('/api/server-time')
+  const syncServerClock = () => {
+    fetch(`${API_BASE}/api/server-time`)
       .then((res) => res.json())
-      .then((data) => {
-        if (data?.serverTime) {
-          const sTime = typeof data.serverTime === 'number' ? data.serverTime : new Date(data.serverTime).getTime();
-          serverTimeOffsetRef.current = sTime - Date.now();
-          console.log(`[AssessmentWorkspace] Server time synchronized. Offset: ${serverTimeOffsetRef.current}ms`);
+      .then((payload) => {
+        const sVal = payload?.data?.serverTime || payload?.serverTime;
+        if (sVal) {
+          const sTime = typeof sVal === 'number' ? sVal : new Date(sVal).getTime();
+          if (Number.isFinite(sTime)) {
+            serverTimeOffsetRef.current = sTime - Date.now();
+            hasAuthoritativeServerTimeRef.current = true;
+          }
         }
       })
       .catch((err) => {
         console.warn('[AssessmentWorkspace] Server time fetch fallback:', err);
       });
+  };
+
+  // Synchronize server time offset on mount and BFCache restore (pageshow)
+  useEffect(() => {
+    syncServerClock();
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        syncServerClock();
+        if (!assessmentEndedRef.current && socketRef.current && !socketRef.current.connected) {
+          try {
+            socketRef.current.connect();
+          } catch {}
+        }
+      }
+    };
+    window.addEventListener('pageshow', handlePageShow);
+    return () => window.removeEventListener('pageshow', handlePageShow);
   }, []);
 
   // Dedicated WebSocket session connection lifecycle (one connection per active session)
@@ -1555,18 +1579,28 @@ export const AssessmentWorkspace: React.FC<AssessmentWorkspaceProps> = ({
     };
 
     const handleDisconnect = (reason: string) => {
+      if (assessmentEndedRef.current) {
+        setConnectionStatus('DISCONNECTED');
+        return;
+      }
       console.warn(`[WebSocket] Disconnected for session ${session.id} (${reason}). Test session remains ACTIVE.`);
       setConnectionStatus('RECONNECTING');
     };
 
     const handleConnectError = (error: any) => {
+      if (assessmentEndedRef.current) return;
       console.warn(`[WebSocket] Connection error for session ${session.id}:`, error?.message || error);
       setConnectionStatus('RECONNECTING');
     };
 
     const handleReconnect = () => {
+      if (assessmentEndedRef.current) {
+        closeSessionSocket(session.id);
+        return;
+      }
       console.log(`[WebSocket] Reconnected for session ${session.id}`);
       setConnectionStatus('CONNECTED');
+      syncServerClock();
     };
 
     socket.on('connect', handleConnect);
@@ -2212,11 +2246,9 @@ fn main() {
       console.warn('Error finalizing screen recording on finish:', err);
     }
 
-    // 3. Guaranteed instant completion of assessment with code map & language map
+    // 3. Guaranteed completion of assessment only when confirmed by backend/DB
     try {
-      cleanupAssessmentResources();
-      closeSessionSocket(session.id);
-      await onFinishAssessment(
+      const confirmed = await onFinishAssessment(
         reason,
         videoUrl,
         warningsCountRef.current,
@@ -2224,20 +2256,23 @@ fn main() {
         selectedLanguage,
         mergedLanguageMap
       );
+      if (confirmed === false) {
+        assessmentEndedRef.current = false;
+        setInfoToast({
+          message: 'Submission could not be saved to the server. Your source code is preserved — please retry submitting.',
+          type: 'warning',
+        });
+        return;
+      }
+      cleanupAssessmentResources();
+      closeSessionSocket(session.id);
     } catch (finishErr) {
       console.error('Error during onFinishAssessment:', finishErr);
-      try {
-        await onFinishAssessment(
-          reason || 'Submitted (Recovered)',
-          videoUrl,
-          warningsCountRef.current,
-          mergedCodeMap,
-          selectedLanguage,
-          mergedLanguageMap
-        );
-      } catch (fallbackErr) {
-        console.error('Fallback onFinishAssessment error:', fallbackErr);
-      }
+      assessmentEndedRef.current = false;
+      setInfoToast({
+        message: 'Submission encountered a server error. Your source code is preserved — please retry submitting.',
+        type: 'warning',
+      });
     } finally {
       setIsSubmitting(false);
     }
@@ -2249,14 +2284,16 @@ fn main() {
 
     const tick = () => {
       const endMs = new Date(testEndTimeRef.current).getTime();
+      if (!Number.isFinite(endMs)) return;
       const currentServerTime = Date.now() + serverTimeOffsetRef.current;
       const remaining = Math.max(0, Math.floor((endMs - currentServerTime) / 1000));
       setTimeLeftSec(remaining);
       timeLeftSecRef.current = remaining;
 
-      // The display may reach 00:00 slightly early because it is floored. Only
-      // request finalization once the synchronized server clock reaches the deadline.
-      if (remaining === 0 && currentServerTime >= endMs && !assessmentEndedRef.current) {
+      // Only trigger deadline expiry once authoritative server time has synced (or after 5s offline grace)
+      const deadlineVerified =
+        hasAuthoritativeServerTimeRef.current || Date.now() - mountTimeRef.current >= 5000;
+      if (remaining === 0 && currentServerTime >= endMs && deadlineVerified && !assessmentEndedRef.current) {
         console.log('[AssessmentWorkspace] Server test end time reached. Requesting finalization.');
         syncAllCodeAndFinish('Time Expired');
       }
@@ -2296,7 +2333,7 @@ fn main() {
         if (!appToken && typeof window !== 'undefined') {
           appToken = window.localStorage.getItem('codeguard_auth_token');
         }
-        const res = await fetch(`/api/sessions/${encodeURIComponent(session.id)}/heartbeat`, {
+        const res = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(session.id)}/heartbeat`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -2318,14 +2355,28 @@ fn main() {
           consecutiveAuthFailuresRef.current = 0;
           const payload = await res.json().catch(() => null);
           const data = payload?.data || payload;
-          if (data?.serverTime) {
-            const sTime = typeof data.serverTime === 'number' ? data.serverTime : new Date(data.serverTime).getTime();
-            serverTimeOffsetRef.current = sTime - Date.now();
+          const sVal = data?.serverTime || data?.server_time;
+          if (sVal) {
+            const sTime = typeof sVal === 'number' ? sVal : new Date(sVal).getTime();
+            if (Number.isFinite(sTime)) {
+              serverTimeOffsetRef.current = sTime - Date.now();
+              hasAuthoritativeServerTimeRef.current = true;
+            }
+          }
+          const serverEnd = data?.testEndTime || data?.test_end_time;
+          if (serverEnd && Number.isFinite(new Date(serverEnd).getTime())) {
+            testEndTimeRef.current = serverEnd;
+            hasAuthoritativeServerTimeRef.current = true;
           }
           const remainingSeconds = data?.remainingSec ?? data?.remaining_seconds;
           if (typeof remainingSeconds === 'number') {
             setTimeLeftSec(remainingSeconds);
             timeLeftSecRef.current = remainingSeconds;
+            if (!serverEnd) {
+              const currentServerMs = Date.now() + serverTimeOffsetRef.current;
+              testEndTimeRef.current = new Date(currentServerMs + remainingSeconds * 1000).toISOString();
+            }
+            hasAuthoritativeServerTimeRef.current = true;
           }
           // Server confirmed absolute test expiration!
           if (data?.isExpired === true && !assessmentEndedRef.current) {
@@ -2710,8 +2761,8 @@ fn main() {
       const updatedLangMap = { ...languageMap, [currentQuestion.id]: activeQuesLang };
       setLanguageMap(updatedLangMap);
 
-      // Persist submitted code, evaluated scores, per-question language map and statuses to attempt while explicitly KEEPING live feed active!
-      saveAttemptToFirestore({
+      // Synchronize local session cache; /api/code/submit already persisted submission and attempt on backend.
+      syncLocalSessionCache({
         ...session,
         id: session.id,
         attemptId: session.id,
@@ -2732,7 +2783,7 @@ fn main() {
         cameraActive: cameraActive,
         screenActive: Boolean(screenStreamRef.current) || isScreenRecordingActive,
         updatedAt: new Date().toISOString(),
-      }).catch(() => {});
+      });
     } catch (err: any) {
       updateRunResult(currentQuestion.id, {
         status: 'Runtime Error',
@@ -3436,6 +3487,7 @@ fn main() {
               const totalCount = runResult.totalTestCases ?? resolvedAllTestCases.length;
               const passedCount = resolvedAllTestCases.filter(tc => tc.passed).length;
               const failedCount = totalCount - passedCount;
+              const isPendingResultPublication = runResult.status === 'Submitted';
               const isAccepted = runResult.status === 'Accepted' && passedCount === totalCount && totalCount > 0;
 
               const filteredCases = resolvedAllTestCases.filter(tc => {
@@ -3454,32 +3506,44 @@ fn main() {
                   <div className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
                     isAccepted
                       ? 'bg-emerald-950/40 border-emerald-500/50 text-emerald-300'
+                      : isPendingResultPublication
+                      ? 'bg-indigo-950/40 border-indigo-500/50 text-indigo-200'
                       : 'bg-rose-950/40 border-rose-500/50 text-rose-300'
                   }`}>
                     <div className="flex items-center space-x-3">
                       <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border ${
                         isAccepted
                           ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-400'
+                          : isPendingResultPublication
+                          ? 'bg-indigo-500/20 border-indigo-500/40 text-indigo-400'
                           : 'bg-rose-500/20 border-rose-500/40 text-rose-400'
                       }`}>
-                        {isAccepted ? <CheckCircle2 className="w-6 h-6" /> : <XCircle className="w-6 h-6" />}
+                        {isAccepted || isPendingResultPublication ? <CheckCircle2 className="w-6 h-6" /> : <XCircle className="w-6 h-6" />}
                       </div>
                       <div>
                         <div className="flex items-center gap-2">
                           <span className="font-sans font-black text-sm uppercase tracking-wide">
-                            {isAccepted ? 'ACCEPTED (ALL TEST CASES PASSED)' : (runResult.status ? runResult.status.toUpperCase() : 'WRONG ANSWER')}
+                            {isAccepted
+                              ? 'ACCEPTED (ALL TEST CASES PASSED)'
+                              : isPendingResultPublication
+                              ? 'ANSWER SUBMITTED (RESULTS PENDING RELEASE)'
+                              : (runResult.status ? runResult.status.toUpperCase() : 'WRONG ANSWER')}
                           </span>
                           <span className={`px-2 py-0.5 rounded text-[10px] font-bold font-sans ${
                             isAccepted
                               ? 'bg-emerald-500/30 text-emerald-200 border border-emerald-400/40'
+                              : isPendingResultPublication
+                              ? 'bg-indigo-500/30 text-indigo-200 border border-indigo-400/40'
                               : 'bg-rose-500/30 text-rose-200 border border-rose-400/40'
                           }`}>
-                            {isAccepted ? 'PASS' : 'FAIL'}
+                            {isAccepted ? 'PASS' : isPendingResultPublication ? 'SUBMITTED' : 'FAIL'}
                           </span>
                         </div>
                         <p className="text-xs font-sans text-slate-300 mt-0.5">
                           {isAccepted
                             ? `All ${passedCount} of ${totalCount} test cases evaluated successfully with matching outputs.`
+                            : isPendingResultPublication
+                            ? 'Your answer has been evaluated and saved on the server. Detailed scores and test case results will be visible once published.'
                             : `${passedCount} of ${totalCount} test cases passed (${failedCount} failed). Review results below.`}
                         </p>
                       </div>

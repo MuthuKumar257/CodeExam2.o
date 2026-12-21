@@ -110,6 +110,9 @@ import {
   saveStudentSettingsToFirestore,
   saveSessionToFirestore,
   saveAttemptToFirestore,
+  syncLocalSessionCache,
+  syncLocalSubmissionCache,
+  isValidFrontendSession,
   getSubmissionsFromFirestore,
   subscribeAttempts,
   subscribeResults,
@@ -604,8 +607,10 @@ export default function App() {
     });
 
     socket.on('proctoring_event', (data: { event: ProctoringEvent; session: CandidateSession }) => {
+      if (!data?.session || !isValidFrontendSession(data.session)) return;
+      const normalized = normalizeSessionFields(data.session);
       setSessions((prev) =>
-        prev.map((s) => (s.id === data.session.id ? data.session : s))
+        prev.map((s) => (s.id === normalized.id ? { ...s, ...normalized } : s))
       );
     });
 
@@ -1760,20 +1765,21 @@ export default function App() {
         return;
       }
 
-      // Notify server endpoint to execute backend auto-submit
-      fetch(`/api/assessments/${targetAsm.id}/close-and-submit-attended`, {
+      // Notify server endpoint to execute backend auto-submit with real auth token
+      const adminToken = await ensureAuthToken().catch(() => null);
+      fetch(`${API_BASE}/api/assessments/${encodeURIComponent(targetAsm.id)}/close-and-submit-attended`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer token`,
-          'X-User-Id': currentUser?.id || 'admin',
-          'X-User-Role': currentUser?.role || 'FACULTY',
+          ...(adminToken ? { Authorization: `Bearer ${adminToken}` } : {}),
+          ...(currentUser?.id ? { 'X-User-Id': currentUser.id, 'X-User-Role': currentUser.role || 'FACULTY' } : {}),
         },
         body: JSON.stringify({ reason }),
       }).catch(() => {});
 
       // Find all attended sessions for this assessment that aren't finalized yet
       const attendedSessions = sessions.filter((s) => {
+        if (!isValidFrontendSession(s)) return false;
         if (s.assessmentId !== targetAsm.id) return false;
         const st = (s.state || (s as any).submissionStatus || '').toUpperCase();
         const isFinished =
@@ -1825,7 +1831,7 @@ export default function App() {
                 ...(currentUser?.id ? { 'X-User-Id': currentUser.id, 'X-User-Role': currentUser.role || 'FACULTY' } : {}),
                 ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
               };
-              const submitRes = await fetch('/api/code/submit', {
+              const submitRes = await fetch(`${API_BASE}/api/code/submit`, {
                 method: 'POST',
                 headers,
                 body: JSON.stringify({
@@ -1858,7 +1864,7 @@ export default function App() {
                   maxScore: Number(submitData.maxScore ?? submitData.submission.max_score ?? getQuestionMaxMarks(q, targetAsm)),
                 };
                 setSubmissions((prev) => [serverSub, ...prev.filter((item) => item.id !== serverSub.id)]);
-                await saveSubmissionToFirestore(serverSub);
+                syncLocalSubmissionCache(serverSub);
                 existingSubsForSession.unshift(serverSub);
               }
             } catch (evalErr) {
@@ -1909,7 +1915,6 @@ export default function App() {
         setSessions((prev) =>
           prev.map((s) => (s.id === updatedSession.id ? updatedSession : s))
         );
-        await saveSessionToFirestore(updatedSession);
         await saveAttemptToFirestore(updatedSession);
 
         const newResult: Result = {
@@ -1934,7 +1939,6 @@ export default function App() {
         };
 
         setResults((prev) => [newResult, ...prev.filter((r) => r.id !== newResult.id)]);
-        await saveResultToFirestore(newResult);
       }
     } catch (e) {
       console.error('[autoSubmitAttendedSessionsForClosedTest] Error:', e);
@@ -2015,9 +2019,12 @@ export default function App() {
   const handleLogProctoringEvent = async (type: string, metadata?: Record<string, any>) => {
     if (!currentUser) return;
     const activeSession =
-      (activeCandidateSessionId ? sessions.find((s) => s.id === activeCandidateSessionId) : null) ||
+      (activeCandidateSessionId
+        ? sessions.find((s) => isValidFrontendSession(s) && s.id === activeCandidateSessionId)
+        : null) ||
       sessions.find(
         (s) =>
+          isValidFrontendSession(s) &&
           s.assessmentId === activeCandidateAssessmentId &&
           (s.candidateId === currentUser.id || (s as any).studentId === currentUser.id || s.candidateEmail === currentUser.email)
       );
@@ -2037,7 +2044,7 @@ export default function App() {
         metadata,
       };
 
-      // Save to Firestore proctoringEvents collection
+      // Save to proctoring_events store (never attempts/sessions)
       await saveProctoringEventToFirestore(pEvent);
 
       if (metadata?.warningsCount !== undefined) {
@@ -2046,10 +2053,14 @@ export default function App() {
         );
       }
 
-      // Also notify backend socket / API
-      fetch('/api/proctoring/events', {
+      // Also notify backend proctoring endpoint with real auth token
+      const proctorToken = await ensureAuthToken().catch(() => null);
+      fetch(`${API_BASE}/api/proctoring/events`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer token` },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(proctorToken ? { Authorization: `Bearer ${proctorToken}` } : {}),
+        },
         body: JSON.stringify({
           sessionId: activeSession.id,
           assessmentId: activeCandidateAssessmentId,
@@ -2121,29 +2132,29 @@ export default function App() {
     }
 
     if (data.submission) {
-      setSubmissions((prev) => [data.submission, ...prev.filter((s) => s.id !== data.submission.id)]);
-      await saveSubmissionToFirestore(data.submission).catch((error) => {
-        console.warn('Submission was evaluated by the API, but local persistence failed:', error);
-      });
+      const syncedSub = syncLocalSubmissionCache(data.submission);
+      setSubmissions((prev) => [syncedSub, ...prev.filter((s) => s.id !== syncedSub.id)]);
     }
-    if (data.session) {
-      setSessions((prev) => prev.map((s) => (s.id === data.session.id ? { ...s, ...data.session } : s)));
-      await saveSessionToFirestore(data.session).catch((error) => {
-        console.warn('Submission session synchronization failed:', error);
-      });
+    if (data.session && isValidFrontendSession(data.session)) {
+      const syncedSess = syncLocalSessionCache(data.session);
+      setSessions((prev) => prev.map((s) => (s.id === syncedSess.id ? { ...s, ...syncedSess } : s)));
     }
     return data.execResult;
   };
 
-  // Review status update -> Firestore
-  const handleUpdateEventStatus = (
+  // Review status update -> Backend proctoring review endpoint
+  const handleUpdateEventStatus = async (
     eventId: string,
     status: 'REVIEWED' | 'NEEDS_INVESTIGATION' | 'FALSE_POSITIVE',
     notes?: string
   ) => {
-    fetch(`/api/proctoring/events/${eventId}/review`, {
+    const authToken = await ensureAuthToken().catch(() => null);
+    fetch(`${API_BASE}/api/proctoring/events/${encodeURIComponent(eventId)}/review`, {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer token` },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+      },
       body: JSON.stringify({ reviewStatus: status, notes }),
     }).catch(() => {});
   };
@@ -2508,18 +2519,14 @@ export default function App() {
         startTime: authoritativeAttempt?.start_time || authoritativeAttempt?.started_at,
       };
 
-      // Update local state immediately so activeCandidateSession resolves correctly
+      // Update local session state immediately after server confirmation
+      syncLocalSessionCache(newAttempt);
       setSessions((prev) => [...prev.filter((s) => s.id !== newAttemptId), newAttempt]);
-
-      await saveAttemptToFirestore(newAttempt).catch((err) =>
-        console.warn('[App] Firestore attempt init error:', err)
-      );
-      await saveSessionToFirestore(newAttempt).catch(() => {});
     }
     setCandidateStage('CHECK');
   };
 
-  // Finish Assessment -> Firestore Result & Session finalization
+  // Finish Assessment -> Authoritative Backend Result & Session finalization
   const handleFinishAssessment = async (
     reason?: string,
     proctoringVideoUrl?: string,
@@ -2527,16 +2534,16 @@ export default function App() {
     finalCodeMap?: Record<string, string>,
     finalLanguage?: string,
     finalLanguageMap?: Record<string, string>
-  ) => {
+  ): Promise<boolean> => {
     if (document.fullscreenElement) {
       document.exitFullscreen().catch(() => {});
     }
     if (!currentUser) {
       setCandidateStage('FINISHED');
-      return;
+      return true;
     }
     if (isSubmittingAssessmentRef.current) {
-      return;
+      return false;
     }
     isSubmittingAssessmentRef.current = true;
 
@@ -2682,8 +2689,8 @@ export default function App() {
               };
 
               currentSubmissions.unshift(autoSub);
+              syncLocalSubmissionCache(autoSub);
               setSubmissions((prev) => [autoSub, ...prev.filter((s) => s.id !== autoSub.id)]);
-              await saveSubmissionToFirestore(autoSub);
               existingSubmittedQIds.add(q.id);
             } catch (evalErr) {
               console.warn('[handleFinishAssessment] Error evaluating submitted code for question:', q.id, evalErr);
@@ -2826,18 +2833,23 @@ export default function App() {
           }
         }
 
-        // 2. Save final attempt/session record persistently (required write)
+        // 2. Synchronize local session cache or fallback persist attempt when backend submit endpoint failed
         let dbSaveSucceeded = false;
-        try {
-          await saveAttemptToFirestore(updatedSession);
+        if (backendSubmitSucceeded) {
+          updatedSession = syncLocalSessionCache(updatedSession);
           dbSaveSucceeded = true;
-        } catch (err) {
-          console.warn('[handleFinishAssessment] Persistent attempt save warning:', err);
+        } else {
+          try {
+            await saveAttemptToFirestore(updatedSession);
+            dbSaveSucceeded = true;
+          } catch (err) {
+            console.warn('[handleFinishAssessment] Persistent attempt save warning:', err);
+          }
         }
 
         if (!backendSubmitSucceeded && !dbSaveSucceeded) {
-          alert('Submission could not be saved to the server due to a connection issue. Please check your connection and retry submitting.');
-          return;
+          alert('Submission could not be saved to the server due to a connection issue. Your code is preserved — please retry submitting.');
+          return false;
         }
 
         // Update local session state immediately after server confirmation
@@ -2847,7 +2859,7 @@ export default function App() {
             : [...prev, updatedSession]
         );
 
-        // 3. Save result record
+        // Update local React results cache; authoritative result record is generated strictly by the backend
         const newResult: Result = {
           id: `res-${activeSession.id}`,
           sessionId: activeSession.id,
@@ -2871,18 +2883,16 @@ export default function App() {
           submittedAt: nowIso,
         };
 
-        try {
-          await saveResultToFirestore(newResult);
-          setResults((prev) => [newResult, ...prev.filter((r) => r.id !== newResult.id)]);
-        } catch (err) {
-          console.warn('[handleFinishAssessment] Result save warning:', err);
-        }
+        setResults((prev) => [newResult, ...prev.filter((r) => r.id !== newResult.id)]);
       }
       setAssessmentActiveState(false);
       await Promise.allSettled([fetchModularSessions(), fetchModularSubmissions()]);
       setCandidateStage('FINISHED');
+      return true;
     } catch (err) {
       console.error('[handleFinishAssessment] Global error during assessment submission:', err);
+      alert('Submission failed due to an unexpected error. Your code is preserved — please retry submitting.');
+      return false;
     } finally {
       isSubmittingAssessmentRef.current = false;
     }
@@ -3040,10 +3050,22 @@ export default function App() {
 
   const rawActiveAsm = assessments.find((a) => a.id === activeCandidateAssessmentId) || assessments[0] || defaultAssessment;
   const candidateMatchingSessions = currentUser
-    ? sessions.filter((s) => s.assessmentId === activeCandidateAssessmentId && (s.candidateId === currentUser.id || (s as any).studentId === currentUser.id))
+    ? sessions.filter(
+        (s) =>
+          isValidFrontendSession(s) &&
+          s.assessmentId === activeCandidateAssessmentId &&
+          (s.candidateId === currentUser.id || (s as any).studentId === currentUser.id)
+      )
     : [];
   const resolvedCandidateSessionForHydration =
-    (activeCandidateSessionId ? sessions.find((s) => s.id === activeCandidateSessionId && (s.candidateId === currentUser?.id || (s as any).studentId === currentUser?.id)) : null) ||
+    (activeCandidateSessionId
+      ? sessions.find(
+          (s) =>
+            isValidFrontendSession(s) &&
+            s.id === activeCandidateSessionId &&
+            (s.candidateId === currentUser?.id || (s as any).studentId === currentUser?.id)
+        )
+      : null) ||
     candidateMatchingSessions.find((s) => s.state === 'ACTIVE') ||
     (candidateMatchingSessions.length > 0 ? candidateMatchingSessions[candidateMatchingSessions.length - 1] : null);
   const hydratedAsm = hydrateAssessmentQuestions(rawActiveAsm, resolvedCandidateSessionForHydration);

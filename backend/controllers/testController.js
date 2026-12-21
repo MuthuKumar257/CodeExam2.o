@@ -148,6 +148,9 @@ export class TestController {
       if (!sessionId) {
         return sendError(res, 'Session ID is required to submit test.', 400, 'MISSING_SESSION_ID');
       }
+      if (!SessionService.isValidSessionId(sessionId)) {
+        return sendError(res, 'Invalid assessment session ID.', 400, 'INVALID_SESSION_ID', req.requestId);
+      }
 
       const existing = await SessionService.getSessionById(sessionId);
       if (!existing) {
@@ -220,6 +223,9 @@ export class TestController {
     try {
       const sessionId = req.body.session_id || req.body.sessionId;
       if (!sessionId) return sendError(res, 'Session ID is required.', 400, 'MISSING_SESSION_ID');
+      if (!SessionService.isValidSessionId(sessionId)) {
+        return sendError(res, 'Invalid assessment session ID.', 400, 'INVALID_SESSION_ID', req.requestId);
+      }
       const session = await SessionService.getSessionById(sessionId);
       if (!session || String(session.test_id || session.assessmentId || '') !== String(req.params.id)) {
         return sendError(res, 'Session not found.', 404, 'SESSION_NOT_FOUND');
@@ -249,6 +255,9 @@ export class TestController {
     try {
       const sessionId = req.body.session_id || req.body.sessionId;
       if (!sessionId) return sendError(res, 'Session ID is required.', 400, 'MISSING_SESSION_ID');
+      if (!SessionService.isValidSessionId(sessionId)) {
+        return sendError(res, 'Invalid assessment session ID.', 400, 'INVALID_SESSION_ID', req.requestId);
+      }
       const session = await SessionService.getSessionById(sessionId);
       if (!session || String(session.test_id || session.assessmentId || '') !== String(req.params.id)) {
         return sendError(res, 'Session not found.', 404, 'SESSION_NOT_FOUND');
@@ -284,6 +293,9 @@ export class TestController {
       const reason = req.body.reason || 'Terminated by proctor/administrator';
       if (!sessionId) {
         return sendError(res, 'Session ID is required.', 400, 'MISSING_SESSION_ID');
+      }
+      if (!SessionService.isValidSessionId(sessionId)) {
+        return sendError(res, 'Invalid assessment session ID.', 400, 'INVALID_SESSION_ID', req.requestId);
       }
       const session = await SessionService.terminateSession(sessionId, reason);
       if (!session) {

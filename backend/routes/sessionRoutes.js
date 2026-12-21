@@ -12,6 +12,7 @@ router.get('/:id', authenticate, SessionController.getSessionById);
 router.put('/:id/heartbeat', authenticate, SessionController.recordHeartbeat);
 router.post('/:id/heartbeat', authenticate, SessionController.recordHeartbeat); // Support POST as well
 router.post('/:id/submit', authenticate, SessionController.submitSession);
+router.post('/:id/end', authenticate, SessionController.endSession);
 router.post('/:id/terminate', authenticate, SessionController.terminateSession);
 
 export default router;

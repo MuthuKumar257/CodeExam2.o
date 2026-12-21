@@ -10,6 +10,7 @@ import { logger } from '../utils/logger.js';
 import { getAuthoritativeAssessmentMaxMarks, getAuthoritativeQuestionMaxMarks, roundMarks } from './scoringService.js';
 import { allocateQuestionsForStudent } from './allocationService.js';
 import { sanitizeQuestionForRole } from './questionService.js';
+import { isNonSessionRecord } from '../scripts/audit-corrupted-sessions.js';
 
 const GRACE_PERIOD_MS = 0;
 const inFlightSessionStarts = new Map();
@@ -75,6 +76,12 @@ function computeAuthoritativeSessionScore(session, test) {
 }
 
 export class SessionService {
+  static isValidSessionId(sessionId) {
+    const id = String(sessionId || '').trim();
+    if (!id) return false;
+    return !/^(evt-|res-|log-|setting-)/i.test(id);
+  }
+
   static getServerTime() {
     return new Date();
   }
@@ -272,6 +279,12 @@ export class SessionService {
   }
 
   static async persistSessionState(rawSession) {
+    if (!this.isValidSessionId(rawSession?.id) || rawSession?.isProctoringEvent || rawSession?.isResultRecord || rawSession?.isAuditLog) {
+      const err = new Error('Refusing to persist a non-session record into attempts/sessions.');
+      err.statusCode = 400;
+      err.errorCode = 'INVALID_SESSION_ID';
+      throw err;
+    }
     const normalized = this.normalizeSessionRecord(rawSession);
     const idx = memoryStore.sessions.findIndex((s) => String(s.id) === String(normalized.id));
     if (idx === -1) {
@@ -282,18 +295,18 @@ export class SessionService {
 
     if (isSupabaseConfigured && supabase) {
       await persistRecordToSupabase(
-        'sessions',
-        this.buildSessionPersistenceRow(normalized, 'sessions'),
-        { onConflict: 'id' }
+        'attempts',
+        this.buildSessionPersistenceRow(normalized, 'attempts'),
+        { onConflict: 'id', fallbackTable: 'sessions' }
       );
       try {
         await persistRecordToSupabase(
-          'attempts',
-          this.buildSessionPersistenceRow(normalized, 'attempts'),
+          'sessions',
+          this.buildSessionPersistenceRow(normalized, 'sessions'),
           { onConflict: 'id' }
         );
-      } catch (attErr) {
-        logger.warn(`[SessionService] Secondary attempts table sync notice (${normalized.id}): ${attErr?.message}`);
+      } catch (sessErr) {
+        logger.warn(`[SessionService] Secondary sessions table sync notice (${normalized.id}): ${sessErr?.message}`);
       }
     }
 
@@ -314,12 +327,13 @@ export class SessionService {
     if (!isSupabaseConfigured || !supabase) return;
     const normalizedEmail = (studentEmail || '').trim().toLowerCase();
     const candidateRows = [];
-    for (const tableName of ['sessions', 'attempts']) {
+      for (const tableName of ['sessions', 'attempts']) {
       try {
         const colName = tableName === 'attempts' ? 'assessment_id' : 'test_id';
         const { data } = await supabase.from(tableName).select('*').eq(colName, testId);
         if (Array.isArray(data)) {
           for (const row of data) {
+            if (isNonSessionRecord(row).invalid) continue;
             const norm = this.normalizeSessionRecord(row);
             if (this.matchesStudentSession(norm, testId, studentId, normalizedEmail)) {
               candidateRows.push(norm);
@@ -358,12 +372,13 @@ export class SessionService {
   }
 
   static async getSessionById(sessionId) {
-    let session = memoryStore.sessions.find((s) => s.id === sessionId);
+    if (!this.isValidSessionId(sessionId)) return null;
+    let session = memoryStore.sessions.find((s) => s.id === sessionId && !isNonSessionRecord(s).invalid);
     if (!session && isSupabaseConfigured && supabase) {
-      for (const tableName of ['sessions', 'attempts']) {
+      for (const tableName of ['attempts', 'sessions']) {
         try {
           const { data, error } = await supabase.from(tableName).select('*').eq('id', sessionId).maybeSingle();
-          if (!error && data) {
+          if (!error && data && !isNonSessionRecord(data).invalid) {
             session = this.normalizeSessionRecord(data);
             memoryStore.sessions.push(session);
             break;
@@ -393,6 +408,7 @@ export class SessionService {
             .or(`student_id.eq.${studentId},candidate_id.eq.${studentId}`);
           if (!error && Array.isArray(data)) {
             for (const s of data) {
+              if (isNonSessionRecord(s).invalid) continue;
               const unpacked = this.normalizeSessionRecord(s);
               const existingIdx = memoryStore.sessions.findIndex((x) => x.id === unpacked.id);
               if (existingIdx === -1) {
@@ -411,18 +427,18 @@ export class SessionService {
       }
     }
     return memoryStore.sessions
-      .filter((s) => s.student_id === studentId || s.candidateId === studentId || s.studentId === studentId)
+      .filter((s) => !isNonSessionRecord(s).invalid && (s.student_id === studentId || s.candidateId === studentId || s.studentId === studentId))
       .map((s) => this.normalizeSessionRecord(s));
   }
 
   static async getAllCompletedSessions() {
     return memoryStore.sessions.filter(
-      (s) => s.status !== 'ACTIVE' && s.state !== 'ACTIVE'
+      (s) => !isNonSessionRecord(s).invalid && s.status !== 'ACTIVE' && s.state !== 'ACTIVE'
     );
   }
 
   static async getActiveSessions() {
-    return memoryStore.sessions.filter((s) => s.status === 'ACTIVE');
+    return memoryStore.sessions.filter((s) => !isNonSessionRecord(s).invalid && s.status === 'ACTIVE');
   }
 
   static async startOrRestoreSession(testId, studentId, studentName = 'Student', currentTime = null, studentEmail = null) {
@@ -719,15 +735,19 @@ export class SessionService {
   }
 
   static async recordHeartbeat(sessionId) {
-    let session = memoryStore.sessions.find((s) => s.id === sessionId);
+    if (!this.isValidSessionId(sessionId)) return null;
+    let session = memoryStore.sessions.find((s) => s.id === sessionId && !isNonSessionRecord(s).invalid);
     if (!session && isSupabaseConfigured && supabase) {
-      try {
-        const { data } = await supabase.from('sessions').select('*').eq('id', sessionId).maybeSingle();
-        if (data) {
-          session = data;
-          memoryStore.sessions.push(session);
-        }
-      } catch {}
+      for (const tbl of ['attempts', 'sessions']) {
+        try {
+          const { data } = await supabase.from(tbl).select('*').eq('id', sessionId).maybeSingle();
+          if (data && !isNonSessionRecord(data).invalid) {
+            session = this.normalizeSessionRecord(data);
+            memoryStore.sessions.push(session);
+            break;
+          }
+        } catch {}
+      }
     }
     if (!session) return null;
 
@@ -745,6 +765,8 @@ export class SessionService {
     session.last_heartbeat = nowIso;
     session.last_seen_at = nowIso;
     session.connection_status = 'connected';
+    session.connectionStatus = 'CONNECTED';
+    session.isLive = true;
     session.updated_at = nowIso;
 
     const remainingTime = this.calculateRemainingSeconds(session.end_time, now);
@@ -752,27 +774,31 @@ export class SessionService {
 
     if (isExpired && (session.attempt_status === 'IN_PROGRESS' || session.status === 'ACTIVE')) {
       session.status = 'EXPIRED';
+      session.state = 'EXPIRED';
       session.attempt_status = 'AUTO_SUBMITTED';
+      session.submissionStatus = 'AUTO_SUBMITTED';
       session.submitted_at = nowIso;
       session.completed_at = nowIso;
+      session.ended_at = nowIso;
+      session.isLive = false;
+      session.isActive = false;
+      session.connection_status = 'disconnected';
+      session.connectionStatus = 'DISCONNECTED';
       logger.info(`Session ${sessionId} marked EXPIRED by authoritative server clock.`);
     }
 
-    // Asynchronously sync to Supabase without blocking the HTTP response
+    // Asynchronously sync to Supabase via schema-safe upsert without blocking the HTTP response
     if (isSupabaseConfigured && supabase) {
-      supabase
-        .from('sessions')
-        .update({
-          last_heartbeat: nowIso,
-          last_seen_at: nowIso,
-          updated_at: nowIso,
-          data: session,
-          ...(isExpired ? { status: 'EXPIRED', attempt_status: 'AUTO_SUBMITTED', submitted_at: nowIso, completed_at: nowIso } : {}),
-        })
-        .eq('id', sessionId)
-        .eq('status', 'ACTIVE')
-        .then(() => {})
-        .catch((err) => logger.warn('Supabase heartbeat sync error:', err.message));
+      persistRecordToSupabase(
+        'attempts',
+        this.buildSessionPersistenceRow(session, 'attempts'),
+        { onConflict: 'id', fallbackTable: 'sessions' }
+      ).catch((err) => logger.warn('Supabase heartbeat attempts sync error:', err.message));
+      persistRecordToSupabase(
+        'sessions',
+        this.buildSessionPersistenceRow(session, 'sessions'),
+        { onConflict: 'id' }
+      ).catch(() => {});
     }
 
     return {
@@ -783,15 +809,19 @@ export class SessionService {
       remainingSec: remainingTime,
       isExpired,
       status: session.status,
-      connection_status: 'connected',
+      connection_status: session.connection_status,
     };
   }
 
   static async updateConnectionStatus(sessionId, connectionStatus) {
-    const session = memoryStore.sessions.find((s) => s.id === sessionId);
+    if (!this.isValidSessionId(sessionId)) return null;
+    const session = memoryStore.sessions.find((s) => s.id === sessionId && !isNonSessionRecord(s).invalid);
     if (!session) return null;
 
-    session.connection_status = connectionStatus; // 'connected' or 'disconnected'
+    const lower = String(connectionStatus || '').toLowerCase();
+    session.connection_status = lower; // 'connected' or 'disconnected'
+    session.connectionStatus = lower.toUpperCase();
+    session.isLive = lower === 'connected' && this.getCanonicalAttemptStatus(session) === 'in_progress';
     session.updated_at = new Date().toISOString();
     return session;
   }
@@ -841,6 +871,12 @@ export class SessionService {
       submitted_at: now,
       completed_at: now,
       completedAt: now,
+      ended_at: now,
+      endedAt: now,
+      isLive: false,
+      isActive: false,
+      connection_status: 'disconnected',
+      connectionStatus: 'DISCONNECTED',
       submissionTime: now,
       updated_at: now,
     }, test);
@@ -900,6 +936,12 @@ export class SessionService {
       submitted_at: session.submitted_at || now,
       completed_at: session.completed_at || now,
       completedAt: session.completedAt || now,
+      ended_at: now,
+      endedAt: now,
+      isLive: false,
+      isActive: false,
+      connection_status: 'disconnected',
+      connectionStatus: 'DISCONNECTED',
       updated_at: now,
     }, test);
 
@@ -913,6 +955,7 @@ export class SessionService {
     await this.getStudentSessions(studentId);
     const matchingSessions = memoryStore.sessions.filter(
       (item) =>
+        !isNonSessionRecord(item).invalid &&
         String(item.test_id || item.assessmentId || '') === String(testId) &&
         String(item.student_id || item.candidateId || '') === String(studentId)
     );
@@ -963,6 +1006,7 @@ export class SessionService {
     try {
       const now = this.getServerTime();
       for (const session of memoryStore.sessions) {
+        if (isNonSessionRecord(session).invalid) continue;
         if (['IN_PROGRESS', 'ACTIVE'].includes(session.attempt_status || session.status) &&
             session.end_time && new Date(session.end_time).getTime() <= now.getTime()) {
           await this.autoSubmitSession(session.id, now);
@@ -996,6 +1040,6 @@ export class SessionService {
   }
 
   static async getSessionsByTestId(testId) {
-    return memoryStore.sessions.filter((s) => s.test_id === testId || s.assessmentId === testId);
+    return memoryStore.sessions.filter((s) => !isNonSessionRecord(s).invalid && (s.test_id === testId || s.assessmentId === testId));
   }
 }

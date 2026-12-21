@@ -38,7 +38,7 @@ export function broadcastSessionUpdate(sessionId, eventName, data) {
 export function broadcastDatabaseUpdate(data) {
   if (globalIo) {
     const table = String(data?.table || '').toLowerCase();
-    if (['sessions', 'attempts', 'submissions', 'results'].includes(table)) {
+    if (['sessions', 'attempts', 'submissions', 'results', 'proctoring_events', 'proctoringevents'].includes(table)) {
       for (const socket of globalIo.sockets.sockets.values()) {
         const user = getSocketUser(socket);
         if (['ADMIN', 'FACULTY'].includes(String(user?.role || '').toUpperCase())) {
@@ -147,7 +147,7 @@ export function setupWebSocket(io) {
     // Authenticate & Join Session Room
     const handleJoinSession = async (payload = {}) => {
       const sessionId = payload.sessionId || payload.session_id;
-      if (!sessionId) return;
+      if (!sessionId || !SessionService.isValidSessionId(sessionId)) return;
 
       const session = await SessionService.getSessionById(sessionId);
       if (!ownsSession(authenticatedUser, session)) {
@@ -207,7 +207,7 @@ export function setupWebSocket(io) {
     // Heartbeat handling
     const handleHeartbeat = async (data = {}) => {
       const sessionId = data.sessionId || data.session_id || currentSessionId;
-      if (!sessionId) return;
+      if (!sessionId || !SessionService.isValidSessionId(sessionId)) return;
 
       try {
         const session = await SessionService.getSessionById(sessionId);
@@ -270,6 +270,19 @@ export function setupWebSocket(io) {
         serverTime: serverNow.toISOString(),
         timestamp: serverNow.getTime(),
       });
+    });
+
+    // Explicit end of assessment session from client
+    socket.on('candidate_session_ended', async (payload = {}) => {
+      const sessionId = payload.sessionId || payload.session_id || currentSessionId;
+      if (!sessionId || !SessionService.isValidSessionId(sessionId)) return;
+      const session = await SessionService.getSessionById(sessionId);
+      if (!ownsSession(authenticatedUser, session)) return;
+      await SessionService.updateConnectionStatus(sessionId, 'disconnected');
+      if (sessionSocketMap.get(sessionId) === socket.id) {
+        sessionSocketMap.delete(sessionId);
+      }
+      socket.leave(`session_${sessionId}`);
     });
 
     // Disconnect handling

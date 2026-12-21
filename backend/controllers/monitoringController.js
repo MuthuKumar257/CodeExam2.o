@@ -1,4 +1,8 @@
 import { memoryStore } from '../services/supabaseService.js';
+import { SessionService } from '../services/sessionService.js';
+import { isNonSessionRecord } from '../scripts/audit-corrupted-sessions.js';
+import { matchesStudentIdentity } from '../services/resultPrivacyService.js';
+import { isStudentUser } from '../middleware/authMiddleware.js';
 import { normalizeDifficulty, getAssessmentAllocationConfig } from '../services/allocationService.js';
 import { getAuthoritativeQuestionMaxMarks, roundMarks } from '../services/scoringService.js';
 import { sendSuccess, sendError } from '../utils/response.js';
@@ -83,7 +87,7 @@ export class MonitoringController {
       const assessmentId = req.params.assessmentId;
       const test = memoryStore.tests.find((t) => t.id === assessmentId);
       const students = memoryStore.sessions
-        .filter((session) => (session.test_id || session.assessmentId) === assessmentId)
+        .filter((session) => !isNonSessionRecord(session).invalid && (session.test_id || session.assessmentId) === assessmentId)
         .map((session) => {
           const allocDetails = buildAllocationDetailsForSession(session, test);
           return {
@@ -128,7 +132,7 @@ export class MonitoringController {
 
       const config = getAssessmentAllocationConfig(test);
       const matchingSessions = memoryStore.sessions.filter(
-        (s) => (s.test_id || s.assessmentId) === assessmentId
+        (s) => !isNonSessionRecord(s).invalid && (s.test_id || s.assessmentId) === assessmentId
       );
 
       const allocRows = matchingSessions.map((sess) => {
@@ -185,10 +189,36 @@ export class MonitoringController {
 
   static async updateMonitoringStatus(req, res, next) {
     try {
-      const session = memoryStore.sessions.find((item) => item.id === req.params.sessionId);
+      const session = memoryStore.sessions.find((item) => !isNonSessionRecord(item).invalid && item.id === req.params.sessionId);
       if (!session) return sendError(res, 'Session not found.', 404, 'NOT_FOUND');
-      const { status, streamStatus, screenActive, cameraActive, event } = req.body || {};
-      if (status) session.status = status;
+      if (req.user && isStudentUser(req.user) && !matchesStudentIdentity(session, req.user)) {
+        return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
+      }
+
+      const canonical = SessionService.getCanonicalAttemptStatus(session);
+      const isFinalized = canonical === 'completed' || canonical === 'expired' || canonical === 'cancelled';
+
+      const { status, state, streamStatus, screenActive, cameraActive, isLive, isActive, connectionStatus, endedAt, event } = req.body || {};
+      if (!isFinalized) {
+        if (status && !['ENDED', 'CLOSED'].includes(String(status).toUpperCase())) {
+          session.status = status;
+        }
+        if (state && !['ENDED', 'CLOSED'].includes(String(state).toUpperCase())) {
+          session.state = state;
+        }
+        if (connectionStatus) {
+          session.connection_status = String(connectionStatus).toLowerCase();
+          session.connectionStatus = connectionStatus;
+        }
+        if (isLive !== undefined) session.isLive = Boolean(isLive);
+        if (isActive !== undefined) session.isActive = Boolean(isActive);
+      } else {
+        session.isLive = false;
+        session.isActive = false;
+        session.connection_status = 'disconnected';
+        session.connectionStatus = 'DISCONNECTED';
+      }
+      if (endedAt) session.endedAt = endedAt;
       if (streamStatus) session.stream_status = streamStatus;
       if (screenActive !== undefined) session.screen_active = Boolean(screenActive);
       if (cameraActive !== undefined) session.camera_active = Boolean(cameraActive);
@@ -202,9 +232,17 @@ export class MonitoringController {
 
   static async getActiveMonitoring(req, res, next) {
     try {
-      // ONLY ACTIVE sessions appear in live monitoring!
+      // ONLY live IN_PROGRESS sessions appear in live monitoring (never completed, exited, paused, or corrupted rows)
       const activeSessions = memoryStore.sessions
-        .filter((s) => s.status === 'ACTIVE')
+        .filter((s) => {
+          if (isNonSessionRecord(s).invalid) return false;
+          const test = memoryStore.tests.find((t) => String(t.id) === String(s.test_id || s.assessmentId));
+          if (SessionService.getCanonicalAttemptStatus(s, test) !== 'in_progress') return false;
+          if (s.isPaused === true || String(s.status || '').toUpperCase() === 'PAUSED') return false;
+          if (s.isLive === false || s.isActive === false) return false;
+          if (String(s.connection_status || s.connectionStatus || '').toUpperCase() === 'DISCONNECTED') return false;
+          return true;
+        })
         .map((s) => {
           const test = memoryStore.tests.find((t) => t.id === s.test_id);
           return {

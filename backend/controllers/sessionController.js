@@ -1,4 +1,5 @@
 import { SessionService } from '../services/sessionService.js';
+import { isNonSessionRecord } from '../scripts/audit-corrupted-sessions.js';
 import { redactUnpublishedSessionForStudent } from '../services/resultPrivacyService.js';
 import { memoryStore } from '../services/supabaseService.js';
 import { isStudentUser } from '../middleware/authMiddleware.js';
@@ -35,7 +36,9 @@ export class SessionController {
       const p = Math.max(1, Number(page));
       const l = Math.max(1, Number(limit));
 
-      let sessions = memoryStore.sessions.map((s) => SessionService.normalizeSessionRecord(s));
+      let sessions = memoryStore.sessions
+        .filter((s) => SessionService.isValidSessionId(s?.id) && !isNonSessionRecord(s).invalid)
+        .map((s) => SessionService.normalizeSessionRecord(s));
       if (targetTest) {
         sessions = sessions.filter((s) => String(s.test_id || s.assessmentId) === String(targetTest));
       }
@@ -105,6 +108,9 @@ export class SessionController {
 
   static async getSessionById(req, res, next) {
     try {
+      if (!SessionService.isValidSessionId(req.params.id)) {
+        return sendError(res, 'Invalid assessment session ID.', 400, 'INVALID_SESSION_ID', req.requestId);
+      }
       const session = await SessionService.getSessionById(req.params.id);
       if (!session) {
         return sendError(res, 'Session not found.', 404, 'NOT_FOUND');
@@ -150,6 +156,9 @@ export class SessionController {
 
   static async recordHeartbeat(req, res, next) {
     try {
+      if (!SessionService.isValidSessionId(req.params.id)) {
+        return sendError(res, 'Invalid assessment session ID.', 400, 'INVALID_SESSION_ID', req.requestId);
+      }
       const session = await SessionService.getSessionById(req.params.id);
       if (!session) {
         return sendError(res, 'Session not found.', 404, 'NOT_FOUND');
@@ -190,6 +199,9 @@ export class SessionController {
 
   static async submitSession(req, res, next) {
     try {
+      if (!SessionService.isValidSessionId(req.params.id)) {
+        return sendError(res, 'Invalid assessment session ID.', 400, 'INVALID_SESSION_ID', req.requestId);
+      }
       const existing = await SessionService.getSessionById(req.params.id);
       if (!existing) {
         return sendError(res, 'Session not found.', 404, 'NOT_FOUND');
@@ -226,6 +238,9 @@ export class SessionController {
 
   static async terminateSession(req, res, next) {
     try {
+      if (!SessionService.isValidSessionId(req.params.id)) {
+        return sendError(res, 'Invalid assessment session ID.', 400, 'INVALID_SESSION_ID', req.requestId);
+      }
       const existing = await SessionService.getSessionById(req.params.id);
       if (!existing) {
         return sendError(res, 'Session not found.', 404, 'NOT_FOUND');
@@ -266,6 +281,59 @@ export class SessionController {
           .map((s) => redactUnpublishedSessionForStudent(s));
       }
       return sendSuccess(res, sessions);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async endSession(req, res, next) {
+    try {
+      if (!SessionService.isValidSessionId(req.params.id)) {
+        return sendError(res, 'Invalid assessment session ID.', 400, 'INVALID_SESSION_ID', req.requestId);
+      }
+      const existing = await SessionService.getSessionById(req.params.id);
+      if (!existing) {
+        return sendError(res, 'Session not found.', 404, 'SESSION_NOT_FOUND');
+      }
+      const isStudent = isStudentUser(req.user);
+      if (!isStudent && !isPrivilegedViewer(req.user)) {
+        return sendError(res, 'Access denied.', 403, 'FORBIDDEN', req.requestId);
+      }
+      if (isStudent) {
+        const ownerId = existing.student_id || existing.candidateId;
+        const ownerEmail = (existing.student_email || existing.candidateEmail || '').toLowerCase();
+        const userEmail = (req.user.email || '').toLowerCase();
+        const isOwner =
+          ownerId === req.user.id ||
+          (ownerEmail && userEmail && ownerEmail === userEmail) ||
+          (ownerId && userEmail && ownerId.toLowerCase() === userEmail);
+        if (!isOwner) {
+          return sendError(res, 'Access denied. You can only end your own session.', 403, 'FORBIDDEN', req.requestId);
+        }
+      }
+
+      const explicit = req.body?.explicit === true;
+      const reason = req.body?.reason || (explicit ? 'Session ended explicitly' : 'Temporary disconnect');
+      if (!explicit) {
+        const updated = await SessionService.updateConnectionStatus(req.params.id, 'disconnected');
+        return sendSuccess(res, isStudent ? redactUnpublishedSessionForStudent(updated) : updated, 'Connection status updated.');
+      }
+
+      const canonical = SessionService.getCanonicalAttemptStatus(existing);
+      if (canonical === 'completed' || canonical === 'expired') {
+        const updated = await SessionService.updateConnectionStatus(req.params.id, 'disconnected');
+        return sendSuccess(res, isStudent ? redactUnpublishedSessionForStudent(updated) : updated, 'Session already finalized.');
+      }
+
+      const updated = await SessionService.updateConnectionStatus(req.params.id, 'disconnected');
+      if (updated) {
+        updated.isLive = false;
+        updated.endedAt = req.body?.endedAt || new Date().toISOString();
+        updated.exit_reason = reason;
+        updated.exitReason = reason;
+        await SessionService.persistSessionState(updated);
+      }
+      return sendSuccess(res, isStudent ? redactUnpublishedSessionForStudent(updated) : updated, 'Session closed.');
     } catch (err) {
       next(err);
     }

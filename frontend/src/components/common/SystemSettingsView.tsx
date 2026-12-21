@@ -59,6 +59,7 @@ import {
   DEFAULT_SYSTEM_SETTINGS,
   DEFAULT_FACULTY_SETTINGS,
   DEFAULT_STUDENT_SETTINGS,
+  API_BASE,
   reconcileAllData,
   isSupabaseConfigured,
   validateCoreRlsPolicies,
@@ -187,7 +188,7 @@ export const SystemSettingsView: React.FC<SystemSettingsViewProps> = ({
 
   const loadSyncStatus = async () => {
     try {
-      const res = await fetch('/api/sync/status');
+      const res = await fetch(`${API_BASE}/api/sync/status`);
       if (res.ok) {
         const json = await res.json();
         setSyncStatusData(json);

@@ -1,4 +1,5 @@
-import { memoryStore, supabase, isSupabaseConfigured } from './supabaseService.js';
+import { memoryStore, supabase, isSupabaseConfigured, persistRecordToSupabase, savePersistentStore } from './supabaseService.js';
+import { SessionService } from './sessionService.js';
 import { QuestionService } from './questionService.js';
 import { executeCodeInSandbox } from './codeRunnerService.js';
 import { executeCodeBatchInSandbox, getLanguageConfig } from './codeRunnerService.js';
@@ -72,6 +73,12 @@ export class SubmissionService {
     memoryLimitMb = 256,
   }) {
     const requestStarted = Date.now();
+    if (sessionId && !SessionService.isValidSessionId(sessionId)) {
+      const err = new Error('Invalid assessment session ID.');
+      err.statusCode = 400;
+      err.errorCode = 'INVALID_SESSION_ID';
+      throw err;
+    }
     const question = await QuestionService.getQuestionById(questionId, 'FACULTY');
     if (!question) {
       const err = new Error('Question not found.');
@@ -302,14 +309,18 @@ export class SubmissionService {
         session.updated_at = new Date().toISOString();
         logger.info(`Updated session ${sessionId} total score to: ${session.score}/${session.total_marks} (${session.percentage}%)`);
 
-        if (supabaseSubmissionsAvailable) {
+        if (isSupabaseConfigured && supabase) {
           try {
-            await supabase.from('sessions').update({
-              final_score: session.score,
-              total_points: session.total_marks,
-              updated_at: session.updated_at,
-              data: session,
-            }).eq('id', sessionId);
+            await persistRecordToSupabase(
+              'attempts',
+              SessionService.buildSessionPersistenceRow(session, 'attempts'),
+              { onConflict: 'id', fallbackTable: 'sessions' }
+            );
+            await persistRecordToSupabase(
+              'sessions',
+              SessionService.buildSessionPersistenceRow(session, 'sessions'),
+              { onConflict: 'id' }
+            ).catch(() => {});
           } catch (sessionErr) {
             logger.warn('Failed to update session score in Supabase:', sessionErr.message);
           }
@@ -317,13 +328,27 @@ export class SubmissionService {
       }
     }
 
-    if (supabaseSubmissionsAvailable) {
+    if (isSupabaseConfigured && supabase) {
       const databaseStarted = Date.now();
       try {
+        // Guarantee parent attempt row exists before upserting submission with attempt_id FK
+        if (newSubmission.session_id) {
+          const parentSession = memoryStore.sessions.find((s) => String(s.id) === String(newSubmission.session_id));
+          if (parentSession) {
+            await persistRecordToSupabase(
+              'attempts',
+              SessionService.buildSessionPersistenceRow(parentSession, 'attempts'),
+              { onConflict: 'id', fallbackTable: 'sessions' }
+            ).catch((parentErr) => {
+              logger.warn(`[Submission ${submissionId}] Parent attempt pre-sync notice:`, parentErr.message);
+            });
+          }
+        }
+
         const sbSubmissionRow = {
           id: newSubmission.id,
-          attempt_id: newSubmission.session_id,
-          session_id: newSubmission.session_id,
+          attempt_id: newSubmission.session_id || null,
+          session_id: newSubmission.session_id || null,
           test_id: newSubmission.test_id,
           assessment_id: newSubmission.test_id,
           student_id: newSubmission.student_id,
@@ -338,28 +363,35 @@ export class SubmissionService {
           hidden_passed_count: newSubmission.hidden_passed_count,
           hidden_total_count: newSubmission.hidden_total_count,
           execution_time_ms: newSubmission.execution_metrics?.executionTime || 0,
+          memory_usage_mb: newSubmission.memoryUsageMb ?? 0,
           test_case_results: newSubmission.testcase_results || [],
           data: newSubmission,
           submitted_at: newSubmission.submitted_at,
         };
-        const { error } = await supabase.from('submissions').upsert(sbSubmissionRow);
-        if (error) throw error;
+        await persistRecordToSupabase('submissions', sbSubmissionRow, { onConflict: 'id' });
         if (newSubmission.session_id) {
-          const { error: qrErr } = await supabase.from('question_results').upsert({
-            id: `qr-${newSubmission.session_id}-${newSubmission.question_id}`,
-            attempt_id: newSubmission.session_id,
-            session_id: newSubmission.session_id,
-            question_id: newSubmission.question_id,
-            latest_submission_id: newSubmission.id,
-            passed_testcases: newSubmission.passed_count,
-            total_testcases: newSubmission.total_testcases,
-            score: newSubmission.score,
-            max_score: newSubmission.max_score,
-            status: newSubmission.status,
-            updated_at: newSubmission.submitted_at,
-          });
-          if (qrErr && qrErr.code !== 'PGRST205') {
-            logger.warn(`[Submission ${submissionId}] question_results upsert warning:`, qrErr.message);
+          try {
+            await persistRecordToSupabase(
+              'question_results',
+              {
+                id: `qr-${newSubmission.session_id}-${newSubmission.question_id}`,
+                attempt_id: newSubmission.session_id,
+                session_id: newSubmission.session_id,
+                question_id: newSubmission.question_id,
+                latest_submission_id: newSubmission.id,
+                passed_testcases: newSubmission.passed_count,
+                total_testcases: newSubmission.total_testcases,
+                score: newSubmission.score,
+                max_score: newSubmission.max_score,
+                status: newSubmission.status,
+                updated_at: newSubmission.submitted_at,
+              },
+              { onConflict: 'id' }
+            );
+          } catch (qrErr) {
+            if (qrErr?.code !== 'PGRST205') {
+              logger.warn(`[Submission ${submissionId}] question_results upsert warning:`, qrErr.message);
+            }
           }
         }
         newSubmission.execution_metrics.databaseTime = Date.now() - databaseStarted;
@@ -371,6 +403,7 @@ export class SubmissionService {
         if (process.env.NODE_ENV === 'production') throw err;
       }
     }
+    savePersistentStore();
     newSubmission.execution_metrics.totalTime = Date.now() - requestStarted;
 
     const completedSubmission = {

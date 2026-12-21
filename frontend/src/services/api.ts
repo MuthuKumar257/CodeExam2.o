@@ -1,6 +1,19 @@
 import { getLocalStoredUser } from './firebase';
 
-const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+function resolveApiBase(): string {
+  const raw = (import.meta.env.VITE_API_URL || '').trim().replace(/\/$/, '');
+  if (!raw || typeof window === 'undefined') return raw;
+  if (
+    window.location.protocol === 'https:' &&
+    raw.startsWith('http://') &&
+    !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(raw)
+  ) {
+    return raw.replace(/^http:\/\//i, 'https://');
+  }
+  return raw;
+}
+
+const API_BASE = resolveApiBase();
 const REQUEST_TIMEOUT_MS = 30_000;
 
 export interface RequestOptions extends RequestInit {
